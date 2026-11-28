@@ -92,7 +92,7 @@ cabbird_add_plugin(BetterPose
     PACKAGE_NAME BetterPose)
 target_link_libraries(BetterPose PRIVATE nlohmann_json::nlohmann_json)
 if(WIN32)
-    target_link_libraries(BetterPose PRIVATE ole32 shell32 uuid)
+    target_link_libraries(BetterPose PRIVATE ole32 shell32 uuid winmm)
 endif()
 target_compile_options(BetterPose PRIVATE /utf-8)
 
