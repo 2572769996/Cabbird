@@ -38,11 +38,14 @@ function(cabbird_add_plugin target)
         CABBIRD_PACKAGE_MANIFEST "${CABBIRD_MANIFEST}")
     if(MSVC)
         # Plugins are manually mapped in-process like Cabbird.Core: disable
-        # compiler-generated _Init_thread_epoch static TLS for function-local statics.
+        # compiler-generated _Init_thread_epoch static TLS for function-local statics,
+        # and disable incremental linking so stale .ilk state cannot retain dead CRT
+        # static-TLS objects and a zombie .tls section across rebuilds.
         target_compile_options(${target} PRIVATE
             /W4
             $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:threadSafeInit->
             $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
+        target_link_options(${target} PRIVATE /INCREMENTAL:NO)
         if(NOT CABBIRD_C_ONLY)
             target_compile_options(${target} PRIVATE /EHsc)
         endif()
