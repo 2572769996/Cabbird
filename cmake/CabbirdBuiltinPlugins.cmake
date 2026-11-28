@@ -108,6 +108,12 @@ cabbird_add_plugin(NoSkillCD
     MANIFEST plugins/NoSkillCD/manifest.json
     PACKAGE_NAME NoSkillCD)
 
+cabbird_add_plugin(AutoPuzzle
+    SOURCES plugins/AutoPuzzle/plugin.cpp
+    MANIFEST plugins/AutoPuzzle/manifest.json
+    PACKAGE_NAME AutoPuzzle)
+target_link_libraries(AutoPuzzle PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(AutoLoot
     SOURCES plugins/AutoLoot/plugin.cpp
     MANIFEST plugins/AutoLoot/manifest.json

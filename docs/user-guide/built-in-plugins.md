@@ -1,6 +1,6 @@
 # 内建插件
 
-内建功能分别打包为独立插件，发行版本统一为 `1.0.0`，默认全部停用。先在插件管理器中加载插件；窗口内另有“启用”开关的功能，还需打开该开关。
+内建功能分别打包为独立插件，版本以各插件的 `manifest.json` 为准，默认全部停用。先在插件管理器中加载插件；窗口内另有“启用”开关的功能，还需打开该开关。
 关闭窗口不会停用插件，停止或卸载请使用插件管理器。
 
 | 插件 | 插件 ID | 功能 |
@@ -18,6 +18,7 @@
 | Free Flight | `cabbird.free-flight` | 镜头方向自由移动、升降与悬停 |
 | God Mode | `cabbird.god-mode` | 当前受控英雄的游戏原生无敌效果 |
 | Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
+| Auto Puzzle | `cabbird.auto-puzzle` | 原生解谜完成流程与可选的附近修理确认 |
 | Auto Loot | `cabbird.auto-loot` | 按距离与 Action 白名单执行附近原生交互 |
 | 更好的动作（BetterPose） | `cabbird.better-pose` | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
@@ -42,6 +43,7 @@
 | Story Tools | `config-settings.json` |
 | Free Flight | `config-free-flight-settings.json` |
 | Collectibles | `config-settings.json` |
+| Auto Puzzle | `config-auto-puzzle-settings.json` |
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
@@ -50,7 +52,7 @@
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
 例如 Move Speed 的完整路径为
 `Cabbird/config/plugins/cabbird.move-speed/config-movement-settings.json`。
-Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Loot、BetterPose 和 Camera Tools 使用宿主管理的窗口，其位置、尺寸与开合状态另存于
+Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose 和 Camera Tools 使用宿主管理的窗口，其位置、尺寸与开合状态另存于
 `Cabbird/state/ui-window-state.json`。
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
@@ -233,6 +235,22 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 采集目录未准备时，仅用已加载对象的明确原生拾取动作补充分类，并在结果中标明其来源；该补充范围限于已加载区域。
 
 保存项：宝箱与收集物筛选、传送后等待时间、结果页码。扫描清单和任务进度仅存在于当前会话。
+
+## Auto Puzzle
+
+加载后打开“启用自动解谜”，可分别控制解谜触发器、火坛、转盘、兜底、推箱子和拼图。
+“解谜距离”可设为 1–200 米，默认 200 米，通过游戏原生接口扩展附近玩法物件的加载和创建范围，关闭时恢复原值。
+任务、出现条件和场景数据仍由游戏控制，未满足条件的谜题不会强制启动。
+处理范围是当前已加载且正在运行的游戏流程及其已实例化子图，暂停的流程不推进。火坛同步点亮状态后调用原生就绪检查，
+转盘使用游戏配置中的完成角度，推箱子在原生开始状态调用成功流程，拼图页面可见至少 0.5 秒后调用原生完成方法。
+
+“打开附近修理确认”默认关闭，开启后处理距离内的材料修理和状态切换交互。
+材料选择、确认及请求发送继续由游戏原生界面处理，仍需用户确认。
+距离可设为 1–20 米，默认 3 米，同时遵守游戏自身的交互判定。
+
+保存项：功能启用、解谜距离、六类解谜开关、修理确认开关与修理距离，热重载和重启后恢复。
+方法或字段形状不匹配时停用对应处理并记录具体原因，不使用备用地址或猜测布局。
+日志会在运行图与命中数量变化时记录节点统计，并记录原生完成调用或状态变化；启动成功本身不代表已经完成谜题。
 
 ## Auto Loot
 
