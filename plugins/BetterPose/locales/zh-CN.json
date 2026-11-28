@@ -127,6 +127,7 @@
     "mmd.stop": "停止",
     "mmd.loop": "循环",
     "mmd.speed": "播放速度",
+    "mmd.time": "时间 (秒)",
     "mmd.frame": "帧",
     "mmd.shortcut-space": "空格：播放 / 暂停",
     "mmd.ref-label": "MMD 源骨架参考",

@@ -853,6 +853,34 @@ bool IsTrackAnimated(const VmdBoneTrack* tr) noexcept {
     return false;
 }
 
+uint32_t EffectiveMaxVmdFrame(const VmdDocument& vmd) noexcept {
+    // Bone animation defines the motion timeline whenever present (matching Anomaly's
+    // bone_frame_range). Trailing zero-weight lip-sync/morph padding or un-animated
+    // identity bone stubs past the real dance end must not inflate the duration with
+    // empty frozen frames.
+    uint32_t maxBone = 0;
+    for (const auto& t : vmd.boneTracks) {
+        if (t.keys.empty() || !IsTrackAnimated(&t)) continue;
+        maxBone = std::max(maxBone, t.keys.back().frame);
+    }
+    if (maxBone > 0) return maxBone;
+
+    // Fallback for morph-only VMDs (or single-frame VPD poses): find the last morph key
+    // that carries a non-zero weight or transitions back to zero.
+    uint32_t maxMorph = 0;
+    for (const auto& m : vmd.morphTracks) {
+        for (size_t i = 0; i < m.keys.size(); ++i) {
+            const float w = m.keys[i].weight;
+            const bool active = std::fabs(w) > 1e-4f ||
+                                (i > 0 && std::fabs(m.keys[i - 1].weight - w) > 1e-4f);
+            if (active) {
+                maxMorph = std::max(maxMorph, m.keys[i].frame);
+            }
+        }
+    }
+    return maxMorph;
+}
+
 }  // namespace
 
 // ---- Public API Implementations ---------------------------------------------
@@ -1504,7 +1532,7 @@ VmdCompatibilityReport AnalyzeVmdCompatibility(const VmdDocument& vmd) {
     rep.boneTrackCount = static_cast<uint32_t>(vmd.boneTracks.size());
     rep.morphTrackCount = static_cast<uint32_t>(vmd.morphTracks.size());
     rep.cameraKeyCount = static_cast<uint32_t>(vmd.cameraKeys.size());
-    rep.frameCount = std::max(vmd.maxBoneFrame, vmd.maxMorphFrame) + 1;
+    rep.frameCount = EffectiveMaxVmdFrame(vmd) + 1;
 
     std::unordered_set<std::string> animated;
     for (const auto& t : vmd.boneTracks) {
@@ -2198,7 +2226,7 @@ bool BuildUnityMotion(const VmdDocument& vmd,
 
     // ---- Prepare Output Frame Buffers ----
     const double fps = (options.fps > 1.0 && options.fps <= 120.0) ? options.fps : 30.0;
-    const uint32_t maxVmdFrame = std::max(vmd.maxBoneFrame, vmd.maxMorphFrame);
+    const uint32_t maxVmdFrame = EffectiveMaxVmdFrame(vmd);
     const double durationSec = static_cast<double>(maxVmdFrame) / 30.0;
     const uint32_t frameCount = std::clamp<uint32_t>(
         static_cast<uint32_t>(std::llround(durationSec * fps)) + 1u, 1u, kMaxRetargetFrames);

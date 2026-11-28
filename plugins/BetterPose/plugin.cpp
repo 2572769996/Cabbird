@@ -4642,13 +4642,28 @@ void DrawMmdTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool& set
     ui->text(u, StringView(c.text.Text("mmd.shortcut-space", "Space: Play / Pause")));
 
     if (hasAnyPlayable && ms.frameCount > 1) {
-        float frameVal = static_cast<float>(ms.currentFrame);
-        const float maxFrame = static_cast<float>(ms.frameCount - 1);
-        if (ui->slider_float(u, StringView(c.text.Text("mmd.frame", "Frame") + "##bp_mmd_frm"),
-                             &frameVal, 0.f, maxFrame)) {
+        const uint32_t maxFrameInt = ms.frameCount - 1;
+        const double fps = (ms.fps > 1e-3) ? ms.fps : 30.0;
+        const float durationSec = static_cast<float>(static_cast<double>(maxFrameInt) / fps);
+        float timeSec = std::clamp(static_cast<float>(ms.currentFrame / fps), 0.f, durationSec);
+        if (durationSec > 0.f &&
+            ui->slider_float(u, StringView(c.text.Text("mmd.time", "Time (s)") + "##bp_mmd_time"),
+                             &timeSec, 0.f, durationSec)) {
             std::scoped_lock lock(c.commandMutex);
             c.pending.mmdHasSeek = true;
-            c.pending.mmdSeekFrame = static_cast<double>(frameVal);
+            c.pending.mmdSeekFrame = std::clamp(static_cast<double>(timeSec) * fps,
+                                                0.0, static_cast<double>(maxFrameInt));
+        }
+        if (ui->input_uint32) {
+            uint32_t frameInt = std::min<uint32_t>(
+                static_cast<uint32_t>(std::llround(std::max(0.0, ms.currentFrame))), maxFrameInt);
+            if (ui->input_uint32(u, StringView(c.text.Text("mmd.frame", "Frame") + "##bp_mmd_frm"),
+                                 &frameInt, 1u, 10u)) {
+                frameInt = std::min(frameInt, maxFrameInt);
+                std::scoped_lock lock(c.commandMutex);
+                c.pending.mmdHasSeek = true;
+                c.pending.mmdSeekFrame = static_cast<double>(frameInt);
+            }
         }
     }
 
@@ -4659,10 +4674,16 @@ void DrawMmdTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool& set
     }
     ui->same_line(u, 0.f, 6.f);
     if (ui->slider_float(u, StringView(c.text.Text("mmd.speed", "Speed") + "##bp_mmd_spd"),
-                         &s.mmdSpeed, 0.1f, 2.5f)) {
+                         &s.mmdSpeed, 0.1f, 1.9f)) {
         settingsChanged = true;
         mmdRuntimeChanged = true;
     }
+    if (ui->button(u, StringView(c.text.Text("anim.speed-reset", "1.0x") + "##bp_mmd_amp1"), 48.f, 0.f)) {
+        s.mmdAmpMaster = 1.f;
+        settingsChanged = true;
+        mmdRuntimeChanged = true;
+    }
+    ui->same_line(u, 0.f, 6.f);
     if (ui->slider_float(u, StringView(c.text.Text("mmd.amp-master", "Amplitude") + "##bp_mmd_amp"),
                          &s.mmdAmpMaster, 0.f, 2.f)) {
         settingsChanged = true;
@@ -4771,7 +4792,7 @@ void DrawMmdTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool& set
             mmdRuntimeChanged = true;
         }
         if (ui->slider_float(u, StringView(c.text.Text("mmd.cam-dist", "Camera distance scale") + "##bp_cam_dst"),
-                             &s.mmdCamDistScale, 0.2f, 3.f)) {
+                             &s.mmdCamDistScale, 0.1f, 1.9f)) {
             settingsChanged = true;
             mmdRuntimeChanged = true;
         }
