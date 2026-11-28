@@ -326,8 +326,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             return;
         }
         CabbirdUnityPlayerMotionRequestV1 request{sizeof(request)};
-        request.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_OVERRIDE_VELOCITY;
-        request.flags = CABBIRD_UNITY_PLAYER_MOTION_V1_FREE_GROUND;
+        request.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY;
         request.entity_id = player.entity_id;
         request.velocity[0] = work.velocity.x; request.velocity[1] = work.velocity.y; request.velocity[2] = work.velocity.z;
         const auto status = c.motionLease.id ? c.motion->update(c.motion->user, c.motionLease, &request)
