@@ -108,6 +108,12 @@ cabbird_add_plugin(NoSkillCD
     MANIFEST plugins/NoSkillCD/manifest.json
     PACKAGE_NAME NoSkillCD)
 
+cabbird_add_plugin(AutoLoot
+    SOURCES plugins/AutoLoot/plugin.cpp
+    MANIFEST plugins/AutoLoot/manifest.json
+    PACKAGE_NAME AutoLoot)
+target_link_libraries(AutoLoot PRIVATE nlohmann_json::nlohmann_json)
+
 endif()
 
 # Each preview build refreshes the same package inventory as the release.
