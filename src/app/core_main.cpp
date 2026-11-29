@@ -912,6 +912,11 @@ DWORD PreparePluginHost(
                 }
             });
         plugins->SetTranslator(context->translator);
+        const auto profile_adapter = context->profile_runtime ? context->profile_runtime->Adapter() : nullptr;
+        if (profile_adapter && profile_adapter->Started()) {
+            const auto evidence = context->profile_runtime->Evidence();
+            plugins->SetProfileVariant(evidence.unity_profile_path.parent_path().filename().string());
+        }
         if (context->telemetry) {
             plugins->SetUsageObserver([session = context->session, telemetry = context->telemetry](
                 std::vector<unitymem::PluginUsageObservation> observations) {

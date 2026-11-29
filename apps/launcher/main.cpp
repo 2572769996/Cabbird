@@ -835,6 +835,33 @@ public:
         });
     }
 
+    void SelectClient(const cabbird::launcher::AzurPromiliaClient client) {
+        {
+            std::scoped_lock lock(state_mutex_);
+            if (state_.busy || configuration_.selected_client == client) return;
+            configuration_.selected_client = client;
+            const auto& selected = configuration_.Selected();
+            state_.selected_client = client;
+            state_.game_directory = selected.game_directory;
+            state_.launcher_executable = selected.launcher_executable;
+            state_.processes.clear();
+            state_.attached_process = 0;
+            state_.recovery.reset();
+            state_.recovery_message.clear();
+        }
+        Queue(cabbird::MessageId::LauncherStatusScanningLocal, [this] {
+            ReconcileRelatedPathsImpl();
+            const auto saved = PersistConfigurationImpl();
+            RefreshHotkeyImpl();
+            RefreshRecoveryImpl();
+            RefreshProcessesImpl();
+            if (!saved.Ok()) {
+                PublishMessage(cabbird::MessageId::LauncherStatusUnexpectedFailure,
+                    MessageKind::Error, saved.message);
+            }
+        });
+    }
+
     void LaunchAndAttach() {
         Queue(cabbird::MessageId::LauncherStatusLaunchingAttach, [this] {
             const auto launcher = LauncherExecutable();
@@ -1499,17 +1526,11 @@ private:
         const auto game_processes = cabbird::launcher::EnumerateAttachableProcesses();
         const auto launcher_processes =
             cabbird::launcher::EnumerateAttachableProcesses(L"launcher.exe");
-        // Only 国服 is offered: the CN/Global buttons were removed at the operator's request.
-        // Pinning here (rather than trusting the JSON) is what makes the removal real -- a
-        // `selectedClient: global` already on disk would otherwise keep selecting the other
-        // client's paths with no UI left to change it.  PersistConfigurationImpl writes this
-        // back on the next save, so the file converges on mainlandChina.
         auto configuration = loaded.configuration;
         if (configuration.language.empty()) {
             const auto config = unitymem::AnalyzerConfig::Load(runtime_directory_ / L"cabbird.ini");
             configuration.language = cabbird::LanguagePreferenceName(config.platform_language);
         }
-        configuration.selected_client = cabbird::launcher::AzurPromiliaClient::MainlandChina;
         const auto discover = [this, &game_processes, &configuration](
                                   const cabbird::launcher::AzurPromiliaClient client,
                                   const auto& launcher_processes) {
@@ -2268,6 +2289,7 @@ bool CommandButton(const char* id, char32_t glyph, const char* label,
 }
 
 struct LauncherActions final {
+    std::function<void(cabbird::launcher::AzurPromiliaClient)> select_client;
     std::function<void(std::filesystem::path)> select_game_directory;
     std::function<void(std::filesystem::path)> select_launcher_executable;
     std::function<void()> refresh_processes;
@@ -2289,6 +2311,7 @@ struct LauncherActions final {
 
 LauncherActions ActionsFor(LauncherController& controller) {
     return {
+        [&controller](cabbird::launcher::AzurPromiliaClient client) { controller.SelectClient(client); },
         [&controller](std::filesystem::path path) { controller.SelectGameDirectory(std::move(path)); },
         [&controller](std::filesystem::path path) { controller.SelectLauncherExecutable(std::move(path)); },
         [&controller] { controller.RefreshProcesses(); },
@@ -2369,8 +2392,8 @@ void DrawLauncherTitleBar(HWND window, Graphics& graphics) {
     ImGui::PopStyleVar();
 }
 
-void DrawLauncherModes(LauncherMode& mode,
-    const cabbird::Translator& translator) {
+void DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
+    const LauncherSnapshot& snapshot, const cabbird::Translator& translator) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Scale(16.0f, 9.0f));
     ImGui::BeginChild("LauncherModes", {0.0f, Scale(kModeHeight)},
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
@@ -2381,6 +2404,20 @@ void DrawLauncherModes(LauncherMode& mode,
     int selected = static_cast<int>(mode);
     if (cabbird::glass::SegmentedControl("launcher-modes", labels, selected, options)) {
         mode = static_cast<LauncherMode>(selected);
+        g_launcher_hotkey_capture = false;
+    }
+    ImGui::SameLine(0.0f, Scale(12.0f));
+    const std::array clients{Text(translator, cabbird::MessageId::LauncherClientMainlandChina),
+        Text(translator, cabbird::MessageId::LauncherClientGlobal)};
+    cabbird::glass::SegmentedOptions client_options;
+    client_options.height = 54.0f;
+    client_options.padding_x = 26.0f;
+    client_options.scale = g_launcher_dpi_scale;
+    client_options.disabled_mask = snapshot.busy ? 0b11U : 0U;
+    int client = snapshot.selected_client == cabbird::launcher::AzurPromiliaClient::Global ? 1 : 0;
+    if (cabbird::glass::SegmentedControl("launcher-client", clients, client, client_options)) {
+        actions.select_client(client == 1 ? cabbird::launcher::AzurPromiliaClient::Global
+                                         : cabbird::launcher::AzurPromiliaClient::MainlandChina);
         g_launcher_hotkey_capture = false;
     }
     ImGui::EndChild();
@@ -3294,7 +3331,7 @@ void DrawLauncher(HWND window, Graphics& graphics, const LauncherSnapshot& snaps
     DrawLauncherThemeImages(graphics, snapshot.theme_layout, origin, size, false);
     cabbird::glass::CaptureBackdrop(ImGui::GetWindowDrawList());
     DrawLauncherTitleBar(window, graphics);
-    DrawLauncherModes(mode, translator);
+    DrawLauncherModes(mode, actions, snapshot, translator);
     const ImVec2 card_min(origin.x + Scale(14.0f), ImGui::GetCursorScreenPos().y);
     const ImVec2 card_max(origin.x + size.x - Scale(14.0f), origin.y + size.y - Scale(14.0f));
     cabbird::glass::SurfaceOptions card;

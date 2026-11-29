@@ -61,6 +61,10 @@ std::wstring_view LauncherExecutableName(const AzurPromiliaClient client) noexce
         ? kLauncherExecutableNameGlobal : kLauncherExecutableName;
 }
 
+std::wstring_view GameDirectoryName(const AzurPromiliaClient client) noexcept {
+    return client == AzurPromiliaClient::Global ? L"AzurPromilia_TC_game" : L"AzurPromilia_Game";
+}
+
 class RegistryKey final {
 public:
     RegistryKey() = default;
@@ -100,6 +104,20 @@ bool IsRegularFile(const std::filesystem::path& path) noexcept {
     std::error_code error;
     const bool regular = std::filesystem::is_regular_file(path, error);
     return regular && !error;
+}
+
+// Both AP launchers are launcher.exe. Their sibling game directories identify
+// the client; custom layouts remain usable through explicitly selected paths.
+bool MatchesClientInstallation(std::filesystem::path directory, const AzurPromiliaClient client) {
+    for (unsigned depth = 0; depth < 3 && !directory.empty(); ++depth) {
+        for (const auto candidate : {AzurPromiliaClient::MainlandChina, AzurPromiliaClient::Global}) {
+            if (NameEquals(directory, GameDirectoryName(candidate)) ||
+                IsRegularFile(directory / GameDirectoryName(candidate) / kGameExecutableName))
+                return client == candidate;
+        }
+        directory = directory.parent_path();
+    }
+    return true;
 }
 
 std::string WideUtf8(const std::wstring_view value) {
@@ -287,16 +305,20 @@ std::optional<std::filesystem::path> EnvironmentPath(const wchar_t* name) {
 }
 
 void AddNamedRoots(
-    std::vector<std::filesystem::path>& roots, const std::filesystem::path& parent) {
+    std::vector<std::filesystem::path>& roots, const std::filesystem::path& parent,
+    const AzurPromiliaClient client) {
     if (parent.empty()) return;
     // AzurPromilia install layout.  The game
     // lives in `<install>\AzurPromilia_Game\` and the Electron launcher lives in a *version*
     // directory beside it (`<install>\0.6.2.2\launcher.exe`), not at the install root.  NTE's
     // UE-shaped `HTGame\Binaries\Win64` candidates had no counterpart here at all.
-    constexpr std::array<std::wstring_view, 5> names{
-        L"AzurPromilia", L"\u84dd\u8272\u661f\u539f\uff1a\u65c5\u8c23",
-        L"Games\\AzurPromilia", L"Hotta\\AzurPromilia",
-        L"Program Files\\AzurPromilia",
+    const auto install = client == AzurPromiliaClient::Global ? L"AzurPromilia_TC" : L"AzurPromilia";
+    // Installation names are external data, not UI text.
+    const std::array<std::filesystem::path, 5> names{
+        install, client == AzurPromiliaClient::Global
+            ? L"\u85cd\u8272\u661f\u539f\uff1a\u65c5\u8b20" : L"\u84dd\u8272\u661f\u539f\uff1a\u65c5\u8c23",
+        std::filesystem::path(L"Games") / install, std::filesystem::path(L"Hotta") / install,
+        std::filesystem::path(L"Program Files") / install,
     };
     for (const auto name : names) roots.push_back(parent / name);
 }
@@ -310,14 +332,14 @@ SystemLocations CollectSystemLocations(const AzurPromiliaClient client) {
         CollectUninstallLocations(result, hive, KEY_WOW64_32KEY, client);
     }
     for (const wchar_t* variable : {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"}) {
-        if (const auto parent = EnvironmentPath(variable)) AddNamedRoots(result.roots, *parent);
+        if (const auto parent = EnvironmentPath(variable)) AddNamedRoots(result.roots, *parent, client);
     }
     const DWORD drives = GetLogicalDrives();
     for (unsigned index = 0; index < 26; ++index) {
         if ((drives & (1UL << index)) == 0) continue;
         const std::filesystem::path root(
             std::wstring{static_cast<wchar_t>(L'A' + index), L':', L'\\'});
-        if (GetDriveTypeW(root.c_str()) == DRIVE_FIXED) AddNamedRoots(result.roots, root);
+        if (GetDriveTypeW(root.c_str()) == DRIVE_FIXED) AddNamedRoots(result.roots, root, client);
     }
     return result;
 }
@@ -350,21 +372,23 @@ void AddAncestors(
 }
 
 std::optional<std::filesystem::path> FindGameDirectory(
-    const std::vector<std::filesystem::path>& roots) {
+    const std::vector<std::filesystem::path>& roots, const AzurPromiliaClient client) {
     // AzurPromilia install layout.  The game
     // lives in `<install>\AzurPromilia_Game\` and the Electron launcher lives in a *version*
     // directory beside it (`<install>\0.6.2.2\launcher.exe`), not at the install root.  NTE's
     // UE-shaped `HTGame\Binaries\Win64` candidates had no counterpart here at all.
-    constexpr std::array<std::wstring_view, 5> candidates{
-        L"", L"AzurPromilia_Game",
-        L"Games\\AzurPromilia\\AzurPromilia_Game",
-        L"Program Files\\AzurPromilia\\AzurPromilia_Game",
-        L"AzurPromilia\\AzurPromilia_Game",
+    const auto install = client == AzurPromiliaClient::Global ? L"AzurPromilia_TC" : L"AzurPromilia";
+    const auto game = GameDirectoryName(client);
+    const std::array<std::filesystem::path, 5> candidates{
+        L"", game, std::filesystem::path(L"Games") / install / game,
+        std::filesystem::path(L"Program Files") / install / game,
+        std::filesystem::path(install) / game,
     };
     for (const auto& root : roots) {
         for (const auto relative : candidates) {
             const auto directory = relative.empty() ? root : root / relative;
-            if (IsAzurPromiliaGameDirectory(directory)) return directory.lexically_normal();
+            if (IsAzurPromiliaGameDirectory(directory) && MatchesClientInstallation(directory, client))
+                return directory.lexically_normal();
         }
     }
     return std::nullopt;
@@ -376,9 +400,10 @@ std::optional<std::filesystem::path> FindLauncherExecutable(
     // lives in `<install>\AzurPromilia_Game\` and the Electron launcher lives in a *version*
     // directory beside it (`<install>\0.6.2.2\launcher.exe`), not at the install root.  NTE's
     // UE-shaped `HTGame\Binaries\Win64` candidates had no counterpart here at all.
-    constexpr std::array<std::wstring_view, 7> parents{
-        L"", L"Launcher", L"AzurPromilia", L"Games\\AzurPromilia",
-        L"Program Files\\AzurPromilia", L"AzurPromilia_Game", L"0.6.2.2",
+    const auto install = client == AzurPromiliaClient::Global ? L"AzurPromilia_TC" : L"AzurPromilia";
+    const std::array<std::filesystem::path, 6> parents{
+        L"", L"Launcher", install, std::filesystem::path(L"Games") / install,
+        std::filesystem::path(L"Program Files") / install, GameDirectoryName(client),
     };
     for (const auto& root : roots) {
         for (const auto parent : parents) {
@@ -387,6 +412,17 @@ std::optional<std::filesystem::path> FindLauncherExecutable(
                 : root / parent / LauncherExecutableName(client);
             if (IsAzurPromiliaLauncherExecutable(executable, client)) {
                 return executable.lexically_normal();
+            }
+            // The official Electron launcher sits in a version directory beside
+            // the game. Discover installed versions instead of pinning a beta.
+            const auto directory = parent.empty() ? root : root / parent;
+            std::error_code error;
+            for (std::filesystem::directory_iterator entry(directory, error), end;
+                 !error && entry != end; entry.increment(error)) {
+                const auto version = entry->path().filename().wstring();
+                if (version.empty() || !std::iswdigit(version.front())) continue;
+                const auto candidate = entry->path() / LauncherExecutableName(client);
+                if (IsAzurPromiliaLauncherExecutable(candidate, client)) return candidate.lexically_normal();
             }
         }
     }
@@ -617,7 +653,7 @@ bool IsAzurPromiliaLauncherExecutable(
     const std::filesystem::path& executable, const AzurPromiliaClient client) noexcept {
     try {
         return NameEquals(executable, LauncherExecutableName(client)) &&
-            IsRegularFile(executable);
+            IsRegularFile(executable) && MatchesClientInstallation(executable.parent_path(), client);
     } catch (...) {
         return false;
     }
@@ -627,7 +663,8 @@ LauncherClientConfiguration DiscoverLauncherConfiguration(
     const LauncherClientConfiguration& preferred,
     const LauncherDiscoveryOptions& options) {
     LauncherClientConfiguration result;
-    if (IsAzurPromiliaGameDirectory(preferred.game_directory)) {
+    if (IsAzurPromiliaGameDirectory(preferred.game_directory) &&
+        MatchesClientInstallation(preferred.game_directory, options.client)) {
         result.game_directory = preferred.game_directory.lexically_normal();
     }
     if (IsAzurPromiliaLauncherExecutable(preferred.launcher_executable, options.client)) {
@@ -650,7 +687,8 @@ LauncherClientConfiguration DiscoverLauncherConfiguration(
     }
 
     for (const auto& executable : game_executables) {
-        if (NameEquals(executable, kGameExecutableName) && IsRegularFile(executable)) {
+        if (NameEquals(executable, kGameExecutableName) && IsRegularFile(executable) &&
+            MatchesClientInstallation(executable.parent_path(), options.client)) {
             if (result.game_directory.empty()) {
                 result.game_directory = executable.parent_path().lexically_normal();
             }
@@ -671,11 +709,11 @@ LauncherClientConfiguration DiscoverLauncherConfiguration(
     if (result.game_directory.empty()) {
         std::vector<std::filesystem::path> launcher_roots;
         AddAncestors(launcher_roots, result.launcher_executable.parent_path());
-        if (const auto discovered = FindGameDirectory(launcher_roots)) {
+        if (const auto discovered = FindGameDirectory(launcher_roots, options.client)) {
             result.game_directory = *discovered;
             AddAncestors(roots, result.game_directory);
         } else if (options.allow_unpaired_game_discovery) {
-            if (const auto searched = FindGameDirectory(roots)) {
+            if (const auto searched = FindGameDirectory(roots, options.client)) {
                 result.game_directory = *searched;
                 AddAncestors(roots, result.game_directory);
             }

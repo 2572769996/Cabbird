@@ -504,6 +504,8 @@
     "launcher.status.saving_settings": "正在保存启动设置",
     "launcher.status.settings_saved": "启动设置已保存",
     "launcher.mode.launch": "启动",
+    "launcher.client.mainland_china": "CN",
+    "launcher.client.global": "Global",
     "launcher.mode.settings": "设置",
     "launcher.setting.appearance": "外观",
     "launcher.section.unity_launcher_directory": "启动器目录",

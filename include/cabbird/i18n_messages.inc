@@ -500,6 +500,8 @@ CABBIRD_I18N_MESSAGE(LauncherStatusProcessesRefreshed, "launcher.status.processe
 CABBIRD_I18N_MESSAGE(LauncherStatusSavingSettings, "launcher.status.saving_settings")
 CABBIRD_I18N_MESSAGE(LauncherStatusSettingsSaved, "launcher.status.settings_saved")
 CABBIRD_I18N_MESSAGE(LauncherModeLaunch, "launcher.mode.launch")
+CABBIRD_I18N_MESSAGE(LauncherClientMainlandChina, "launcher.client.mainland_china")
+CABBIRD_I18N_MESSAGE(LauncherClientGlobal, "launcher.client.global")
 CABBIRD_I18N_MESSAGE(LauncherModeSettings, "launcher.mode.settings")
 CABBIRD_I18N_MESSAGE(LauncherAppearance, "launcher.setting.appearance")
 CABBIRD_I18N_MESSAGE(LauncherSectionUnityLauncherDirectory, "launcher.section.unity_launcher_directory")

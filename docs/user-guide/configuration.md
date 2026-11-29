@@ -9,7 +9,7 @@ Cabbird 的主要配置都在包自己的目录里，**不写注册表**。
 | [`assets/cabbird_overlay.ini`](../../assets/cabbird_overlay.ini) | 宿主运行时 | 钩子/覆盖层/日志开关 |
 | `Cabbird\config\plugin-enablement.json` | `PluginManager` | 每个插件的启用状态，**热加载** |
 | [`config/plugin-repositories.json`](../../config/plugin-repositories.json) | 插件仓储子系统 | 第三方插件源 |
-| [`profiles/unity-build-profiles.json`](../../profiles/unity-build-profiles.json) | Unity 适配层 | 目标 build 的符号/方法描述 |
+| [CN](../../profiles/cn/unity-build-profiles.json) / [Global](../../profiles/global/unity-build-profiles.json) | Unity 适配层 | 目标 build 的符号/方法描述 |
 
 启动器的设置与游戏内界面分别保存，默认均为 Paper（纸张）。配色包括苔藓、极光、余烬、纸张、CabbirdHub 及自定义五色，
 支持背景图片及居中/裁剪/拉伸、
@@ -144,6 +144,8 @@ Game=ap
 ```
 
 `unity.playerloop.dispatch` 是**游戏自己的帧边界**，也就是挂游戏域 tick 的正确位置。
+CN / Global 资料分别位于 `profiles/cn/` 和 `profiles/global/`，宿主在发布 Unity 服务前等待模块加载，
+按记录的帧入口字节选择对应文件；活动 Profile 同时用于帧时钟、玩家移动与坐标绑定，入口失配时停止相关功能。
 Profile 没有绑定成功时，依赖它的 Unity 服务会按 `UNAVAILABLE` 降级，
 插件窗口会显示 unavailable 而不是崩溃——`诊断 → 概览 → 游戏运行时与 Profile` 与 `诊断 → 开发者` 能看到级别与原因。
 

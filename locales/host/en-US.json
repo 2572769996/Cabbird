@@ -504,6 +504,8 @@
     "launcher.status.saving_settings": "Saving startup settings",
     "launcher.status.settings_saved": "Startup settings saved",
     "launcher.mode.launch": "Launch",
+    "launcher.client.mainland_china": "CN",
+    "launcher.client.global": "Global",
     "launcher.mode.settings": "Settings",
     "launcher.setting.appearance": "Appearance",
     "launcher.section.unity_launcher_directory": "Launcher directory",

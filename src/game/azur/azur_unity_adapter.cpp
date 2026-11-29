@@ -57,6 +57,7 @@ static bool EntityDirectPositionEnabled() noexcept;
 static void RefreshUnityPlayer();
 static void RefreshUnityPlayerTeleport();
 static void ObserveUnityIl2CppGameThread();
+static bool HasUnityIl2CppGameThread();
 static void ProcessUnityIl2CppDiagnostics();
 static void InitializeUnityIl2CppState();
 static void CancelUnityIl2CppDiagnostics() noexcept;
@@ -1382,6 +1383,13 @@ CabbirdStatusV1 CABBIRD_CALL DumpRun(void*, const CabbirdDumpRequestV1* request,
     std::scoped_lock lock(state.mutex);
     if (state.running.load(std::memory_order_acquire)) {
         *result = state.result; return MakeStatus(CABBIRD_STATUS_V1_CONFLICT, "A dump is already running");
+    }
+    if (!HasUnityIl2CppGameThread()) {
+        state.result = {}; state.result.struct_size = sizeof(state.result);
+        state.result.state = CABBIRD_DUMP_V1_RESULT_UNAVAILABLE;
+        state.message = "Unity Game pump is unavailable; check the frame-clock Profile binding";
+        *result = state.result;
+        return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE, state.message);
     }
     state.result = {}; state.result.struct_size = sizeof(state.result); state.result.state = CABBIRD_DUMP_V1_RESULT_PENDING;
     state.message.clear(); state.classes = 0; state.fields = 0; state.images = 0; state.elapsed = 0;
@@ -7643,6 +7651,9 @@ void ObserveUnityIl2CppGameThread() {
     // Initialize export/layout bindings on the admitted Game thread. Player
     // sampling must also work when nobody has requested a full entity walk.
     if (!il2cpp::Ready()) static_cast<void>(il2cpp::Initialize());
+}
+static bool HasUnityIl2CppGameThread() {
+    return unity_adapter_il2cpp_detail::ComponentState().game_thread.load() != 0;
 }
 
 
