@@ -3508,6 +3508,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
         graphics.device.Get(), graphics.context.Get(), false));
     if (ImGui_ImplDX11_CreateDeviceObjects())
         unitymem::ReleaseCabbirdUiFontAtlas(unitymem::CabbirdUiFontRetention::Minimal);
+    ApplyLauncherDpiScale();
     LoadLogo(graphics);
     auto initial_configuration = launcher_configuration.configuration;
     initial_configuration.language = cabbird::LanguagePreferenceName(language);
