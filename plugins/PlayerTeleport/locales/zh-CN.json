@@ -80,6 +80,8 @@
     "error.hold_release": "无法释放玩家位置锁定（状态 {0}）",
     "error.hold_unavailable": "玩家位置锁定不可用",
     "value.empty": "-",
-    "error.tracked_unavailable": "追踪目标读取不可用"
+    "error.tracked_unavailable": "追踪目标读取不可用",
+    "tracked.other_map": "该任务在另一张地图上",
+    "settings.cross_map": "让游戏带你传送到另一张地图"
   }
 }
