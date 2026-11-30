@@ -113,7 +113,12 @@ struct Context {
     // The question of the game is answered a moment after it was asked.
     std::atomic_bool confirmTransfer{};
     // The jump screen has to be confirmed once per transfer, or it is pressed again every tick.
-    std::atomic_bool jumpPressed{};
+    // The map page stalls while it opens, so the press waits until the page has been seen twice,
+    // and is repeated once at most if the game never asks its question.
+    std::int32_t jumpAttempts{};
+    double jumpTimer{};
+    std::int32_t pageSeen{};
+    std::atomic_bool jumpAnswered{};
     // After a cross-map jump the map changes; the target is read and teleported again once it does.
     std::atomic_bool awaitingArrival{};
     std::atomic<std::uint32_t> mapBeforeTransfer{};
@@ -879,6 +884,7 @@ class TrackedReader final {
         CabbirdIl2CppObjectV1* candidate = nullptr;
         const CabbirdMethodInfoV1* candidateConfirm = nullptr;
         std::string candidateName;
+        bool pressedThisPoll{};
 
         // The game keeps its pages in two groups.
         for (std::int32_t group = 0; group < 2; ++group) {
@@ -904,14 +910,24 @@ class TrackedReader final {
                 auto* pageClass = api_->il2cpp_object_get_class(page);
                 // The jump screen of the big map has to be confirmed by pressing its own entry, the
                 // same call its button makes; the question that follows is answered below.
-                if (!context_.jumpPressed.load() && name.find("BigMap") != std::string::npos) {
-                    if (const auto* jump =
-                            api_->il2cpp_class_get_method_from_name(pageClass, "TeleportAndTraceNodeLogic", 0)) {
-                        CabbirdIl2CppObjectV1* jumpException = nullptr;
-                        api_->il2cpp_runtime_invoke(jump, page, nullptr, &jumpException);
-                        context_.jumpPressed.store(true);
-                        LogInfo(context_, std::string("cross map: the entry of the big map was pressed") +
-                            (jumpException != nullptr ? " (failed)" : ""));
+                if (!context_.jumpAnswered.load() && !pressedThisPoll && context_.jumpAttempts < 4 &&
+                    name.find("BigMap") != std::string::npos) {
+                    // The page is counted once per poll: pressing while it is still opening is what
+                    // gets swallowed, so the first press waits for a second sighting. The scan for
+                    // the question continues in this same poll.
+                    ++context_.pageSeen;
+                    if (context_.pageSeen >= 2 && context_.jumpTimer <= 0.0) {
+                        if (const auto* jump = api_->il2cpp_class_get_method_from_name(
+                                pageClass, "TeleportAndTraceNodeLogic", 0)) {
+                            CabbirdIl2CppObjectV1* jumpException = nullptr;
+                            api_->il2cpp_runtime_invoke(jump, page, nullptr, &jumpException);
+                            pressedThisPoll = true;
+                            ++context_.jumpAttempts;
+                            context_.jumpTimer = 1.0;
+                            LogInfo(context_, "cross map: the entry of the big map was pressed (attempt " +
+                                std::to_string(context_.jumpAttempts) + ")" +
+                                (jumpException != nullptr ? " (failed)" : ""));
+                        }
                     }
                 }
                 // The button of confirmation of the question.
@@ -922,6 +938,7 @@ class TrackedReader final {
                 if (name.find("Tip") != std::string::npos) {
                     if (!AnswerQuestion(page, confirm))
                         return false;
+                    context_.jumpAnswered.store(true);
                     LogInfo(context_, "cross map: the question of the game was answered, the tip is " + name);
                     return true;
                 }
@@ -1654,7 +1671,10 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             // the player may press the button of the task at any moment.
             c.confirmDelay = 20.0;
             c.confirmWait_ = 1.0;
-            c.jumpPressed.store(false);
+            c.jumpAttempts = 0;
+            c.jumpTimer = 0.0;
+            c.pageSeen = 0;
+            c.jumpAnswered.store(false);
             c.confirmTransfer.store(true);
             c.mapBeforeTransfer.store(c.currentMapId.load());
             c.arrivalTimer = 1.0;
@@ -1666,6 +1686,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         // of the task, and the question of the game comes after that.
         if (c.confirmTransfer.load()) {
             c.confirmDelay -= std::max(0.0, delta);
+            c.jumpTimer -= std::max(0.0, delta);
             if (c.confirmDelay <= 0.0) {
                 c.confirmTransfer.store(false);
                 LogInfo(c, "cross map: the game was not asked, so nothing was answered");
