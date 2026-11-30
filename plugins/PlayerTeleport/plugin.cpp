@@ -112,6 +112,16 @@ struct Context {
     std::atomic_bool transferTracedTarget{};
     // The question of the game is answered a moment after it was asked.
     std::atomic_bool confirmTransfer{};
+    // The jump screen has to be confirmed once per transfer, or it is pressed again every tick.
+    std::atomic_bool jumpPressed{};
+    // After a cross-map jump the map changes; the target is read and teleported again once it does.
+    std::atomic_bool awaitingArrival{};
+    std::atomic<std::uint32_t> mapBeforeTransfer{};
+    double arrivalTimer{};
+    double arrivalDeadline{};
+    // Right after a scene change the player is not readable for a moment; the target read waits for it.
+    std::atomic_bool awaitingRead{};
+    double readDeadline{};
     double confirmDelay{};
     double confirmWait_{};
     // The pages of the game are told once, so the search can be followed.
@@ -861,6 +871,7 @@ class TrackedReader final {
         CabbirdIl2CppObjectV1* candidate = nullptr;
         const CabbirdMethodInfoV1* candidateConfirm = nullptr;
         std::string candidateName;
+
         // The game keeps its pages in two groups.
         for (std::int32_t group = 0; group < 2; ++group) {
             auto value = group;
@@ -883,6 +894,18 @@ class TrackedReader final {
                 if (page == nullptr) continue;
                 const auto name = ClassName(page);
                 auto* pageClass = api_->il2cpp_object_get_class(page);
+                // The jump screen of the big map has to be confirmed by pressing its own entry, the
+                // same call its button makes; the question that follows is answered below.
+                if (!context_.jumpPressed.load() && name.find("BigMap") != std::string::npos) {
+                    if (const auto* jump =
+                            api_->il2cpp_class_get_method_from_name(pageClass, "TeleportAndTraceNodeLogic", 0)) {
+                        CabbirdIl2CppObjectV1* jumpException = nullptr;
+                        api_->il2cpp_runtime_invoke(jump, page, nullptr, &jumpException);
+                        context_.jumpPressed.store(true);
+                        LogInfo(context_, std::string("cross map: the entry of the big map was pressed") +
+                            (jumpException != nullptr ? " (failed)" : ""));
+                    }
+                }
                 // The button of confirmation of the question.
                 const auto* confirm = api_->il2cpp_class_get_method_from_name(pageClass, "OnClick_Confirm", 0);
                 if (confirm == nullptr) continue;
@@ -901,6 +924,7 @@ class TrackedReader final {
                 }
             }
         }
+
         // The question of the game is not always a tip, and when there is no
         // tip the only window that can be answered is taken.
         if (candidate != nullptr) {
@@ -1376,6 +1400,17 @@ CabbirdStatusV1 CABBIRD_CALL TransferTracedTargetCallback(void* raw, const Cabbi
     }
     return cabbird::sdk::Ok();
 }
+CabbirdStatusV1 CABBIRD_CALL PollMapCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    if (api == nullptr)
+        return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
+    try {
+        TrackedReader(c, api).ReadCurrentMap();
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+    return cabbird::sdk::Ok();
+}
 CabbirdStatusV1 CABBIRD_CALL ConfirmTransferCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
     if (api == nullptr)
@@ -1439,6 +1474,18 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         const bool buttonRead = c.readTracked.exchange(false);
         const bool can_read =
             live && c.il2cpp && c.il2cpp->with_runtime && c.dictionaryStride != 0;
+        if (c.awaitingRead.load()) {
+            c.readDeadline -= std::max(0.0, delta);
+            if (can_read) {
+                c.awaitingRead.store(false);
+                c.pendingTracedTarget.store(true);
+                c.readTracedTarget.store(true);
+                LogInfo(c, "arrival: the player is readable, reading the target");
+            } else if (c.readDeadline <= 0.0) {
+                c.awaitingRead.store(false);
+                LogFailure(c, c.text.Text("error.tracked_unavailable", "Tracked target reading is unavailable"));
+            }
+        }
         if (buttonRead || hotkeyRead) {
             if (can_read) {
                 c.tracked.store(std::shared_ptr<const TrackedTarget>{});
@@ -1512,6 +1559,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         }
         if (c.teleportTracedTarget.exchange(false)) {
             const bool crossMap = c.tracedTargetCrossMap.load();
+
             LogInfo(c, crossMap ? "the traced task stands in another map"
                                  : "the traced task stands in the map of the player");
             if (crossMap && c.settings.crossMap != 0) {
@@ -1532,6 +1580,30 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
                 }
             }
         }
+        // Once the game has moved the player to the other map, read the target again there and let
+        // the ordinary position teleport finish the trip.
+        if (c.awaitingArrival.load()) {
+            c.arrivalDeadline -= std::max(0.0, delta);
+            c.arrivalTimer -= std::max(0.0, delta);
+            if (c.arrivalDeadline <= 0.0) {
+                c.awaitingArrival.store(false);
+                LogInfo(c, "arrival: the map never changed");
+            } else if (c.arrivalTimer <= 0.0) {
+                c.arrivalTimer = 0.5;
+                if (c.il2cpp && c.il2cpp->with_runtime)
+                    c.il2cpp->with_runtime(c.il2cpp->user, PollMapCallback, &c);
+                const auto now = c.currentMapId.load();
+                const auto before = c.mapBeforeTransfer.load();
+                if (now != 0 && before != 0 && now != before) {
+                    c.awaitingArrival.store(false);
+                    c.confirmTransfer.store(false);
+                    c.awaitingRead.store(true);
+                    c.readDeadline = 20.0;
+                    LogInfo(c, "arrival: map " + std::to_string(before) + " -> " + std::to_string(now) +
+                        ", the target is read once the player is readable");
+                }
+            }
+        }
         if (c.transferTracedTarget.exchange(false)) {
             if (c.il2cpp && c.il2cpp->with_runtime)
                 c.il2cpp->with_runtime(c.il2cpp->user, TransferTracedTargetCallback, &c);
@@ -1539,7 +1611,12 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             // the player may press the button of the task at any moment.
             c.confirmDelay = 20.0;
             c.confirmWait_ = 1.0;
+            c.jumpPressed.store(false);
             c.confirmTransfer.store(true);
+            c.mapBeforeTransfer.store(c.currentMapId.load());
+            c.arrivalTimer = 1.0;
+            c.arrivalDeadline = 120.0;
+            c.awaitingArrival.store(true);
         }
         // The question of the game is looked for while the player is on the
         // way to the task. The player may need a moment to press the button
