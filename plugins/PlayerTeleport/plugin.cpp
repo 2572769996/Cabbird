@@ -121,6 +121,13 @@ struct Context {
     double arrivalDeadline{};
     // Right after a scene change the player is not readable for a moment; the target read waits for it.
     std::atomic_bool awaitingRead{};
+    // After the jump the game is still placing the player; a write in that window is ignored.
+    std::atomic_bool settleArmed{};
+    double settleTimer{};
+    std::atomic_bool verifyArmed{};
+    double verifyTimer{};
+    std::array<double, 3> expected{};
+    std::int32_t retries{};
     double readDeadline{};
     double confirmDelay{};
     double confirmWait_{};
@@ -413,6 +420,7 @@ void ApplyControlled(Context& c, const EntityMove& move, const CabbirdUnityPlaye
         return;
     }
     if (!PlayerValid(player) || move.entity != player.entity_id || move.scene != player.generation) {
+
         c.busy.store(false);
         return;
     }
@@ -1478,9 +1486,10 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             c.readDeadline -= std::max(0.0, delta);
             if (can_read) {
                 c.awaitingRead.store(false);
-                c.pendingTracedTarget.store(true);
-                c.readTracedTarget.store(true);
-                LogInfo(c, "arrival: the player is readable, reading the target");
+                c.settleArmed.store(true);
+                c.settleTimer = 2.0;
+                c.retries = 0;
+                LogInfo(c, "arrival: the player is readable, waiting for the game to settle");
             } else if (c.readDeadline <= 0.0) {
                 c.awaitingRead.store(false);
                 LogFailure(c, c.text.Text("error.tracked_unavailable", "Tracked target reading is unavailable"));
@@ -1510,6 +1519,37 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             } else if (hotkeyRead) {
                 LogFailure(c, c.text.Text("error.tracked_unavailable",
                                           "Tracked target reading is unavailable"));
+            }
+        }
+        if (c.settleArmed.load()) {
+            c.settleTimer -= std::max(0.0, delta);
+            if (c.settleTimer <= 0.0) {
+                c.settleArmed.store(false);
+                c.pendingTracedTarget.store(true);
+                c.readTracedTarget.store(true);
+                LogInfo(c, "arrival: reading the target after the wait");
+            }
+        }
+        if (c.verifyArmed.load()) {
+            c.verifyTimer -= std::max(0.0, delta);
+            if (c.verifyTimer <= 0.0) {
+                c.verifyArmed.store(false);
+                const auto placed = ReadPlayer(c.player);
+                if (PlayerValid(placed)) {
+                    const auto dx = placed.position[0] - c.expected[0];
+                    const auto dy = placed.position[1] - c.expected[1];
+                    const auto dz = placed.position[2] - c.expected[2];
+                    const auto distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (distance > 5.0 && c.retries < 2) {
+                        ++c.retries;
+                        LogInfo(c, "arrival: the teleport did not take (" + Number(distance) + " m), retrying");
+                        c.pendingTracedTarget.store(true);
+                        c.readTracedTarget.store(true);
+                    } else {
+                        LogInfo(c, "arrival: the teleport is done (" + Number(distance) + " m)");
+                        c.retries = 0;
+                    }
+                }
             }
         }
         if (c.readTracedTarget.exchange(false)) {
@@ -1575,6 +1615,9 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
                     QueueToPosition(c, player, position);
                     if (!c.busy.load(std::memory_order_relaxed))
                         ReleaseMotionHold(c);
+                    c.expected = position;
+                    c.verifyTimer = 2.5;
+                    c.verifyArmed.store(true);
                 } else {
                     LogFailure(c, c.text.Text("log.no_traced_target", "No traced target position is available"));
                 }
