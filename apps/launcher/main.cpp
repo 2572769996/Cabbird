@@ -1795,6 +1795,7 @@ Graphics* g_graphics{};
 float g_launcher_dpi_scale{1.0f};
 bool g_launcher_dpi_changed{};
 bool g_launcher_hotkey_capture{};
+bool g_update_prompt_requested{};
 std::optional<std::uint32_t> g_launcher_captured_hotkey;
 
 bool IsLauncherHotkeyModifier(const std::uint32_t key) noexcept {
@@ -1867,6 +1868,9 @@ void ApplyLauncherDpiScale() noexcept {
         ImGui::GetStyle().Colors[ImGuiCol_Text] = {0.0f, 0.0f, 0.0f, 1.0f};
         ImGui::GetStyle().Colors[ImGuiCol_TextDisabled] = {0.29f, 0.30f, 0.29f, 1.0f};
     }
+    // Match Anomaly's launcher: glass supplies the popup body, without a dim veil.
+    if (cabbird::glass::Active()) ImGui::GetStyle().Colors[ImGuiCol_PopupBg].w = 0.0f;
+    ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
     g_launcher_dpi_changed = false;
     if (g_graphics != nullptr) g_graphics->redraw_required = true;
 }
@@ -2420,6 +2424,21 @@ void DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
                                          : cabbird::launcher::AzurPromiliaClient::MainlandChina);
         g_launcher_hotkey_capture = false;
     }
+    if (snapshot.update.phase == LauncherUpdatePhase::Available &&
+        !snapshot.update.remote_version.empty()) {
+        ImGui::SameLine(0.0f, Scale(12.0f));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
+            (options.height * g_launcher_dpi_scale - ButtonHeight(38.0f)) * 0.5f);
+        LauncherChipStyle style;
+        style.tint = ImVec4(1.0f, 0.639f, 0.102f, 1.0f);
+        style.tint_strength = 0.86f;
+        style.ink = ThemeColor(unitymem::CabbirdUiTheme().inverse_text);
+        if (LauncherChip(Format(translator, cabbird::MessageId::LauncherUpdateAvailable,
+                {snapshot.update.remote_version}).c_str(),
+                ImVec2(0.0f, ButtonHeight(38.0f)), true, style)) {
+            g_update_prompt_requested = true;
+        }
+    }
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
@@ -2749,8 +2768,6 @@ void DrawBackgroundSettings(HWND window, const LauncherActions& actions, const L
     ImGui::EndDisabled();
     ImGui::EndChild();
 }
-
-bool g_update_prompt_requested{};
 
 std::string Num(double value, int precision) {
     char text[64]{};
