@@ -509,7 +509,7 @@
     "launcher.status.open_official_launcher_failed": "无法打开官方启动器，错误码 {0}",
     "launcher.status.official_launcher_requested": "官方启动器正在启动",
     "launcher.status.opening_official_launcher": "正在打开官方启动器",
-    "launcher.client.japan": "日服",
+    "launcher.client.japan": "JP",
     "launcher.action.open_japanese_launcher": "打开日服启动器",
     "launcher.mode.settings": "设置",
     "launcher.setting.appearance": "外观",

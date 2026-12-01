@@ -237,7 +237,7 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 
 只对当前受控玩家的伤害生效：伤害元素的攻击者或来源不是受控角色时保持游戏原本的随机值，
 怪物与 Boss 的暴击率不受影响。方法按完整类型与签名在运行时元数据中解析，暴击随机值、攻击者与来源字段在安装钩子前
-用 `cabbird.unity.metadata` 逐项校验偏移与尺寸，字段偏移来自随包 `profile/cn`、`profile/global`；
+用 `cabbird.unity.metadata` 逐项校验偏移与尺寸，字段偏移来自随包 `profile/cn`、`profile/global`、`profile/jp`；
 元数据与 Profile 不匹配或 Profile 缺失时停止功能并写入日志。保存项：启用状态。
 
 ## 反虚化（No Camera Fade）

@@ -25,10 +25,10 @@ foreach ($name in $Plugin) {
         $allowedPaths = @($profilePath) + $clientPaths
         $existingProfiles = @($allowedPaths | Where-Object { Test-Path -LiteralPath $_ })
         $clientProfiles = @($clientPaths | Where-Object { Test-Path -LiteralPath $_ })
-        $missingBase = @($clientPaths[0], $clientPaths[1] |
+        $missingClients = @($clientPaths |
             Where-Object { $clientProfiles -cnotcontains $_ })
-        if ($clientProfiles.Count -ne 0 -and $missingBase.Count -ne 0) {
-            throw 'Client-specific compatibility data requires cn and global documents; jp is optional'
+        if ($clientProfiles.Count -ne 0 -and $missingClients.Count -ne 0) {
+            throw 'Client-specific compatibility data requires cn, global and jp documents'
         }
         if ($clientProfiles.Count -ne 0 -and (Test-Path -LiteralPath $profilePath)) {
             throw 'Use either a client-independent canonical document or the cn/global/jp documents'
