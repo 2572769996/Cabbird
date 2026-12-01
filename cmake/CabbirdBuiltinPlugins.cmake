@@ -80,6 +80,11 @@ cabbird_add_plugin(NoCameraFade
     PACKAGE_NAME NoCameraFade)
 target_compile_options(NoCameraFade PRIVATE /utf-8)
 
+cabbird_add_plugin(SpecialKiboMarkers
+    SOURCES plugins/SpecialKiboMarkers/plugin.cpp
+    MANIFEST plugins/SpecialKiboMarkers/manifest.json
+    PACKAGE_NAME SpecialKiboMarkers)
+
 cabbird_add_plugin(Collectibles
     SOURCES plugins/Collectibles/plugin.cpp
     MANIFEST plugins/Collectibles/manifest.json

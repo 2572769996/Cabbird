@@ -17,6 +17,7 @@
 | Story Tools | `cabbird.story-tools` | 剧情跳过、自动播放与播放速度 |
 | Free Flight | `cabbird.free-flight` | 镜头方向自由移动、升降与悬停 |
 | God Mode | `cabbird.god-mode` | 当前受控英雄的游戏原生无敌效果 |
+| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 无视距离同时显示多个特殊奇波的原生引导图标 |
 | Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
 | Auto Puzzle | `cabbird.auto-puzzle` | 原生解谜完成流程与可选的附近修理确认 |
 | Auto Loot | `cabbird.auto-loot` | 按距离与 Action 白名单执行附近原生交互 |
@@ -56,6 +57,13 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 `Cabbird/state/ui-window-state.json`。
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
+
+## Special Kibo Markers
+
+在插件管理器中启用后，当前世界已收到刷新信息的特殊奇波同时显示原生引导图标与距离，
+远处目标可使用游戏已有的刷新坐标，不要求对应实体已加载。近处目标也保留同款引导图标。
+捕获、刷新信息移除和场景切换由游戏原有流程更新，停用时恢复原生距离范围。
+此插件没有独立窗口或额外设置，加载开关由宿主保存。
 
 ## Entity Overlay
 
