@@ -214,7 +214,7 @@ std::filesystem::path DefaultUnityBuildProfilePath(const std::filesystem::path& 
 std::filesystem::path MatchingUnityBuildProfilePath(
     const std::filesystem::path& runtime_root, std::string* error) {
     std::string failures;
-    for (const auto client : {L"cn", L"global"}) {
+    for (const auto client : {L"cn", L"global", L"jp"}) {
         const auto path = runtime_root / L"profiles" / client / L"unity-build-profiles.json";
         std::string reason;
         const auto profile = UnityBuildProfile::LoadFromFile(path, &reason);

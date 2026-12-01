@@ -19,22 +19,24 @@ foreach ($name in $Plugin) {
         $directory = Join-Path $root $name
         $manifest = Get-Content -LiteralPath (Join-Path $directory 'manifest.json') -Raw | ConvertFrom-Json
         $profilePath = [System.IO.Path]::GetFullPath((Join-Path $directory 'profile/compatibility.profile.json'))
-        $clientPaths = @('cn', 'global' | ForEach-Object {
+        $clientPaths = @('cn', 'global', 'jp' | ForEach-Object {
             [System.IO.Path]::GetFullPath((Join-Path $directory "profile/$_/compatibility.profile.json"))
         })
         $allowedPaths = @($profilePath) + $clientPaths
         $existingProfiles = @($allowedPaths | Where-Object { Test-Path -LiteralPath $_ })
         $clientProfiles = @($clientPaths | Where-Object { Test-Path -LiteralPath $_ })
-        if ($clientProfiles.Count -ne 0 -and $clientProfiles.Count -ne 2) {
-            throw 'Client-specific compatibility data requires both cn and global documents'
+        $missingBase = @($clientPaths[0], $clientPaths[1] |
+            Where-Object { $clientProfiles -cnotcontains $_ })
+        if ($clientProfiles.Count -ne 0 -and $missingBase.Count -ne 0) {
+            throw 'Client-specific compatibility data requires cn and global documents; jp is optional'
         }
         if ($clientProfiles.Count -ne 0 -and (Test-Path -LiteralPath $profilePath)) {
-            throw 'Use either a client-independent canonical document or the cn/global pair'
+            throw 'Use either a client-independent canonical document or the cn/global/jp documents'
         }
         $profileFiles = @(Get-ChildItem -LiteralPath $directory -Recurse -File -Filter '*.profile.json')
         foreach ($file in $profileFiles) {
             if ($allowedPaths -cnotcontains $file.FullName) {
-                throw "Compatibility data must use canonical or cn/global compatibility.profile.json: $($file.FullName)"
+                throw "Compatibility data must use canonical or cn/global/jp compatibility.profile.json: $($file.FullName)"
             }
         }
         $profileDirectory = Join-Path $directory 'profile'

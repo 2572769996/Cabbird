@@ -5,7 +5,8 @@ Cabbird 分开保存兼容数据和执行合同。插件包中的 Profile 记录
 解析真实的方法与字段，不向插件暴露内部 `MethodInfo` 布局。
 
 插件自带的签名、RVA、入口字节、固定偏移、虚表槽位、版本相关记录尺寸和步长，统一存放在
-`profile/cn/compatibility.profile.json` 与 `profile/global/compatibility.profile.json`；
+`profile/cn/compatibility.profile.json`、`profile/global/compatibility.profile.json` 与
+`profile/jp/compatibility.profile.json`；
 每个客户端内，一个插件的不同能力共用这一份文件。客户端无关的第三方包仍可使用
 `profile/compatibility.profile.json`。仅使用宿主服务或经名称、
 类型、尺寸校验的运行时元数据、没有自带固定兼容数据的插件不需要空文件，也不复制宿主 Profile。
@@ -13,7 +14,8 @@ Cabbird 分开保存兼容数据和执行合同。插件包中的 Profile 记录
 从构建包和安装包移除。实现侧仍保留调用 ABI、`sizeof` / `offsetof`、范围、对齐与字段关系校验，
 资料声明的尺寸必须与实际使用的本机表示及运行时元数据一致。
 
-宿主的 `profiles/cn/unity-build-profiles.json` 与 `profiles/global/unity-build-profiles.json` 在 Lifecycle / Worker 读取。方法条目声明
+宿主的 `profiles/cn/unity-build-profiles.json`、`profiles/global/unity-build-profiles.json` 与
+`profiles/jp/unity-build-profiles.json` 在 Lifecycle / Worker 读取。方法条目声明
 `type`、`method`、`returnType`、`parameterTypes`、`static`、RVA 与入口字节。
 `UnityBuildProfile::Resolve` 只验证模块、可执行入口及字节，用于在 Game 帧尚未建立时引导帧时钟；
 `ResolveInGame` 在活动 Game 域匹配完整元数据方法形状，再使用经过验证的 Profile 路线。

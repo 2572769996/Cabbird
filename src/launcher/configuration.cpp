@@ -21,9 +21,8 @@ namespace cabbird::launcher {
 namespace {
 
 constexpr std::uint64_t kMaximumConfigurationBytes = 64U * 1024U;
-constexpr std::wstring_view kGameExecutableName = L"AzurPromilia.exe";
-constexpr std::wstring_view kLauncherExecutableName = L"launcher.exe";
-constexpr std::wstring_view kLauncherExecutableNameGlobal = L"launcher.exe";
+// The Yostar launcher installs beside its game directory in a fixed sibling name.
+constexpr std::wstring_view kJapaneseLauncherDirectoryName = L"AZUPRO_JP_Gamelauncher";
 
 std::string ValidLauncherTheme(const std::string_view name) {
     const auto palette = ParseCabbirdUiPalette(name);
@@ -56,13 +55,21 @@ CabbirdUiColor ReadHexColor(const nlohmann::json& object, const char* key,
         static_cast<float>(rgb & 255U) / 255.0f, 1.0f};
 }
 
-std::wstring_view LauncherExecutableName(const AzurPromiliaClient client) noexcept {
-    return client == AzurPromiliaClient::Global
-        ? kLauncherExecutableNameGlobal : kLauncherExecutableName;
+std::wstring_view GameDirectoryName(const AzurPromiliaClient client) noexcept {
+    switch (client) {
+    case AzurPromiliaClient::Global: return L"AzurPromilia_TC_game";
+    case AzurPromiliaClient::Japan: return L"AZUPRO_JP";
+    default: return L"AzurPromilia_Game";
+    }
 }
 
-std::wstring_view GameDirectoryName(const AzurPromiliaClient client) noexcept {
-    return client == AzurPromiliaClient::Global ? L"AzurPromilia_TC_game" : L"AzurPromilia_Game";
+// The persisted client key matches the packaged profile directory name.
+std::string_view ClientKey(const AzurPromiliaClient client) noexcept {
+    switch (client) {
+    case AzurPromiliaClient::Global: return "global";
+    case AzurPromiliaClient::Japan: return "jp";
+    default: return "mainlandChina";
+    }
 }
 
 class RegistryKey final {
@@ -106,13 +113,16 @@ bool IsRegularFile(const std::filesystem::path& path) noexcept {
     return regular && !error;
 }
 
-// Both AP launchers are launcher.exe. Their sibling game directories identify
-// the client; custom layouts remain usable through explicitly selected paths.
+// The launchers and game executables identify their client; sibling directories
+// distinguish the CN/Global builds that share executable names. Custom layouts
+// remain usable through explicitly selected paths.
 bool MatchesClientInstallation(std::filesystem::path directory, const AzurPromiliaClient client) {
     for (unsigned depth = 0; depth < 3 && !directory.empty(); ++depth) {
-        for (const auto candidate : {AzurPromiliaClient::MainlandChina, AzurPromiliaClient::Global}) {
+        for (const auto candidate : {AzurPromiliaClient::MainlandChina, AzurPromiliaClient::Global,
+                 AzurPromiliaClient::Japan}) {
             if (NameEquals(directory, GameDirectoryName(candidate)) ||
-                IsRegularFile(directory / GameDirectoryName(candidate) / kGameExecutableName))
+                IsRegularFile(directory / GameDirectoryName(candidate) /
+                    GameExecutableName(candidate)))
                 return client == candidate;
         }
         directory = directory.parent_path();
@@ -271,6 +281,17 @@ void CollectUninstallLocations(
         }
         const auto display_name = ReadRegistryString(entry.Get(), L"DisplayName");
         const auto display_icon = ReadRegistryString(entry.Get(), L"DisplayIcon");
+        if (client == AzurPromiliaClient::Japan) {
+            // The Yostar installer registers the launcher under its own name, so the
+            // executable in DisplayIcon is the only evidence of the client here.
+            if (display_icon) {
+                const auto executable = ExecutableFromCommand(*display_icon);
+                if (NameEquals(executable, LauncherExecutableName(client))) {
+                    result.launcher_executables.push_back(executable);
+                }
+            }
+            continue;
+        }
         if ((!display_name || !LooksLikeAzurPromilia(*display_name)) &&
             (!display_icon || !LooksLikeAzurPromilia(*display_icon))) {
             continue;
@@ -323,14 +344,21 @@ void AddNamedRoots(
     for (const auto name : names) roots.push_back(parent / name);
 }
 
-SystemLocations CollectSystemLocations(const AzurPromiliaClient client) {
+SystemLocations CollectRegisteredLocations(const AzurPromiliaClient client) {
     SystemLocations result;
     for (const HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        // Only machine registrations can approve a Japanese launcher.
+        if (client == AzurPromiliaClient::Japan && hive == HKEY_CURRENT_USER) continue;
         CollectAppPath(result, hive, KEY_WOW64_64KEY, client);
         CollectAppPath(result, hive, KEY_WOW64_32KEY, client);
         CollectUninstallLocations(result, hive, KEY_WOW64_64KEY, client);
         CollectUninstallLocations(result, hive, KEY_WOW64_32KEY, client);
     }
+    return result;
+}
+
+SystemLocations CollectSystemLocations(const AzurPromiliaClient client) {
+    auto result = CollectRegisteredLocations(client);
     for (const wchar_t* variable : {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"}) {
         if (const auto parent = EnvironmentPath(variable)) AddNamedRoots(result.roots, *parent, client);
     }
@@ -357,6 +385,23 @@ void AddUnique(
             return PathKey(existing) == key;
         })) {
         paths.push_back(std::move(path));
+    }
+}
+
+void ApplyRegisteredLauncher(LauncherClientConfiguration& result) {
+    std::vector<std::filesystem::path> candidates;
+    for (const auto& executable : CollectRegisteredLocations(AzurPromiliaClient::Japan).launcher_executables) {
+        if (executable.is_absolute() &&
+            IsAzurPromiliaLauncherExecutable(executable, AzurPromiliaClient::Japan)) {
+            AddUnique(candidates, executable);
+        }
+    }
+    if (candidates.size() == 1) {
+        if (result.launcher_executable.empty()) {
+            result.launcher_executable = candidates.front();
+        }
+        result.launcher_executable_approved =
+            PathKey(result.launcher_executable) == PathKey(candidates.front());
     }
 }
 
@@ -387,7 +432,7 @@ std::optional<std::filesystem::path> FindGameDirectory(
     for (const auto& root : roots) {
         for (const auto relative : candidates) {
             const auto directory = relative.empty() ? root : root / relative;
-            if (IsAzurPromiliaGameDirectory(directory) && MatchesClientInstallation(directory, client))
+            if (IsAzurPromiliaGameDirectory(directory, client) && MatchesClientInstallation(directory, client))
                 return directory.lexically_normal();
         }
     }
@@ -429,7 +474,70 @@ std::optional<std::filesystem::path> FindLauncherExecutable(
     return std::nullopt;
 }
 
+// The Japanese client ships its own launcher that lives beside the game directory
+// instead of inside the install root, and its game directory only exists after the
+// launcher has downloaded the client. Resolve it from the paths the user already
+// has, then from the machine registration; never from a broad filesystem sweep,
+// because the launcher's install root also contains other Yostar titles.
+LauncherClientConfiguration DiscoverJapaneseInstallation(
+    const LauncherClientConfiguration& preferred, const LauncherDiscoveryOptions& options) {
+    const auto client = AzurPromiliaClient::Japan;
+    const auto valid_game = [client](const std::filesystem::path& path) {
+        return IsAzurPromiliaGameDirectory(path, client);
+    };
+    const auto valid_launcher = [client](const std::filesystem::path& path) {
+        return IsAzurPromiliaLauncherExecutable(path, client);
+    };
+    const auto sibling_game = [client](const std::filesystem::path& launcher) {
+        return launcher.parent_path().parent_path() / GameDirectoryName(client);
+    };
+    LauncherClientConfiguration result;
+    if (valid_game(preferred.game_directory)) {
+        result.game_directory = preferred.game_directory.lexically_normal();
+    }
+    if (result.game_directory.empty()) {
+        for (const auto& executable : options.running_game_executables) {
+            if (!NameEquals(executable, GameExecutableName(client)) ||
+                !valid_game(executable.parent_path())) continue;
+            result.game_directory = executable.parent_path().lexically_normal();
+            break;
+        }
+    }
+    if (valid_launcher(preferred.launcher_executable)) {
+        result.launcher_executable = preferred.launcher_executable.lexically_normal();
+        result.launcher_executable_approved = preferred.launcher_executable_approved;
+    }
+    if (options.include_system_locations && !result.launcher_executable_approved) {
+        ApplyRegisteredLauncher(result);
+    }
+    if (result.launcher_executable.empty()) {
+        for (const auto& executable : options.running_launcher_executables) {
+            if (!valid_launcher(executable)) continue;
+            result.launcher_executable = executable.lexically_normal();
+            break;
+        }
+    }
+    if (result.launcher_executable.empty() && !result.game_directory.empty()) {
+        const auto sibling = result.game_directory.parent_path() /
+            kJapaneseLauncherDirectoryName / LauncherExecutableName(client);
+        if (valid_launcher(sibling)) result.launcher_executable = sibling.lexically_normal();
+    }
+    if (result.game_directory.empty() && !result.launcher_executable.empty()) {
+        const auto sibling = sibling_game(result.launcher_executable);
+        if (valid_game(sibling)) result.game_directory = sibling.lexically_normal();
+    }
+    return result;
+}
+
 }  // namespace
+
+std::wstring_view GameExecutableName(const AzurPromiliaClient client) noexcept {
+    return client == AzurPromiliaClient::Japan ? L"AzurPromiliaJP.exe" : L"AzurPromilia.exe";
+}
+
+std::wstring_view LauncherExecutableName(const AzurPromiliaClient client) noexcept {
+    return client == AzurPromiliaClient::Japan ? L"AZUPRO_JP_Gamelauncher.exe" : L"launcher.exe";
+}
 
 std::filesystem::path LauncherConfigurationPath(
     const std::filesystem::path& payload_root) noexcept {
@@ -476,7 +584,7 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
         } else if (schema_version == 2 && document.contains("clients") &&
                    document.at("clients").is_object()) {
             const auto& clients = document.at("clients");
-            const auto read_client = [&](const char* key, LauncherClientConfiguration& client) {
+            const auto read_client = [&](const std::string_view key, LauncherClientConfiguration& client) {
                 if (!clients.contains(key) || !clients.at(key).is_object()) return;
                 const auto& value = clients.at(key);
                 client.game_directory = Utf8Wide(
@@ -486,9 +594,11 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
             };
             read_client("mainlandChina", result.configuration.mainland_china);
             read_client("global", result.configuration.global);
-            result.configuration.selected_client =
-                document.value("selectedClient", std::string{}) == "global"
-                    ? AzurPromiliaClient::Global : AzurPromiliaClient::MainlandChina;
+            read_client(ClientKey(AzurPromiliaClient::Japan), result.configuration.japan);
+            const auto selected = document.value("selectedClient", std::string{});
+            for (const auto client : {AzurPromiliaClient::Global, AzurPromiliaClient::Japan}) {
+                if (selected == ClientKey(client)) result.configuration.selected_client = client;
+            }
         } else {
             throw std::invalid_argument("unsupported launcher configuration shape");
         }
@@ -592,11 +702,11 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
                 {"skippedVersion", configuration.update.skipped_version},
             }},
             {"view", {{"frameRateLimit", LauncherFrameRatePreset(configuration.frame_rate_limit)}}},
-            {"selectedClient", configuration.selected_client == AzurPromiliaClient::Global
-                ? "global" : "mainlandChina"},
+            {"selectedClient", std::string(ClientKey(configuration.selected_client))},
             {"clients", {
                 {"mainlandChina", client_document(configuration.mainland_china)},
                 {"global", client_document(configuration.global)},
+                {"jp", client_document(configuration.japan)},
             }},
         };
         const std::string text = document.dump(2) + '\n';
@@ -641,9 +751,10 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
     return result;
 }
 
-bool IsAzurPromiliaGameDirectory(const std::filesystem::path& directory) noexcept {
+bool IsAzurPromiliaGameDirectory(
+    const std::filesystem::path& directory, const AzurPromiliaClient client) noexcept {
     try {
-        return !directory.empty() && IsRegularFile(directory / kGameExecutableName);
+        return !directory.empty() && IsRegularFile(directory / GameExecutableName(client));
     } catch (...) {
         return false;
     }
@@ -653,7 +764,8 @@ bool IsAzurPromiliaLauncherExecutable(
     const std::filesystem::path& executable, const AzurPromiliaClient client) noexcept {
     try {
         return NameEquals(executable, LauncherExecutableName(client)) &&
-            IsRegularFile(executable) && MatchesClientInstallation(executable.parent_path(), client);
+            IsRegularFile(executable) && (client == AzurPromiliaClient::Japan ||
+                MatchesClientInstallation(executable.parent_path(), client));
     } catch (...) {
         return false;
     }
@@ -662,8 +774,11 @@ bool IsAzurPromiliaLauncherExecutable(
 LauncherClientConfiguration DiscoverLauncherConfiguration(
     const LauncherClientConfiguration& preferred,
     const LauncherDiscoveryOptions& options) {
+    if (options.client == AzurPromiliaClient::Japan) {
+        return DiscoverJapaneseInstallation(preferred, options);
+    }
     LauncherClientConfiguration result;
-    if (IsAzurPromiliaGameDirectory(preferred.game_directory) &&
+    if (IsAzurPromiliaGameDirectory(preferred.game_directory, options.client) &&
         MatchesClientInstallation(preferred.game_directory, options.client)) {
         result.game_directory = preferred.game_directory.lexically_normal();
     }
@@ -687,7 +802,7 @@ LauncherClientConfiguration DiscoverLauncherConfiguration(
     }
 
     for (const auto& executable : game_executables) {
-        if (NameEquals(executable, kGameExecutableName) && IsRegularFile(executable) &&
+        if (NameEquals(executable, GameExecutableName(options.client)) && IsRegularFile(executable) &&
             MatchesClientInstallation(executable.parent_path(), options.client)) {
             if (result.game_directory.empty()) {
                 result.game_directory = executable.parent_path().lexically_normal();
