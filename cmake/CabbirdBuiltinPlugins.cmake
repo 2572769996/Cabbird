@@ -125,6 +125,24 @@ cabbird_add_plugin(AutoLoot
     PACKAGE_NAME AutoLoot)
 target_link_libraries(AutoLoot PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(FpsUnlock
+    SOURCES plugins/FpsUnlock/plugin.cpp
+    MANIFEST plugins/FpsUnlock/manifest.json
+    PACKAGE_NAME FpsUnlock)
+target_link_libraries(FpsUnlock PRIVATE nlohmann_json::nlohmann_json)
+
+cabbird_add_plugin(GlobalSpeed
+    SOURCES plugins/GlobalSpeed/plugin.cpp
+    MANIFEST plugins/GlobalSpeed/manifest.json
+    PACKAGE_NAME GlobalSpeed)
+target_link_libraries(GlobalSpeed PRIVATE nlohmann_json::nlohmann_json)
+
+cabbird_add_plugin(AlwaysCrit
+    SOURCES plugins/AlwaysCrit/plugin.cpp
+    MANIFEST plugins/AlwaysCrit/manifest.json
+    PACKAGE_NAME AlwaysCrit)
+target_link_libraries(AlwaysCrit PRIVATE nlohmann_json::nlohmann_json)
+
 endif()
 
 # Each preview build refreshes the same package inventory as the release.
