@@ -284,6 +284,9 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
             g_window->menu_hotkey.RecordKeyDown(static_cast<unsigned>(wparam), (lparam & 0x40000000L) != 0);
             g_window->hide_all_hotkey.RecordKeyDown(static_cast<unsigned>(wparam), (lparam & 0x40000000L) != 0);
+        } else if (message == WM_KEYUP || message == WM_SYSKEYUP) {
+            g_window->menu_hotkey.RecordKeyUp(static_cast<unsigned>(wparam));
+            g_window->hide_all_hotkey.RecordKeyUp(static_cast<unsigned>(wparam));
         } else if (message == WM_KILLFOCUS || (message == WM_ACTIVATEAPP && wparam == FALSE)) {
             g_window->menu_hotkey.Reset();
             g_window->hide_all_hotkey.Reset();
@@ -1288,8 +1291,10 @@ public:
                 phase_started = measure ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
             }
-            DrawFirstRunNoticePopup(notice_visible);
         }
+        // The notice owns a modal window; it must still be submitted when the
+        // shell's placeholder is clipped or skips its contents.
+        DrawFirstRunNoticePopup(notice_visible);
         if (!notice_pending && !shell_collapsed && !ManagementShellCollapsed()) {
             float width{};
             float height{};
@@ -6288,30 +6293,29 @@ private:
     }
 
     void DrawFirstRunNoticePopup(const bool pending) {
-        if (!pending) {
-            notice_popup_opened_ = false;
-            return;
-        }
+        if (!pending) return;
         // Id is not localized; the document heading is the title.
         constexpr const char* kNoticePopupId = "first-run-notice";
-        if (!notice_popup_opened_) {
+        // ImGui can retire an inactive popup while the display is minimized or
+        // all UI is hidden. A separate "opened" flag then leaves an invisible
+        // notice capturing input forever after the viewport returns.
+        if (!ImGui::IsPopupOpen(kNoticePopupId)) {
             ImGui::OpenPopup(kNoticePopupId);
-            notice_popup_opened_ = true;
         }
         // Sized against the viewport, not the shell: while the notice stands the
         // shell window is a 1x1 stub.
         const ImVec2 viewport_size = ImGui::GetMainViewport()->Size;
         const float modal_width = std::min(
-            Scaled(700.0f), std::max(Scaled(360.0f), viewport_size.x - Scaled(48.0f)));
+            Scaled(700.0f), std::max(1.0f, viewport_size.x - Scaled(48.0f)));
         const float modal_height = std::min(
-            Scaled(620.0f), std::max(Scaled(320.0f), viewport_size.y - Scaled(56.0f)));
-        ImGui::SetNextWindowSize(ImVec2(modal_width, modal_height), ImGuiCond_Appearing);
+            Scaled(620.0f), std::max(1.0f, viewport_size.y - Scaled(56.0f)));
+        ImGui::SetNextWindowSize(ImVec2(modal_width, modal_height), ImGuiCond_Always);
         // Centred on the viewport: there is no shell to anchor to.
         const ImGuiViewport* const viewport = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(
             ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f,
                 viewport->Pos.y + viewport->Size.y * 0.5f),
-            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         // No Escape handling and no close button.
         if (!ImGui::BeginPopupModal(kNoticePopupId, nullptr,
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -6353,7 +6357,7 @@ private:
         const float footer_height = agree_height + button_height +
             ImGui::GetStyle().ItemSpacing.y * 3.0f + Scaled(10.0f) - ImGui::GetStyle().WindowPadding.y;
         const float body_height = std::max(
-            Scaled(110.0f), ImGui::GetContentRegionAvail().y - footer_height);
+            1.0f, ImGui::GetContentRegionAvail().y - footer_height);
         ImGui::BeginChild("FirstRunNoticeBody", ImVec2(0.0f, body_height), false);
         if (notice_document_ != nullptr) {
             DrawNoticeDocument(*notice_document_);
@@ -6378,11 +6382,12 @@ private:
         const std::string confirm_label =
             StableLabel(cabbird::MessageId::NoticeConfirm, "first-run-notice-confirm");
         const float frame_padding = ImGui::GetStyle().FramePadding.x * 2.0f;
-        const float button_width = std::max({Scaled(160.0f),
-            ImGui::CalcTextSize(exit_label.c_str(), nullptr, true).x + frame_padding,
-            ImGui::CalcTextSize(confirm_label.c_str(), nullptr, true).x + frame_padding});
-        const ImVec2 button_size(button_width, button_height);
         const float spacing = Scaled(20.0f);
+        const float button_width = std::min(std::max({Scaled(160.0f),
+            ImGui::CalcTextSize(exit_label.c_str(), nullptr, true).x + frame_padding,
+            ImGui::CalcTextSize(confirm_label.c_str(), nullptr, true).x + frame_padding}),
+            std::max(1.0f, (ImGui::GetContentRegionAvail().x - spacing) * 0.5f));
+        const ImVec2 button_size(button_width, button_height);
         const float footer_width = button_width * 2.0f + spacing;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
             std::max(0.0f, (ImGui::GetContentRegionAvail().x - footer_width) * 0.5f));
@@ -6427,7 +6432,6 @@ private:
         };
         if (notice_button(exit_label, false)) {
             notice_agreed_ = false;
-            notice_popup_opened_ = false;
             ImGui::CloseCurrentPopup();
             if (plugins_.UiResources().CloseWindow(management_window_scope_, management_window_))
                 cabbird::SetHostUiMenusCollapsed(true);
@@ -6436,7 +6440,6 @@ private:
         ImGui::BeginDisabled(!notice_agreed_ || notice_document_ == nullptr);
         if (notice_button(confirm_label, true)) {
             AcceptNotice();
-            notice_popup_opened_ = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
@@ -7996,7 +7999,6 @@ private:
     bool settings_route_restored_{};
     bool notice_accepted_{};
     bool notice_agreed_{};
-    bool notice_popup_opened_{};
     bool notice_revealed_{};
     // Notice document; null when the installation is missing it.
     std::shared_ptr<const cabbird::NoticeDocument> notice_document_;
@@ -8634,11 +8636,11 @@ void RunPlatform(
         const bool recording_hotkey = PlatformUiCapturingHotkey();
         host.menu_hotkey.Configure(host.toggle_key, toggle_state);
         host.hide_all_hotkey.Configure(host.hide_all_key, hide_all_state);
-        if (host.hide_all_hotkey.Consume(recording_hotkey, menu_focus, hide_all_state, host_window_focused) &&
+        if (host.hide_all_hotkey.Consume(recording_hotkey, menu_focus, hide_all_state) &&
             host.hide_all_key != host.toggle_key) {
             cabbird::SetHostUiAllHidden(!cabbird::HostUiAllHidden());
         }
-        if (host.menu_hotkey.Consume(recording_hotkey, menu_focus, toggle_state, host_window_focused)) {
+        if (host.menu_hotkey.Consume(recording_hotkey, menu_focus, toggle_state)) {
             if (!host.attached) {
                 // A desktop host remains reachable through its taskbar entry.
                 // Hiding it would make this focus-gated hotkey unable to reveal it.

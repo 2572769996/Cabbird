@@ -78,12 +78,9 @@ void CaptureImGuiSettings(EmbeddedState& state) noexcept {
 
 // Drives the overlay from polled device state.
 //
-// Used only when the game window's procedure could not be exchanged. ImGui
-// normally learns about input from window messages, so without that hook the
-// overlay would draw but ignore the mouse entirely, which is barely better than
-// not drawing at all. Polling is coarser -- no character input, no scroll
-// accumulation between frames -- but it restores pointing and clicking, which is
-// what the panels actually need.
+// Reconcile buttons even with a window hook: raw-input games can suppress
+// legacy mouse messages, and another window hook may consume them before ours.
+// Messages still retain short clicks and scrolling between Render frames.
 void FeedPolledInput(const EmbeddedState& state) noexcept {
     if (state.window == nullptr) return;
     ImGuiIO& io = ImGui::GetIO();
@@ -98,8 +95,9 @@ void FeedPolledInput(const EmbeddedState& state) noexcept {
         int virtual_key;
         int imgui_button;
     };
-    static constexpr std::array<PolledButton, 3> buttons{{
-        {VK_LBUTTON, 0}, {VK_RBUTTON, 1}, {VK_MBUTTON, 2}}};
+    static constexpr std::array<PolledButton, 5> buttons{{
+        {VK_LBUTTON, 0}, {VK_RBUTTON, 1}, {VK_MBUTTON, 2},
+        {VK_XBUTTON1, 3}, {VK_XBUTTON2, 4}}};
     for (const PolledButton& button : buttons) {
         const bool down = (GetAsyncKeyState(button.virtual_key) & 0x8000) != 0;
         io.AddMouseButtonEvent(button.imgui_button, down);
@@ -747,7 +745,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
                                              : std::chrono::steady_clock::time_point{};
     UpdateMenuCursor(*state, cabbird::HostUiMenusCaptureMouse());
     ImGui_ImplWin32_NewFrame();
-    if (!state->input_installed) FeedPolledInput(*state);
+    FeedPolledInput(*state);
     ImGui::NewFrame();
     cabbird::PrepareHostUiFrame();
     if (sampled) {
