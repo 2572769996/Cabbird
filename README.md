@@ -1,4 +1,4 @@
-<img width="394" height="51" alt="image" src="https://github.com/user-attachments/assets/5d7b3103-53df-4bed-9771-fdf01944efb1" /><div align="center">
+<div align="center">
 
 <img src="./logo.png" alt="Cabbird" width="256" height="256" />
 
