@@ -31,6 +31,9 @@ typedef struct CabbirdUnityPlayerMotionRequestV1 {
  * delta and synchronizes the controller, Rigidbody and Transform without sweeps,
  * movement restrictions, ground snapping or accumulated external forces.
  * Hold/no-clip also suppress local-player position recovery for that tick only.
+ * No-clip and FREE_GROUND supply grounded locomotion predicates and suppress
+ * Fsm.Jump for the winning controlled player, without changing physical ground
+ * results or network/teleport handling. Releasing intent restores these queries.
  * release only removes host intent, is valid from any domain and performs no
  * Unity I/O. Handles are owned by the caller's PluginScope and revoked on stop.
  * Scene or controlled-object changes invalidate requests; stale handles return

@@ -138,6 +138,10 @@ struct UnityFeatureSnapshot {
     std::string id;
     bool available{};
     bool validated{};
+    // A method the host never attempts at startup (resolved lazily by a plugin or the
+    // entity walk) is documented data, not a failed binding: the matrix reports it as
+    // on-demand rather than unavailable.
+    bool documented{};
     std::string reason;
 };
 
@@ -146,6 +150,9 @@ struct UnityProfileMethodStatus {
     std::string id;
     bool bound{};
     std::string how;  // "metadata" / "profile", or why no binding happened
+    // Whether the host attempts to bind this method at startup.  False means the record is
+    // lazy (resolved on demand), so it must not count against the compatibility level.
+    bool attempted{true};
 };
 
 /* The Unity profile document, as the compatibility page needs it.

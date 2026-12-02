@@ -58,7 +58,7 @@ struct Snapshot {
 struct LabelMeasure {
     std::array<char, 256> text{};
     std::uint32_t length{};
-    float scale{}, width{}, height{};
+    float fontSize{}, width{}, height{};
 };
 struct Context {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
@@ -67,8 +67,6 @@ struct Context {
     const CabbirdCoreServiceV1* core{};
     const CabbirdUiServiceV1* ui{};
     const CabbirdUnityEntitiesServiceV1* entities{};
-    const CabbirdUnityOverlayServiceV1* overlay{};
-    CabbirdGenerationHandleV1 subscription{};
     Settings settings;
     std::atomic<std::shared_ptr<const Settings>> display;
     std::atomic<std::shared_ptr<const Snapshot>> snapshot;
@@ -84,17 +82,22 @@ std::uint32_t Color(const std::array<float, 4>& color) {
     return CABBIRD_RGBA_V1(static_cast<unsigned>(color[0] * 255), static_cast<unsigned>(color[1] * 255),
                            static_cast<unsigned>(color[2] * 255), static_cast<unsigned>(color[3] * 255));
 }
-void CABBIRD_CALL DrawOverlay(void* raw, const CabbirdUnityOverlayFrameV1* frame) noexcept {
+void DrawOverlay(Context& c) noexcept {
     try {
-        auto& c = *static_cast<Context*>(raw);
-        if (!frame || frame->struct_size < sizeof(*frame) || !frame->draw_line || !frame->draw_text ||
-            !frame->measure_text)
-            return;
+        // on_draw runs in both the embedded renderer and the JP platform window.
+        // The legacy Unity overlay subscription is only pumped by the former.
+        const auto* ui = c.ui;
         const auto settings = c.display.load();
         const auto snapshot = c.snapshot.load();
         if (!settings || !snapshot || !settings->enabled)
             return;
         const auto& s = *settings;
+        float viewportWidth{}, viewportHeight{};
+        ui->overlay_viewport_size(ui->user, &viewportWidth, &viewportHeight);
+        if (viewportWidth <= 0 || viewportHeight <= 0) return;
+        float fontWidth{}, fontHeight{};
+        ui->overlay_measure_text(ui->user, StringView("M"), 0, &fontWidth, &fontHeight);
+        const float fontSize = fontHeight * s.labelScale;
         for (std::size_t index = 0; index < snapshot->rows.size(); ++index) {
             const auto& row = snapshot->rows[index];
             const auto& e = row.entity;
@@ -123,29 +126,27 @@ void CABBIRD_CALL DrawOverlay(void* raw, const CabbirdUnityOverlayFrameV1* frame
                 bottom = std::max(bottom, static_cast<float>(p[1]));
             }
             if (!finite || right - left < 1 || bottom - top < 1 || right < 0 || bottom < 0 ||
-                left > frame->viewport_width || top > frame->viewport_height)
+                left > viewportWidth || top > viewportHeight)
                 continue;
             if (s.boxes) {
                 const auto color = Color(s.colors[kind]);
-                frame->draw_line(frame->user, left, top, right, top, color, s.thickness);
-                frame->draw_line(frame->user, right, top, right, bottom, color, s.thickness);
-                frame->draw_line(frame->user, right, bottom, left, bottom, color, s.thickness);
-                frame->draw_line(frame->user, left, bottom, left, top, color, s.thickness);
+                ui->overlay_line(ui->user, left, top, right, top, color, s.thickness);
+                ui->overlay_line(ui->user, right, top, right, bottom, color, s.thickness);
+                ui->overlay_line(ui->user, right, bottom, left, bottom, color, s.thickness);
+                ui->overlay_line(ui->user, left, bottom, left, top, color, s.thickness);
             }
             if (s.labels && e.label_size) {
                 auto& measure = c.measurements[index];
-                if (measure.length != e.label_size || measure.scale != s.labelScale ||
+                if (measure.length != e.label_size || measure.fontSize != fontSize ||
                     std::memcmp(measure.text.data(), row.label.data(), e.label_size) != 0) {
-                    if (!frame->measure_text(frame->user, {row.label.data(), e.label_size}, s.labelScale,
-                                             &measure.width, &measure.height))
-                        continue;
+                    ui->overlay_measure_text(ui->user, {row.label.data(), e.label_size}, fontSize,
+                                             &measure.width, &measure.height);
                     measure.text = row.label;
                     measure.length = e.label_size;
-                    measure.scale = s.labelScale;
+                    measure.fontSize = fontSize;
                 }
-                frame->draw_text(frame->user, {row.label.data(), e.label_size},
-                                 (left + right - measure.width) * 0.5f, top - measure.height - 2,
-                                 Color(s.labelColor), s.labelScale);
+                ui->overlay_text(ui->user, (left + right - measure.width) * 0.5f, top - measure.height - 2,
+                                 {row.label.data(), e.label_size}, Color(s.labelColor), fontSize);
             }
         }
     } catch (...) {
@@ -257,6 +258,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             if (!c.config.Queue(Json(c.settings)))
                 LogFailure(c, c.text.Text("error.save", "Could not save overlay settings"));
         }
+        DrawOverlay(c);
     } catch (...) {
     }
 }
@@ -268,7 +270,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
         c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
-        if (!UiAvailable(c->ui))
+        if (!UiAvailable(c->ui) || !c->ui->overlay_viewport_size || !c->ui->overlay_line ||
+            !c->ui->overlay_measure_text || !c->ui->overlay_text)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto bound = c->config.Bind(host, "entity-overlay-settings", Schema());
         if (!Succeeded(bound))
@@ -284,9 +287,6 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->entities = Query<CabbirdUnityEntitiesServiceV1>(host, CABBIRD_UNITY_ENTITIES_SERVICE_V1_ID);
         if (c->entities && (!c->entities->entity_count || !c->entities->entity_at))
             c->entities = nullptr;
-        c->overlay = Query<CabbirdUnityOverlayServiceV1>(host, CABBIRD_UNITY_OVERLAY_SERVICE_V1_ID);
-        if (c->overlay && (!c->overlay->subscribe || !c->overlay->unsubscribe))
-            c->overlay = nullptr;
         c->display.store(std::make_shared<Settings>(c->settings));
         *output = c.release();
         return cabbird::sdk::Ok();
@@ -297,14 +297,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
 CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (!c.overlay || !c.entities) {
+        if (!c.entities) {
             LogFailure(c, c.text.Text("error.services", "Entity overlay services unavailable"));
-            return cabbird::sdk::Ok();
+            return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         }
-        const auto status = c.overlay->subscribe(c.overlay->user, DrawOverlay, &c, &c.subscription);
-        if (!Succeeded(status))
-            LogFailure(c, c.text.Text("error.subscribe", "Could not register the entity overlay"));
-        return status;
+        return cabbird::sdk::Ok();
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
@@ -312,20 +309,10 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        auto result = cabbird::sdk::Ok();
-        if (c.subscription.id) {
-            result = c.overlay->unsubscribe(c.overlay->user, c.subscription);
-            // The host revokes subscriptions before on_stop, so an already
-            // removed scope-owned registration is the normal teardown path.
-            if (result.code == CABBIRD_STATUS_V1_NOT_FOUND)
-                result = cabbird::sdk::Ok();
-            if (Succeeded(result))
-                c.subscription = {};
-        }
         const bool saved = c.config.Stop();
         if (!saved)
             LogFailure(c, c.text.Text("error.save", "Could not save overlay settings"));
-        return !Succeeded(result) ? result : saved ? cabbird::sdk::Ok() : Status(CABBIRD_STATUS_V1_FAILED);
+        return saved ? cabbird::sdk::Ok() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
@@ -345,7 +332,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
                    CABBIRD_PLUGIN_API_V1_MINOR,
                    cabbird::sdk::StringView("cabbird.entity-overlay"),
                    cabbird::sdk::StringView("Entity Overlay"),
-                   cabbird::sdk::StringView("Cabbird"),
+                   cabbird::sdk::StringView("Cabbird / CarolBicsi"),
                    cabbird::sdk::StringView("1.0.0"),
                    Load,
                    Start,

@@ -6392,15 +6392,17 @@ void PluginManager::ApplyQueuedEnablementReload() {
             (reconciled ? "succeeded" : "failed"));
 }
 
-void PluginManager::Draw(void* imgui_context) {
+void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_only) {
     g_draw_calls.fetch_add(1, std::memory_order_relaxed);
     const ScopedLogThreadDomain log_domain(cabbird::LogThreadDomain::Render);
     for (const auto& plugin : plugins_) {
         ReconcileWindowVisibility(*plugin);
-        const bool overlay_only = !plugin->view.visible;
+        if (persistent_overlays_only &&
+            !plugin->service_context.capabilities.HasCapability("ui-overlay-persistent")) continue;
+        const bool overlay_only = persistent_overlays_only || !plugin->view.visible;
         const bool draw_hidden_overlay = overlay_only &&
             plugin->service_context.capabilities.HasCapability("ui-overlay");
-        if (plugin->faulted || (!plugin->view.visible && !draw_hidden_overlay)) continue;
+        if (plugin->faulted || (overlay_only && !draw_hidden_overlay)) continue;
         auto callback = plugin->scope != nullptr
             ? plugin->scope->AcquireCallback(plugin->view.generation)
             : cabbird::PluginScope::CallbackLease{};

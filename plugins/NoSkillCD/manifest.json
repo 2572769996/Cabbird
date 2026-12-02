@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "nekohiko.no-skill-cd",
   "name": "No Skill Cooldown",
-  "author": "NEKONIKO",
+  "author": "NEKONIKO / CarolBicsi",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
-  "description": "Clears skill cooldowns and charge for the controlled character and the pet.",
+  "description": "Clears cooldowns and restores charges for characters, pet joint strikes, ridden mount skills and dashes.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

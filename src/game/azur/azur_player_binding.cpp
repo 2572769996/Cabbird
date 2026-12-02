@@ -4,6 +4,7 @@
 #include "cabbird/memory.hpp"
 #include "cabbird/hook_manager.hpp"
 #include "cabbird/unity_build_profile.hpp"
+#include "cabbird/unity_metadata.hpp"
 
 #include <Windows.h>
 
@@ -165,10 +166,18 @@ bool InvokeTeleport(const il2cpp::Api& api, const PlayerMotionBinding& binding,
 
 namespace {
 constexpr auto kMotionOwner = "cabbird.unity.player-motion";
+constexpr auto kFlightOwner = "cabbird.unity.player-motion.flight";
 using NativeMove = std::int32_t(__fastcall*)(il2cpp::Il2CppObject*, const MotionVector3*, float, const il2cpp::MethodInfo*);
 using NativeTick = void(__fastcall*)(il2cpp::Il2CppObject*, float, const il2cpp::MethodInfo*);
 using NativeGround = void(__fastcall*)(il2cpp::Il2CppObject*, bool, const il2cpp::MethodInfo*);
+using NativePredicate = bool(__fastcall*)(il2cpp::Il2CppObject*, const il2cpp::MethodInfo*);
 std::atomic<std::shared_ptr<PlayerMotionState>> g_motion_owner;
+
+bool FlightRequest(const CabbirdUnityPlayerMotionRequestV1& request) noexcept {
+    return request.mode == CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY ||
+        (request.mode == CABBIRD_UNITY_PLAYER_MOTION_V1_OVERRIDE_VELOCITY &&
+            (request.flags & CABBIRD_UNITY_PLAYER_MOTION_V1_FREE_GROUND));
+}
 
 // Temporary ground/recovery flags are bounded by a native call's finally block,
 // so release/stop need no Game-domain flag restoration.
@@ -209,6 +218,9 @@ struct PlayerMotionState {
     const il2cpp::MethodInfo *ground_method{}, *get_movement{}, *get_manager{};
     const il2cpp::MethodInfo *get_position{}, *set_position{}, *set_velocity{}, *clear_forces{}, *set_collision_flags{};
     il2cpp::FieldInfo *manager_controller{}, *controller_player{}, *check{}, *ground{};
+    il2cpp::FieldInfo *property_movement{}, *fsm_handle{}, *handle_entity{};
+    struct FlightPredicate { std::uintptr_t entry{}; NativePredicate original{}; };
+    std::array<FlightPredicate, 4> flight_predicates{};
     std::size_t movement_id{};
     PlayerBinding identity;
     std::uint64_t generation{}, next_id{1}, next_order{1};
@@ -312,6 +324,77 @@ struct PlayerMotionState {
         }
         get_position = position;
         return true;
+    }
+    bool BindFlight(std::string& reason) {
+        if (property_movement) return true;
+        auto* property = WorldClass("CharacterControlProperty");
+        auto* fsm = WorldClass("Fsm");
+        auto* handle = WorldClass("EntityHandle");
+        if (!property || !fsm || !handle ||
+            !VerifiedField(property, "characterMovement",
+                "Lens.Gameplay.Modules.BigWorld.CharacterMovement.CharacterMovement", sizeof(void*)) ||
+            !VerifiedField(fsm, "m_EntityHandle", "Lens.Gameplay.Modules.BigWorld.EntityHandle", sizeof(void*)) ||
+            !VerifiedField(handle, "<entity>k__BackingField", "Lens.Gameplay.Modules.BigWorld.Entity", sizeof(void*))) {
+            reason = "flight control property/state-machine metadata is incompatible"; return false;
+        }
+        constexpr const char* names[]{"IsGrounded", "IsOnGround", "IsRealGrounded", "Jump"};
+        const NativePredicate detours[]{&FlightPredicateCall<0>, &FlightPredicateCall<1>,
+            &FlightPredicateCall<2>, &FlightPredicateCall<3>};
+        for (std::size_t index = 0; index < flight_predicates.size(); ++index) {
+            const std::string type = std::string(kWorldNamespace) + (index == 3 ? ".Fsm" : ".CharacterControlProperty");
+            const auto view = [](std::string_view text) { return CabbirdStringViewV1{text.data(), text.size()}; };
+            const CabbirdUnityMethodRequestV1 request{sizeof(request), CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                view("GameAssembly.dll"), view(type), view(names[index]), view("System.Boolean"), nullptr, 0};
+            CabbirdUnityMethodResultV1 resolved{sizeof(resolved)};
+            const auto status = ResolveUnityMetadataMethod(&request, &resolved);
+            auto& predicate = flight_predicates[index];
+            predicate.entry = resolved.address;
+            if (status.code != CABBIRD_STATUS_V1_OK ||
+                !hooks->Create(kFlightOwner, generation, std::string("player-motion.") + names[index],
+                    reinterpret_cast<void*>(predicate.entry), reinterpret_cast<void*>(detours[index]),
+                    reinterpret_cast<void**>(&predicate.original))) {
+                reason = "flight predicate could not be resolved/installed: " + type + "." + names[index];
+                static_cast<void>(hooks->RemoveOwner(kFlightOwner, generation));
+                return false;
+            }
+        }
+        // Publish fields before enabling detours; admission is still restricted
+        // to this Game thread and a winning, identity-checked flight intent.
+        property_movement = il2cpp::FindField(property, "characterMovement");
+        fsm_handle = il2cpp::FindField(fsm, "m_EntityHandle");
+        handle_entity = il2cpp::FindField(handle, "<entity>k__BackingField");
+        if (hooks->EnableOwner(kFlightOwner, generation)) return true;
+        reason = "flight state hooks could not be enabled";
+        static_cast<void>(hooks->RemoveOwner(kFlightOwner, generation));
+        property_movement = nullptr;
+        return false;
+    }
+    template<std::size_t Index>
+    static bool __fastcall FlightPredicateCall(il2cpp::Il2CppObject* self, const il2cpp::MethodInfo* method) noexcept {
+        const auto state = g_motion_owner.load(std::memory_order_acquire);
+        if (!state || !state->flight_predicates[Index].original) return false;
+        const auto& predicate = state->flight_predicates[Index];
+        auto lease = state->hooks->AcquireCallback(kFlightOwner, state->generation, reinterpret_cast<void*>(predicate.entry));
+        try {
+            if (lease && GetCurrentThreadId() == state->game_thread && state->property_movement) {
+                const auto& api = il2cpp::Functions();
+                il2cpp::Il2CppObject *movement{}, *entity{};
+                if constexpr (Index == 3) {
+                    il2cpp::Il2CppObject *handle{}, *exception{};
+                    api.il2cpp_field_get_value(self, state->fsm_handle, &handle);
+                    if (handle) api.il2cpp_field_get_value(handle, state->handle_entity, &entity);
+                    if (entity) movement = api.il2cpp_runtime_invoke(state->get_movement, entity, nullptr, &exception);
+                    if (exception) movement = nullptr;
+                } else {
+                    api.il2cpp_field_get_value(self, state->property_movement, &movement);
+                }
+                Intent intent;
+                if (movement && state->Select(reinterpret_cast<std::uintptr_t>(movement), false, intent) &&
+                    (Index != 3 || reinterpret_cast<std::uintptr_t>(entity) == intent.player.entity) && FlightRequest(intent.request))
+                    return Index != 3;
+            }
+        } catch (...) {}
+        try { return predicate.original(self, method); } catch (...) { return false; }
     }
     void NoClipMove(il2cpp::Il2CppObject* self, const CabbirdUnityPlayerMotionRequestV1& request, float delta) {
         // Native Move also runs restriction delegates, penetration recovery and
@@ -443,6 +526,7 @@ bool PlayerMotionCoordinator::Acquire(const UnityBuildProfile& profile, std::uin
         }
     }
     if (request.mode == CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY && !active->BindNoClip(reason)) return false;
+    if (FlightRequest(request) && !active->BindFlight(reason)) return false;
     PlayerMotionState::Intent intent;
     intent.request = request;
     if (!active->Target(intent, reason)) return false;
@@ -462,6 +546,7 @@ bool PlayerMotionCoordinator::Update(CabbirdGenerationHandleV1 handle,
     const auto active = state_.load(std::memory_order_acquire);
     if (!active || handle.generation != active->generation) return false;
     if (request.mode == CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY && !active->BindNoClip(reason)) return false;
+    if (FlightRequest(request) && !active->BindFlight(reason)) return false;
     PlayerMotionState::Intent updated;
     updated.request = request;
     if (!active->Target(updated, reason)) return false;
@@ -489,6 +574,10 @@ bool PlayerMotionCoordinator::Stop(std::chrono::milliseconds timeout) noexcept {
     const auto state = state_.load(std::memory_order_acquire);
     if (!state) return true;
     Invalidate();
+    if (state->property_movement) {
+        if (!state->hooks->RemoveOwner(kFlightOwner, state->generation, timeout)) return false;
+        state->property_movement = nullptr;
+    }
     if (!state->hooks->RemoveOwner(kMotionOwner, state->generation, timeout)) return false;
     auto expected = state;
     static_cast<void>(g_motion_owner.compare_exchange_strong(expected, {}));

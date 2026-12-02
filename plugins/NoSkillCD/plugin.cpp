@@ -1,7 +1,7 @@
 // plugin.cpp -- No Skill Cooldown for Azur Promilia (Cabbird built-in).
 //
-// Clears skill cooldowns and charge for the controlled character (E/R) and the pet
-// (Q).  Enabled/disabled by the host via on_start / on_stop; no UI.
+// Clears skill cooldowns and charge for the controlled character (E/R), the pet
+// (Q), and the ridden mount. Enabled/disabled via on_start / on_stop; no UI.
 //
 // Targets are resolved per frame from cabbird.unity.entities: the host's entity walk
 // already classifies each entity, so the filter matches the data-class string, and the
@@ -50,7 +50,8 @@ constexpr const char* kFChargeMax        = "chargeMaxCount";
 constexpr const char* kClsAliveProperty  = "AliveProperty";
 constexpr const char* kMGetAliveProperty = "get_aliveProperty";
 constexpr const char* kMGetMaxSp         = "get_maxSp";
-constexpr const char* kMSetSp            = "SetSp"; // (MyFloat, Boolean)
+constexpr const char* kMSetSp            = "SetSp"; // (Single, Boolean)
+constexpr const char* kMSetJointStrikeCd = "set_jointStrikeCoolDownTime"; // (Single)
 
 // Never trust a pointer: only dereference values in a sane user-mode range.
 inline bool ptr_ok(uintptr_t p) {
@@ -72,6 +73,8 @@ struct Ctx {
     CabbirdIl2CppClassV1* cls_alive_property = nullptr;
     CabbirdIl2CppClassV1* cls_skill_property = nullptr;
     CabbirdIl2CppClassV1* cls_cool_down = nullptr;
+    CabbirdIl2CppClassV1* cls_pet_data = nullptr;
+    CabbirdIl2CppClassV1* cls_mount_data = nullptr;
     const CabbirdMethodInfoV1* m_clear_all = nullptr;
     const CabbirdMethodInfoV1* m_get_alive_property = nullptr;
     const CabbirdMethodInfoV1* m_get_max_sp = nullptr;
@@ -80,6 +83,10 @@ struct Ctx {
     const CabbirdMethodInfoV1* m_get_skills = nullptr;
     const CabbirdMethodInfoV1* m_set_current_charge = nullptr;
     const CabbirdMethodInfoV1* m_get_cool_down = nullptr; // resolved on first skill
+    const CabbirdMethodInfoV1* m_set_joint_strike_cd = nullptr;
+    const CabbirdMethodInfoV1* m_get_dodge_cool_down = nullptr;
+    const CabbirdMethodInfoV1* m_set_cool_time = nullptr;
+    const CabbirdMethodInfoV1* m_float_to_my_float = nullptr;
     CabbirdFieldInfoV1* f_charge_max = nullptr;
     std::atomic<bool> metadata_ok{false};
 
@@ -141,14 +148,51 @@ bool resolve_metadata(const CabbirdIl2CppApiV1* api, Ctx* ctx) {
         ctx->m_get_skills = api->il2cpp_class_get_method_from_name(ctx->cls_skill_property, kMGetSkills, 0);
     }
     if (ctx->cls_cool_down) {
-        ctx->m_set_current_charge = api->il2cpp_class_get_method_from_name(ctx->cls_cool_down, kMSetCurrentCharge, 1);
         ctx->f_charge_max = api->il2cpp_class_get_field_from_name(ctx->cls_cool_down, kFChargeMax);
         if (ctx->f_charge_max && cabbird::sdk::il2cpp::Context(*api).TypeName(
                 api->il2cpp_field_get_type(ctx->f_charge_max)) != "System.Int32")
             ctx->f_charge_max = nullptr;
     }
+    // Pet Q's joint-strike timer is separate from SkillProperty's CoolDown list.
+    // Resolve the full shape: it is a float setter, not the game's MyFloat type.
+    cabbird::sdk::il2cpp::Context runtime(*api);
+    ctx->cls_pet_data = runtime.FindClass("Assembly-CSharp.dll", kNs, "PetData");
+    if (ctx->cls_pet_data) {
+        const auto* setter = runtime.FindMethodBySignature(ctx->cls_pet_data, kMSetJointStrikeCd, {"System.Single"});
+        uint32_t implementation{};
+        if (setter && runtime.TypeName(api->il2cpp_method_get_return_type(setter)) == "System.Void" &&
+            (api->il2cpp_method_get_flags(setter, &implementation) & 0x10u) == 0) {
+            ctx->m_set_joint_strike_cd = setter;
+        }
+    }
+    // Mount dodge is not part of SkillProperty.skills. Resolve its independent
+    // CoolDown and use the same SetCoolTime/charge reset as ClearAllSkillCoolDown.
+    const auto verified_method = [&](CabbirdIl2CppClassV1* klass, const char* name,
+            std::initializer_list<const char*> parameters, const char* result, bool is_static) {
+        const auto* method = runtime.FindMethodBySignature(klass, name, parameters);
+        uint32_t implementation{};
+        return method && runtime.TypeName(api->il2cpp_method_get_return_type(method)) == result &&
+            ((api->il2cpp_method_get_flags(method, &implementation) & 0x10u) != 0) == is_static
+            ? method : nullptr;
+    };
+    ctx->cls_mount_data = runtime.FindClass("Assembly-CSharp.dll", kNs, "MountData");
+    ctx->m_get_dodge_cool_down = verified_method(ctx->cls_mount_data, "get_dodgeCoolDown", {},
+        "Lens.Gameplay.Modules.BigWorld.CoolDown", false);
+    ctx->m_set_cool_time = verified_method(ctx->cls_cool_down, "SetCoolTime",
+        {"Lens.Gameplay.Modules.BigWorld.MyFloat"}, "System.Void", false);
+    ctx->m_float_to_my_float = verified_method(runtime.FindClass("Assembly-CSharp.dll", kNs, "MyFloat"),
+        "op_Implicit", {"System.Single"}, "Lens.Gameplay.Modules.BigWorld.MyFloat", true);
+    ctx->m_set_current_charge = verified_method(ctx->cls_cool_down, kMSetCurrentCharge,
+        {"System.Int32"}, "System.Void", false);
     ctx->metadata_ok.store(true, std::memory_order_relaxed);
     if (ctx->logged_error != 0) { Log(*ctx, 1, "log.ready", "No Skill Cooldown: metadata ready"); ctx->logged_error = 0; }
+    if (!ctx->m_set_joint_strike_cd) {
+        Log(*ctx, 2, "log.pet_method_missing", "No Skill Cooldown: pet joint-strike cooldown metadata is unavailable");
+    }
+    if (!ctx->m_get_dodge_cool_down || !ctx->m_set_cool_time || !ctx->m_float_to_my_float ||
+        !ctx->m_set_current_charge || !ctx->f_charge_max) {
+        Log(*ctx, 2, "log.mount_method_missing", "No Skill Cooldown: mount dodge cooldown metadata is unavailable");
+    }
     return true;
 }
 
@@ -246,7 +290,41 @@ void fill_charge(const CabbirdIl2CppApiV1* api, Ctx* ctx, uint64_t aliveData) {
     }
 }
 
-// Enumerate the entity source and fill the controlled character, heroes and the pet.
+void clear_pet_joint_strike(const CabbirdIl2CppApiV1* api, Ctx* ctx, uint64_t data) {
+    if (!ctx->m_set_joint_strike_cd) return;
+    auto* object = reinterpret_cast<CabbirdIl2CppObjectV1*>(data);
+    if (!api->il2cpp_class_is_assignable_from(ctx->cls_pet_data, api->il2cpp_object_get_class(object))) return;
+    float zero{};
+    void* args[]{&zero};
+    CabbirdIl2CppObjectV1* result{};
+    static_cast<void>(cabbird::sdk::il2cpp::Context(*api).Invoke(ctx->m_set_joint_strike_cd, object, args, &result));
+}
+
+void clear_mount_dodge(const CabbirdIl2CppApiV1* api, Ctx* ctx, uint64_t data) {
+    if (!ctx->m_get_dodge_cool_down || !ctx->m_set_cool_time || !ctx->m_float_to_my_float ||
+        !ctx->m_set_current_charge || !ctx->f_charge_max) return;
+    auto* object = reinterpret_cast<CabbirdIl2CppObjectV1*>(data);
+    if (!api->il2cpp_class_is_assignable_from(ctx->cls_mount_data, api->il2cpp_object_get_class(object))) return;
+    cabbird::sdk::il2cpp::Context runtime(*api);
+    CabbirdIl2CppObjectV1* cooldown{};
+    if (!runtime.Invoke(ctx->m_get_dodge_cool_down, object, nullptr, &cooldown) || !cooldown) return;
+    float zero{};
+    void* convert_args[]{&zero};
+    CabbirdIl2CppObjectV1* boxed_zero{};
+    if (!runtime.Invoke(ctx->m_float_to_my_float, nullptr, convert_args, &boxed_zero) || !boxed_zero) return;
+    // MyFloat has its own representation; never pass a raw float as that struct.
+    void* encoded_zero = api->il2cpp_object_unbox(boxed_zero);
+    if (!encoded_zero) return;
+    void* time_args[]{encoded_zero};
+    CabbirdIl2CppObjectV1* result{};
+    if (!runtime.Invoke(ctx->m_set_cool_time, cooldown, time_args, &result)) return;
+    int32_t charges{};
+    api->il2cpp_field_get_value(cooldown, ctx->f_charge_max, &charges);
+    void* charge_args[]{&charges};
+    static_cast<void>(runtime.Invoke(ctx->m_set_current_charge, cooldown, charge_args, &result));
+}
+
+// Enumerate the entity source and fill the character, heroes, pets and mounts.
 // Each target is identified by its data-class name via the entities `lookup`, and the
 // managed object address is the entity's own id.
 void fill_all_entities(const CabbirdIl2CppApiV1* api, Ctx* ctx) {
@@ -267,14 +345,19 @@ void fill_all_entities(const CabbirdIl2CppApiV1* api, Ctx* ctx) {
         if (ctx->entities->lookup(ctx->entities->user, key, &lk).code != CABBIRD_STATUS_V1_OK) continue;
         if (!std::strstr(lk.data_class, "PlayerData") &&
             !std::strstr(lk.data_class, "HeroData") &&
-            !std::strstr(lk.data_class, "Pet") &&
-            !std::strstr(lk.data_class, "Kibo")) continue;
+            !std::strstr(lk.data_class, "PetData") &&
+            !std::strstr(lk.data_class, "KiBoData") &&
+            !std::strstr(lk.data_class, "MountData")) continue;
+        // Riding skills belong to MountData (also AliveData), not the following
+        // PetData. Use the same reset and charge path for that separate entity.
         // `e.entity_id` is the managed data object's address.
-        const uint64_t data = key;
+        const uint64_t data = e.entity_data ? e.entity_data : key;
         if (!ptr_ok(data)) continue;
         ++pets;
         if (clear_one(api, ctx, data)) ++cleared;
         fill_charge(api, ctx, data);
+        clear_pet_joint_strike(api, ctx, data);
+        clear_mount_dodge(api, ctx, data);
     }
     if (!ctx->logged_entities) {
         const std::string counts[]{std::to_string(pets), std::to_string(cleared)};
@@ -293,7 +376,8 @@ CabbirdStatusV1 CABBIRD_CALL runtime_tick(void* user, const CabbirdIl2CppApiV1* 
             !api->il2cpp_method_get_param_count || !api->il2cpp_method_get_param ||
             !api->il2cpp_method_get_return_type || !api->il2cpp_class_get_parent ||
             !api->il2cpp_type_get_name || !api->il2cpp_free || !api->il2cpp_object_unbox ||
-            !api->il2cpp_field_get_type)
+            !api->il2cpp_field_get_type || !api->il2cpp_method_get_flags ||
+            !api->il2cpp_image_get_name || !api->il2cpp_class_is_assignable_from)
             return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {}};
 
         if (!ctx->metadata_ok.load(std::memory_order_relaxed)) {
@@ -371,7 +455,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(
         sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("nekohiko.no-skill-cd"),
         StringView("No Skill Cooldown"),
-        StringView("NEKONIKO"),
+        StringView("NEKONIKO / CarolBicsi"),
         StringView("1.0.0"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();

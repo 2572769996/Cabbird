@@ -43,6 +43,7 @@ constexpr auto kKnownCapabilities = std::to_array<std::string_view>({
     "ui-texture",
     "ui-window",
     "ui-overlay",
+    "ui-overlay-persistent",
     "unity-overlay",
     "unity-entities",
     /* Reading the local player's world position.  IT NO LONGER INCLUDES MOVING IT: the write

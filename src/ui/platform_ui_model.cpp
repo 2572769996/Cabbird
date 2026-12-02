@@ -633,6 +633,7 @@ UnityCompatibilitySnapshot BuildUnityCompatibilitySnapshot(
     }
 
     result.features.reserve(document.methods.size());
+    std::size_t attempted = 0;
     std::size_t bound = 0;
     for (const auto& method : document.methods) {
         UnityFeatureSnapshot feature;
@@ -644,19 +645,27 @@ UnityCompatibilitySnapshot BuildUnityCompatibilitySnapshot(
         // the same fact -- and an unbound method carries the reason instead.
         feature.validated = method.bound;
         feature.reason = method.how;
-        if (method.bound) ++bound;
+        if (!method.attempted) {
+            // A lazy record (resolved on demand by a plugin or the entity walk) is not a
+            // failed binding: report it as documented, not as unavailable, and do not let it
+            // drag the compatibility level down.
+            feature.documented = true;
+        } else {
+            ++attempted;
+            if (method.bound) ++bound;
+        }
         result.features.push_back(std::move(feature));
     }
 
     if (result.features.empty()) {
         result.level = UnityCompatibilityLevel::CoreOnly;
         result.reason = "the Unity profile declares no methods";
-    } else if (bound == result.features.size()) {
+    } else if (attempted != 0 && bound == attempted) {
         result.level = UnityCompatibilityLevel::Supported;
-        result.reason = "every method the Unity profile declares is bound";
+        result.reason = "every method the host binds at startup is resolved";
     } else if (bound != 0) {
         result.level = UnityCompatibilityLevel::Partial;
-        result.reason = "some methods the Unity profile declares are not bound";
+        result.reason = "some methods the host binds at startup are not resolved";
     } else {
         result.level = UnityCompatibilityLevel::CoreOnly;
         result.reason = "the Unity profile loaded without a bound method";

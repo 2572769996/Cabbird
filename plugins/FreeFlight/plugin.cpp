@@ -403,7 +403,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         const auto title = c.text.Text("window.title", "Free Flight");
         CabbirdWindowSpecV1 spec{sizeof(spec)};
         spec.id = StringView("free-flight.main"); spec.title = StringView(title);
-        spec.initial_width = 420; spec.initial_height = 180; spec.minimum_width = 280; spec.minimum_height = 100; spec.default_open = 1;
+        spec.initial_width = 420; spec.initial_height = 205; spec.minimum_width = 280; spec.minimum_height = 100; spec.default_open = 1;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (Succeeded(status)) {
             c.hotkeyError = !Succeeded(BindHotkey(c, c.settings.hotkey));
@@ -452,6 +452,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.no-clip", "No clip")), &c.settings.noClip);
         c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.speed", "Flight speed (m/s)")), &c.settings.speed, 1, 200);
         DrawHotkey(c);
+        c.ui->text(c.ui->user, StringView(c.text.Text("controls.movement", "WASD move | Space up | Ctrl down")));
         if (c.settings != before && Valid(c.settings)) SaveSettings(c);
     } catch (...) { LogOnce(c, 128, "log.draw", "Free Flight: the window callback failed."); }
 }
@@ -461,7 +462,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor) || descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     descriptor->id = StringView("cabbird.free-flight"); descriptor->name = StringView("Free Flight");
-    descriptor->author = StringView("Cabbird"); descriptor->version = StringView("1.0.0");
+    descriptor->author = StringView("Cabbird / CarolBicsi"); descriptor->version = StringView("1.0.0");
     descriptor->on_load = Load; descriptor->on_start = Start; descriptor->on_stop = Stop;
     descriptor->on_unload = Unload; descriptor->on_update = Update; descriptor->on_draw = Draw;
     return Ok();

@@ -8,6 +8,7 @@
     "settings.no-clip": "穿墙",
     "settings.speed": "飞行速度（米/秒）",
     "settings.hotkey": "切换快捷键：{0}",
+    "controls.movement": "WASD 移动 | 空格上升 | 左右 Ctrl 下降",
     "hotkey.none": "未设置",
     "hotkey.key": "按键 {0}",
     "hotkey.capture": "请按下快捷键…",

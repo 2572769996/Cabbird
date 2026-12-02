@@ -958,7 +958,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(
     *descriptor = {
         sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.status-bar"), StringView("Status Bar"),
-        StringView("b1ank / Cabbird"), StringView("1.0.0"),
+        StringView("b1ank / Cabbird / CarolBicsi"), StringView("1.0.0"),
         Load, Start, Stop, Unload, nullptr, Draw};
     return cabbird::sdk::Ok();
 }

@@ -26,7 +26,6 @@
     "color.label": "名称颜色",
     "error.snapshot": "实体快照读取失败（状态 {0}）",
     "error.save": "无法保存实体透视设置",
-    "error.services": "实体透视服务不可用",
-    "error.subscribe": "无法注册实体透视绘制"
+    "error.services": "实体透视服务不可用"
   }
 }

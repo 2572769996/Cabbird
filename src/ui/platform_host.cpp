@@ -7,6 +7,8 @@
 #include "cabbird/platform_ui_model.hpp"
 #include "cabbird/platform_ui_layout.hpp"
 #include "cabbird/platform_ui_input_policy.hpp"
+#include "platform_window_region.hpp"
+#include "platform_window_input.hpp"
 #include "cabbird/cabbird_ui_theme.hpp"
 #include "cabbird/liquid_glass.hpp"
 #include "cabbird/plugin_scope.hpp"
@@ -82,10 +84,11 @@ struct HostWindow {
     // on it: a window that failed to become transparent must stay a small panel
     // rather than an opaque sheet over the whole game.
     bool alpha_composited{};
-    bool all_hidden_region{};
+    bool region_applied{};
+    PlatformWindowInput input;
     // The panel rectangles the window region was last built from. Rebuilding it
     // every frame would be wasted work; this is what says when it changed.
-    std::vector<std::array<LONG, 4>> region_panels;
+    std::vector<PlatformWindowRect> region_panels;
     // Keeps the composition-root owner mapped if an in-flight game tick
     // exceeds the bounded host shutdown handoff.
     std::shared_ptr<PluginManager> plugin_owner;
@@ -185,39 +188,19 @@ HWND FindProcessWindow() {
 // Drags survive this because the backend takes the mouse capture on button
 // down, and a captured window keeps receiving input regardless of its region.
 void UpdateHostWindowRegion(HostWindow& host) {
-    if (cabbird::HostUiAllHidden()) {
-        if (!host.all_hidden_region) {
-            HRGN region = CreateRectRgn(0, 0, 0, 0);
-            if (region != nullptr) {
-                if (SetWindowRgn(host.window, region, TRUE) != 0) host.all_hidden_region = true;
-                else DeleteObject(region);
-            }
+    if (!host.attached && !cabbird::HostUiAllHidden()) {
+        if (host.region_applied) {
+            SetWindowRgn(host.window, nullptr, TRUE);
+            host.region_applied = false;
+            host.region_panels.clear();
         }
         return;
     }
-    if (host.all_hidden_region) {
-        SetWindowRgn(host.window, nullptr, TRUE);
-        host.all_hidden_region = false;
-        host.region_panels.clear();
-    }
-
-    if (!host.attached) return;
     const ImGuiContext* context = ImGui::GetCurrentContext();
     if (context == nullptr) return;
-    std::vector<std::array<LONG, 4>> panels;
-    for (const ImGuiWindow* window : context->Windows) {
-        if (window == nullptr || !window->WasActive || window->Hidden) continue;
-        if ((window->Flags & ImGuiWindowFlags_ChildWindow) != 0) continue;
-        const ImRect bounds = window->Rect();
-        const std::array<LONG, 4> panel{
-            static_cast<LONG>(std::floor(bounds.Min.x)),
-            static_cast<LONG>(std::floor(bounds.Min.y)),
-            static_cast<LONG>(std::ceil(bounds.Max.x)),
-            static_cast<LONG>(std::ceil(bounds.Max.y))};
-        if (panel[2] <= panel[0] || panel[3] <= panel[1]) continue;
-        panels.push_back(panel);
-    }
-    if (panels == host.region_panels) return;
+    auto panels = BuildPlatformWindowRegions(*context);
+    if (host.region_applied && panels == host.region_panels) return;
+    host.region_applied = true;
     host.region_panels = panels;
     if (panels.empty()) {
         // Nothing is being drawn. An empty region would make the window vanish
@@ -226,15 +209,8 @@ void UpdateHostWindowRegion(HostWindow& host) {
         SetWindowRgn(host.window, CreateRectRgn(0, 0, 1, 1), TRUE);
         return;
     }
-    HRGN region = CreateRectRgn(panels[0][0], panels[0][1], panels[0][2], panels[0][3]);
+    HRGN region = CreatePlatformWindowRegion(panels);
     if (region == nullptr) return;
-    for (std::size_t index = 1; index < panels.size(); ++index) {
-        const auto& panel = panels[index];
-        HRGN addition = CreateRectRgn(panel[0], panel[1], panel[2], panel[3]);
-        if (addition == nullptr) continue;
-        CombineRgn(region, region, addition, RGN_OR);
-        DeleteObject(addition);
-    }
     // The window manager owns the region from here, so it must not be deleted.
     if (SetWindowRgn(host.window, region, TRUE) == 0) DeleteObject(region);
 }
@@ -318,8 +294,7 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         if (g_window != nullptr && !g_window->attached) {
             PostQuitMessage(0);
         } else if (g_window != nullptr) {
-            g_window->visible = false;
-            ShowWindow(window, SW_HIDE);
+            cabbird::SetHostUiMenusCollapsed(true);
         }
         return 0;
     case WM_DESTROY:
@@ -2210,7 +2185,8 @@ private:
         if (!settings_draft_) return;
         const auto& values = *settings_draft_;
         cabbird::glass::SetReduceMotion(values.interface_reduced_motion);
-        cabbird::glass::SetReduceTransparency(values.interface_reduced_transparency);
+        cabbird::glass::SetReduceTransparency(
+            values.interface_reduced_transparency || g_window != nullptr);
         const bool custom_colors_changed =
             cabbird::GetCabbirdUiCustomColors() != values.interface_custom_colors;
         if (custom_colors_changed) {
@@ -4411,13 +4387,22 @@ private:
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(feature.id.c_str());
                     ImGui::TableNextColumn();
-                    ImGui::TextColored(feature.available ? SuccessColor() : WarningColor(),
-                        "%s", Text(feature.available ? cabbird::MessageId::PluginsTabAvailable
-                                                     : cabbird::MessageId::CommonUnavailable));
                     ImGui::TableNextColumn();
-                    ImGui::TextUnformatted(Text(feature.validated
-                        ? cabbird::MessageId::PluginsValidated
-                        : cabbird::MessageId::PluginsMissing));
+                    if (feature.documented) {
+                        ImGui::TextUnformatted(Text(cabbird::MessageId::UnityFeatureOnDemand));
+                    } else {
+                        ImGui::TextColored(feature.available ? SuccessColor() : WarningColor(),
+                            "%s", Text(feature.available ? cabbird::MessageId::PluginsTabAvailable
+                                                          : cabbird::MessageId::CommonUnavailable));
+                    }
+                    ImGui::TableNextColumn();
+                    if (feature.documented) {
+                        ImGui::TextDisabled("-");
+                    } else {
+                        ImGui::TextUnformatted(Text(feature.validated
+                            ? cabbird::MessageId::PluginsValidated
+                            : cabbird::MessageId::PluginsMissing));
+                    }
                     if (!IsCompact()) {
                         ImGui::TableNextColumn();
                         ImGui::TextWrapped("%s", feature.reason.empty() ? "-" : feature.reason.c_str());
@@ -8360,6 +8345,7 @@ void RunPlatform(
     } guard;
     guard.cleanup = [&]() noexcept {
         if (cleanup_finished) return;
+        host.input.Reset(plugins);
         bool can_release = true;
         if (tick_callback_installed && adapter != nullptr) {
             const bool tick_drained = adapter->ClearTickCallback(std::chrono::seconds(5));
@@ -8476,7 +8462,18 @@ void RunPlatform(
         }
         host.attached = host.target != nullptr;
     }
+    // Match the embedded renderer: `Visible` collapses the management menu, not
+    // the overlay itself. An attached host stays up so plugin overlays (the
+    // status bar and other plugin chrome) keep drawing; the menu alone starts
+    // collapsed when `Visible` is off.
+    if (host.attached) host.visible = true;
     g_window = &host;
+    // A standalone (window-mode) host has no game frame behind the overlay
+    // swap chain: the back buffer is cleared to transparent, so glass
+    // refraction would sample transparent black and render every glass
+    // surface invisible. Force the solid fallback so the manager and plugin
+    // overlays (status bar) stay readable in window mode.
+    cabbird::glass::SetReduceTransparency(true);
 
     class_registered = RegisterClassExW(&window_class) != 0;
     const DWORD extended_style = host.attached ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW;
@@ -8595,9 +8592,9 @@ void RunPlatform(
         plugin_service_published = true;
         plugins.SetUiService(cabbird::HostUiServiceTable());
     }
-    // Match the embedded renderer: the native host remains available while
-    // Insert collapses the management and plugin surfaces into their chrome.
-    cabbird::SetHostUiMenusCollapsed(false);
+    // Match the embedded renderer: `Visible` starts the management menu
+    // collapsed, never hidden; the overlay keeps drawing behind it.
+    cabbird::SetHostUiMenusCollapsed(!config.platform_visible);
     if (host.attached) PlaceAttachedWindow(host);
     ShowWindow(host.window, host.visible ? (host.attached ? SW_SHOWNOACTIVATE : SW_SHOWDEFAULT) : SW_HIDE);
     UpdateWindow(host.window);
@@ -8644,27 +8641,19 @@ void RunPlatform(
                 // Hiding it would make this focus-gated hotkey unable to reveal it.
                 cabbird::SetHostUiMenusCollapsed(false);
                 ShowWindow(host.window, SW_MINIMIZE);
-            } else if (!host.visible) {
-                host.visible = true;
-                if (host.attached) PlaceAttachedWindow(host);
-                ShowWindow(host.window, host.attached ? SW_SHOWNOACTIVATE : SW_SHOW);
-                cabbird::SetHostUiMenusCollapsed(false);
-                // The shell's own close button marks the management window
-                // closed and that state is persisted, so without reopening it
-                // here the hotkey would show an empty window forever -- in this
-                // session and in every later one.
-                static_cast<void>(RevealPlatformUi());
-            } else if (!cabbird::HostUiMenusCollapsed()) {
-                cabbird::SetHostUiMenusCollapsed(true);
             } else {
-                // Third state: the window is up but collapsed, so the only thing
-                // left on screen is its own opaque background sitting over the
-                // game. This used to be a dead end -- the hotkey could collapse
-                // the menus but never take the window back down, so the window
-                // stayed on top of the game until it was closed by hand. The
-                // hotkey now completes the cycle.
-                host.visible = false;
-                ShowWindow(host.window, SW_HIDE);
+                // Match the embedded renderer: the overlay stays up and Insert
+                // only collapses or expands the management menu.
+                const bool expanding = cabbird::HostUiMenusCollapsed();
+                cabbird::SetHostUiMenusCollapsed(!expanding);
+                if (expanding) {
+                    host.visible = true;
+                    PlaceAttachedWindow(host);
+                    ShowWindow(host.window, SW_SHOWNOACTIVATE);
+                    // Reopen the shell so the hotkey can bring a closed
+                    // management window back in this session and later ones.
+                    static_cast<void>(RevealPlatformUi());
+                }
             }
         }
         if (ApplyHostUiManagementExpansionRequest() && !host.visible) {
@@ -8675,6 +8664,9 @@ void RunPlatform(
         const auto now = std::chrono::steady_clock::now();
         const double delta = std::chrono::duration<double>(now - previous).count();
         previous = now;
+        // Input is independent of menu visibility, including Hide All. Otherwise
+        // movement plugins see a permanent zero direction in standalone mode.
+        host.input.Publish(plugins, host.window, host.attached ? host.target : nullptr, host.visible);
         {
             std::scoped_lock lock(*plugin_mutex);
             if (!plugins.PluginLoadStepInProgress()) {
@@ -8686,11 +8678,6 @@ void RunPlatform(
         if (io.WantSaveIniSettings) SaveStandaloneImGuiSettings(root);
         if (host.attached && !IsWindow(host.target)) running = false;
         if (host.visible && host.attached && !IsIconic(host.target)) PlaceAttachedWindow(host);
-        if (cabbird::HostUiAllHidden()) {
-            UpdateHostWindowRegion(host);
-            Sleep(10);
-            continue;
-        }
         if (!host.visible || IsIconic(host.window) || (host.attached && IsIconic(host.target))) {
             Sleep(50);
             continue;
@@ -8711,8 +8698,11 @@ void RunPlatform(
         {
             std::scoped_lock lock(*plugin_mutex);
             DrawPlatformUi();
-            if (!cabbird::HostUiPluginDrawSuppressed()) plugins.Draw(ImGui::GetCurrentContext());
+            if (!cabbird::HostUiPluginDrawSuppressed()) {
+                plugins.Draw(ImGui::GetCurrentContext(), cabbird::HostUiAllHidden());
+            }
         }
+        plugins.PublishUiCapture(PlatformWindowInput::Capture(host.window));
         ImGui::Render();
         cabbird::glass::PrepareDrawData(ImGui::GetDrawData());
         UpdateHostWindowRegion(host);
@@ -8727,6 +8717,7 @@ void RunPlatform(
         FlushPlatformUiActions();
     }
 
+    host.input.Reset(plugins);
     if (FAILED(present_error)) {
         std::ofstream(root / L"cabbird-platform.log", std::ios::app)
             << "standalone presentation failed; stopping UI: "

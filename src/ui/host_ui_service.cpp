@@ -1547,7 +1547,7 @@ void SetHostUiPluginDrawSuppressed(const bool suppressed) noexcept {
 }
 
 bool HostUiPluginDrawSuppressed() noexcept {
-    return g_all_hidden.load() || g_plugin_draw_suppressed.load();
+    return g_plugin_draw_suppressed.load();
 }
 
 void PrepareHostUiFrame() noexcept {

@@ -1,5 +1,9 @@
 # 离线与命令行工具
 
+修改插件后构建对应 target，再用 `PluginRuntime` 安装组件更新运行包中的插件
+此组件保留正在运行的 Launcher 和 Core；宿主源码改动通过标准完整构建和重启宿主生效
+不运行后台编译监听，新增内建插件在 `cmake/CabbirdBuiltinPlugins.cmake` 登记
+
 `Tools` 发布组件包含：
 
 - `cabbird-cli.exe`：通过命名管道访问运行中宿主的诊断接口。
