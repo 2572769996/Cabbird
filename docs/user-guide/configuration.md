@@ -59,7 +59,7 @@ Game=ap
 | `[Platform] Embedded` | 使用嵌入渲染（游戏内覆盖层）；日服客户端会忽略该键并改用独立覆盖窗口 |
 | `[Platform] AttachToProcessWindow` | 把界面挂到目标进程窗口 |
 | `[Platform] ToggleKey` | 主窗口快捷键，**Win32 虚拟键码**；`45` = `VK_INSERT` |
-| `[Platform] HideAllKey` | 隐藏或恢复全部 UI，**Win32 虚拟键码**；`46` = `VK_DELETE` |
+| `[Platform] HideAllKey` | 隐藏或恢复窗口与普通叠加层，状态条持续显示，**Win32 虚拟键码**；`46` = `VK_DELETE` |
 | `[Platform] Language` | `auto` / `en-US` / `zh-CN`；改完需要重启 Cabbird 才生效 |
 | `[Platform] PluginDirectory` | 相对宿主根目录的插件扫描目录，默认 `plugins` |
 | `[Performance] UpdateSlowMilliseconds` / `DrawSlowMilliseconds` | 回调慢调用阈值（界面里显示为 Update 2 ms / Draw 4 ms 预算） |
@@ -71,7 +71,7 @@ Game=ap
 
 启动器的 `设置 → 主窗口快捷键` 改的就是 `[Platform] ToggleKey`，写回的是
 `RuntimeSettingsRoot()` 指向的那份 `cabbird.ini`（优先 `<游戏目录>\Cabbird\cabbird.ini`）。
-`Delete` 是隐藏或恢复全部 UI 的独立快捷键；主窗口快捷键只控制主面板。
+`Delete` 是隐藏或恢复窗口与普通叠加层的独立快捷键，已启用的状态条持续显示；主窗口快捷键只控制主面板。
 
 ## 2. `cabbird_overlay.ini`
 

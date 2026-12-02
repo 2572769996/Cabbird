@@ -87,7 +87,7 @@ interop-hook   interop-patch  interop-signature             memory-read    memor
 notifications  runtime-info   scheduler      storage        input          ui-font
 ui-texture     ui-window      ui-overlay     unity-overlay  unity-entities unity-player-snapshot
 unity-player-teleport         unity-player-motion          unity-transform               unity-dump     ui
-json           websocket     web
+json           websocket     web            ui-overlay-persistent
 ```
 
 写了集合外的值 → `UnknownCapability` 审计，**不会被授予**，而且整个授权会被标记为不可执行。
@@ -96,6 +96,8 @@ json           websocket     web
 窗口隐藏期间，`begin_window` 返回 0，配对的 `end_window` 不打开或关闭宿主窗口；屏幕叠加层照常绘制。
 关闭窗口不停止叠加层，停用插件才停止绘制。
 该能力不提供额外服务表，也不绕过宿主的隐藏全部界面开关。
+同时声明 `ui-overlay-persistent` 后，启用插件的屏幕叠加层在隐藏界面时仍收到 `on_draw`；
+此时设置窗口依然隐藏，`begin_window` 返回 0，只有停用插件才停止持续叠加层。
 `game-events` 现在也不对应任何服务表：它曾经是 `cabbird.unity.framework` /
 `.process-event` 的 capability，而那两个服务是从上游 UE5 搬来、本仓库从未发布的声明，
 已删除（见 [Unity 服务](unity-services.md)）。`on_update` 回调不经过 capability 检查，

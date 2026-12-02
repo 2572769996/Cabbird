@@ -43,7 +43,7 @@
 
 默认切换键是 **`Insert`**（`config/cabbird.ini` 的 `[Platform] ToggleKey=45`，Win32 虚拟键码）。
 也可以在启动器的 `设置 → 主窗口快捷键` 里改，改动会写回 `cabbird.ini`。
-`Delete` 隐藏全部 Cabbird UI，再按一次恢复；它不关闭插件或改变各窗口的开合状态。
+`Delete` 隐藏 Cabbird 窗口与普通叠加层，再按一次恢复；已启用的状态条持续显示，它不关闭插件或改变各窗口的开合状态。
 
 界面有三个导航入口：
 

@@ -70,6 +70,8 @@ if (ui->struct_size >= offsetof(CabbirdUiServiceV1, text_wrapped) + sizeof(ui->t
 ```
 
 覆盖层坐标以主视口左上角为原点，单位为像素，无需先开窗口；通常绘制在所有窗口上方。
+需要在设置窗口关闭后持续绘制时声明 `ui-overlay`；还需在隐藏界面时显示的状态条同时声明
+`ui-overlay-persistent`，此时宿主只允许绘制覆盖层，不显示插件设置窗口。
 角度使用弧度，零指向右侧，正方向顺时针。`overlay_glass_ring_sector` 的角跨度必须在 0 与 π 之间。
 `CabbirdUiGlassStyleV1` 必须设置 `struct_size`；`scale` 之后的 `opacity`、`refraction_scale`
 按其描述尺寸可选读取。`tint_rgba` 的 alpha 为 0 时保留材质自身的着色。
