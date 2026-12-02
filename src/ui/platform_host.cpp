@@ -94,8 +94,72 @@ struct HostWindow {
     unsigned hide_all_key{VK_DELETE};
     cabbird::PlatformMenuHotkey menu_hotkey;
     cabbird::PlatformMenuHotkey hide_all_hotkey;
+    cabbird::InputFrameState input_frame;
+    std::int32_t input_wheel_delta{};
+    bool input_focused{};
+    bool input_mouse_position_valid{};
     bool attached{};
 };
+
+InputFrameState PollPlatformInput(HostWindow& host, bool focused) noexcept {
+    InputFrameState frame;
+    frame.timestamp_milliseconds = GetTickCount64();
+    if (focused) {
+        // The overlay does not receive the game's key messages. Read physical
+        // state while either window owns focus, including when the UI is hidden.
+        for (std::size_t key = 1; key < frame.keys.size(); ++key) {
+            frame.keys[key] = (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+        }
+        constexpr unsigned mouse_keys[]{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+        for (std::size_t button = 0; button < std::size(mouse_keys); ++button) {
+            frame.mouse_buttons[button] = frame.keys[mouse_keys[button]];
+        }
+        frame.modifiers =
+            (frame.keys[VK_SHIFT] || frame.keys[VK_LSHIFT] || frame.keys[VK_RSHIFT]
+                ? ToMask(InputModifier::Shift) : 0U) |
+            (frame.keys[VK_CONTROL] || frame.keys[VK_LCONTROL] || frame.keys[VK_RCONTROL]
+                ? ToMask(InputModifier::Control) : 0U) |
+            (frame.keys[VK_MENU] || frame.keys[VK_LMENU] || frame.keys[VK_RMENU]
+                ? ToMask(InputModifier::Alt) : 0U) |
+            (frame.keys[VK_LWIN] || frame.keys[VK_RWIN]
+                ? ToMask(InputModifier::Super) : 0U);
+        POINT cursor{};
+        // Keep coordinates in the game's client space across overlay focus changes.
+        const HWND input_window = host.attached ? host.target : host.window;
+        const bool position_valid = GetCursorPos(&cursor) && ScreenToClient(input_window, &cursor);
+        if (position_valid) {
+            frame.mouse_x = static_cast<float>(cursor.x);
+            frame.mouse_y = static_cast<float>(cursor.y);
+            if (host.input_mouse_position_valid) {
+                frame.mouse_delta_x = frame.mouse_x - host.input_frame.mouse_x;
+                frame.mouse_delta_y = frame.mouse_y - host.input_frame.mouse_y;
+            }
+        }
+        host.input_mouse_position_valid = position_valid;
+        frame.mouse_wheel_delta = host.input_wheel_delta;
+    } else {
+        host.input_mouse_position_valid = false;
+    }
+    host.input_wheel_delta = 0;
+    host.input_frame = frame;
+    return frame;
+}
+
+InputUiCaptureState CurrentPlatformUiCapture(const HostWindow& host, bool focused) noexcept {
+    InputUiCaptureState capture;
+    if (!focused || !host.visible || IsIconic(host.window) ||
+        (host.attached && IsIconic(host.target)) || !HostUiMenusCaptureMouse()) {
+        return capture;
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    capture.flags = ToFlags(InputCaptureFlag::Mouse);
+    if (io.WantCaptureKeyboard) capture.flags |= ToFlags(InputCaptureFlag::Keyboard);
+    if (io.WantTextInput || io.WantCaptureKeyboard) capture.flags |= ToFlags(InputCaptureFlag::Text);
+    capture.item_hovered = ImGui::IsAnyItemHovered();
+    capture.window_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow);
+    capture.item_active = ImGui::IsAnyItemActive();
+    return capture;
+}
 
 HostWindow* g_window{};
 ID3D11ShaderResourceView* g_standalone_header_logo{};
@@ -290,6 +354,13 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         } else if (message == WM_KILLFOCUS || (message == WM_ACTIVATEAPP && wparam == FALSE)) {
             g_window->menu_hotkey.Reset();
             g_window->hide_all_hotkey.Reset();
+            g_window->input_wheel_delta = 0;
+        } else if (message == WM_MOUSEWHEEL) {
+            const auto delta = static_cast<std::int64_t>(g_window->input_wheel_delta) +
+                GET_WHEEL_DELTA_WPARAM(wparam);
+            g_window->input_wheel_delta = static_cast<std::int32_t>((std::clamp)(
+                delta, static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::min)()),
+                static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::max)())));
         }
     }
     if (!cabbird::HostUiAllHidden() && ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
@@ -8346,6 +8417,7 @@ void RunPlatform(
     bool cleanup_finished{};
     std::shared_ptr<std::mutex> plugin_mutex;
     auto retain_generation = [&]() noexcept {
+        plugins.ResetInput(InputResetReason::Explicit);
         if (host.window != nullptr) ShowWindow(host.window, SW_HIDE);
         RetainStandaloneHostOwner(host.plugin_owner);
         // The heap owner keeps g_window, the ImGui context and D3D interfaces
@@ -8362,6 +8434,7 @@ void RunPlatform(
     } guard;
     guard.cleanup = [&]() noexcept {
         if (cleanup_finished) return;
+        plugins.ResetInput(InputResetReason::Explicit);
         bool can_release = true;
         if (tick_callback_installed && adapter != nullptr) {
             const bool tick_drained = adapter->ClearTickCallback(std::chrono::seconds(5));
@@ -8521,7 +8594,8 @@ void RunPlatform(
         std::ofstream log(root / L"cabbird-platform.log", std::ios::app);
         log << "pid=" << GetCurrentProcessId() << " window=" << host.window
             << " attached=" << (host.attached ? 1 : 0) << " target=" << host.target
-            << " alphaComposited=" << (alpha_composited ? 1 : 0) << '\n';
+            << " alphaComposited=" << (alpha_composited ? 1 : 0)
+            << " inputSource=foreground-async-poll\n";
     }
 
     IMGUI_CHECKVERSION();
@@ -8674,6 +8748,16 @@ void RunPlatform(
             if (host.attached) PlaceAttachedWindow(host);
             ShowWindow(host.window, host.attached ? SW_SHOWNOACTIVATE : SW_SHOW);
         }
+        // Publish before maintenance/GameUpdate and every rendering early exit.
+        // InputService owns edge detection and dispatches callbacks through the
+        // existing generation-scoped dispatcher, independently of plugin Draw.
+        const InputFrameState input_frame = PollPlatformInput(host, menu_focus);
+        if (host.input_focused && !menu_focus) {
+            plugins.ResetInput(InputResetReason::FocusLost);
+        } else {
+            plugins.PublishInputFrame(input_frame, CurrentPlatformUiCapture(host, menu_focus));
+        }
+        host.input_focused = menu_focus;
         const auto now = std::chrono::steady_clock::now();
         const double delta = std::chrono::duration<double>(now - previous).count();
         previous = now;
@@ -8710,11 +8794,13 @@ void RunPlatform(
         }
         ImGui::NewFrame();
         cabbird::PrepareHostUiFrame();
+        plugins.PublishUiCapture(CurrentPlatformUiCapture(host, menu_focus));
         {
             std::scoped_lock lock(*plugin_mutex);
             DrawPlatformUi();
             if (!cabbird::HostUiPluginDrawSuppressed()) plugins.Draw(ImGui::GetCurrentContext());
         }
+        plugins.PublishUiCapture(CurrentPlatformUiCapture(host, menu_focus));
         ImGui::Render();
         cabbird::glass::PrepareDrawData(ImGui::GetDrawData());
         UpdateHostWindowRegion(host);
