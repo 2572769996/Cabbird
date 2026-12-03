@@ -10,7 +10,8 @@
   <a href="docs/user-guide/README.md">用户文档</a> ·
   <a href="docs/developer-guide/README.md">开发者文档</a> ·
   <a href="docs/api-reference/README.md">API 参考</a> ·
-  <a href="docs/user-guide/quickstart.md">快速上手</a>
+  <a href="docs/user-guide/quickstart.md">快速上手</a> ·
+  <a href="https://github.com/CabbirdAP/Kibo">Kibo 奇波</a>
 </p>
 
 <p align="center">
@@ -34,12 +35,15 @@
 >
 > 请勿将本仓库的历史代码用于任何商业用途，或用于违反相关软件用户协议及法律法规的场景。感谢此前所有关注与交流技术实现的开发者。
 
-> [!IMPORTANT]
-> **Notice:** This repository has been permanently archived and is no longer actively maintained.
->
-> This project was created solely for personal technical research and educational purposes regarding software architecture and plugin systems, with no commercial intent. Out of respect for the intellectual property and Terms of Service of relevant rights holders, all development and binary distributions have been discontinued effective immediately.
->
-> Please do not use any historical code in this repository for commercial purposes or in any manner that violates applicable laws or third-party Terms of Service. Thank you for your understanding.
+## 🐣 [Kibo 奇波](https://github.com/CabbirdAP/Kibo)
+
+想要更全、开箱即用的一体化功能？欢迎前往由 Cabbird 开发团队开源的新项目 **[Kibo 奇波](https://github.com/CabbirdAP/Kibo)**！
+
+- **开箱即用**：所有功能集成在统一的中文游戏内菜单中，无需手动挑选或配置第三方插件。
+- **功能全面**：覆盖战斗（无敌、多段攻击、技能冷却、杀戮光环）、移动与传送、ESP 与全图雷达、分类拾取与自动探索、一键解谜、剧情跳过与倍速、家园自动收种、自动钓鱼，以及本地角色试用与全皮肤／衣柜／宿舍外观等。
+- **支持双注入共存**：内置 Kibo 启动器，可在启动页直接勾选 **同时加载 Cabbird**，与 Cabbird 同进程双注入使用（例如搭配 Cabbird 的姿态编辑、相机工具、状态条等特色插件）。
+
+👉 项目地址：**[https://github.com/CabbirdAP/Kibo](https://github.com/CabbirdAP/Kibo)**
 
 ## ⚠️ 免责声明
 
