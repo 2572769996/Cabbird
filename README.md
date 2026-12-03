@@ -6,8 +6,6 @@
 
 **稳定、灵活、开放的《蓝色星原: 旅谣》插件平台**
 
-<a href="https://discord.gg/tfeh8QQ9Vy"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Cabbird Discord" /></a>
-
 <p align="center">
   <a href="docs/user-guide/README.md">用户文档</a> ·
   <a href="docs/developer-guide/README.md">开发者文档</a> ·
@@ -26,6 +24,22 @@
 </div>
 
 ---
+
+> [!IMPORTANT]
+> **项目归档公告 / Project Archived**
+>
+> 本项目即日起正式停止开发与维护，仓库已转为只读归档状态。
+>
+> 本项目最初仅出于个人对底层架构、插件机制及软件工程的技术学习与研究目的而创建，全程开源且未涉及任何商业化或盈利行为。出于对相关软件版权方、运营方及用户协议的尊重，同时也为了避免项目被误用或用于违反第三方服务条款的场景，作者决定即日起终止一切后续开发与版本分发。
+>
+> 请勿将本仓库的历史代码用于任何商业用途，或用于违反相关软件用户协议及法律法规的场景。感谢此前所有关注与交流技术实现的开发者。
+
+> [!IMPORTANT]
+> **Notice:** This repository has been permanently archived and is no longer actively maintained.
+>
+> This project was created solely for personal technical research and educational purposes regarding software architecture and plugin systems, with no commercial intent. Out of respect for the intellectual property and Terms of Service of relevant rights holders, all development and binary distributions have been discontinued effective immediately.
+>
+> Please do not use any historical code in this repository for commercial purposes or in any manner that violates applicable laws or third-party Terms of Service. Thank you for your understanding.
 
 ## ⚠️ 免责声明
 
