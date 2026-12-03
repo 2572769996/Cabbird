@@ -85,6 +85,20 @@ cabbird_add_plugin(SpecialKiboMarkers
     MANIFEST plugins/SpecialKiboMarkers/manifest.json
     PACKAGE_NAME SpecialKiboMarkers)
 
+cabbird_add_plugin(MapMarkers
+    SOURCES plugins/MapMarkers/plugin.cpp
+    MANIFEST plugins/MapMarkers/manifest.json
+    PACKAGE_NAME MapMarkers)
+target_link_libraries(MapMarkers PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(MapMarkers PRIVATE /utf-8)
+
+cabbird_add_plugin(RarityScan
+    SOURCES plugins/RarityScan/source/plugin.cpp
+    MANIFEST plugins/RarityScan/manifest.json
+    PACKAGE_NAME RarityScan)
+target_link_libraries(RarityScan PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(RarityScan PRIVATE /utf-8)
+
 cabbird_add_plugin(Collectibles
     SOURCES plugins/Collectibles/plugin.cpp
     MANIFEST plugins/Collectibles/manifest.json
