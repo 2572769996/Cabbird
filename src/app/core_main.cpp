@@ -9,8 +9,6 @@
 #include "cabbird/unity_profile_runtime.hpp"
 #include "cabbird/platform_settings.hpp"
 #include "cabbird/repository_coordinator.hpp"
-#include "cabbird/runtime_crash_coordinator.hpp"
-#include "cabbird/runtime_recovery.hpp"
 #include "cabbird/runtime_session.hpp"
 #include "cabbird/sdk/version.h"
 #include "cabbird/service_graph.hpp"
@@ -72,15 +70,6 @@ struct CoreContext {
     std::shared_ptr<cabbird::WebServer> web;
     std::string repository_diagnostics{
         "{\"schemaVersion\":1,\"state\":\"unavailable\",\"reason\":\"not-started\"}"};
-    cabbird::RuntimeSafeModeState safe_mode;
-    bool recovery_state_conservative{};
-    mutable std::mutex recovery_mutex;
-    std::unique_ptr<cabbird::RuntimeCrashCoordinatorClient> crash_coordinator;
-    std::string crash_coordinator_state{"unavailable"};
-    std::string recovery_diagnostics{
-        "{\"schemaVersion\":1,\"state\":\"normal\",\"minimalCore\":false,"
-        "\"thirdPartyPluginsSuspended\":false,\"profileOverridesSuspended\":false,"
-        "\"reason\":\"\"}"};
     mutable std::mutex plugins_mutex;
     std::shared_ptr<unitymem::PluginManager> plugins;
     std::weak_ptr<cabbird::RuntimeSession> session;
@@ -90,25 +79,6 @@ struct CoreContext {
 };
 
 std::string EscapeJson(std::string_view value);
-
-std::string RecoveryDiagnosticsJson(const CoreContext& context) {
-    const auto& safe_mode = context.safe_mode;
-    const char* state = context.recovery_state_conservative
-        ? "conservative" : safe_mode.Active() ? "safe-mode" : "normal";
-    return "{\"schemaVersion\":1,\"state\":\"" + std::string(state) +
-        "\",\"minimalCore\":" + (safe_mode.minimal_core ? "true" : "false") +
-        ",\"thirdPartyPluginsSuspended\":" +
-        (safe_mode.third_party_plugins_suspended ? "true" : "false") +
-        ",\"profileOverridesSuspended\":" +
-        (safe_mode.profile_overrides_suspended ? "true" : "false") +
-        ",\"crashCoordinator\":\"" + EscapeJson(context.crash_coordinator_state) + "\"" +
-        ",\"reason\":\"" + EscapeJson(safe_mode.reason) + "\"}";
-}
-
-std::string RecoveryDiagnosticsSnapshot(const CoreContext& context) {
-    std::scoped_lock lock(context.recovery_mutex);
-    return context.recovery_diagnostics;
-}
 
 struct RuntimeControl {
     std::mutex mutex;
@@ -201,7 +171,6 @@ bool WriteDiagnosticsSummary(
                << CABBIRD_SDK_VERSION_STRING << "\",\"runtimeState\":\""
                << runtime_state << "\",\"profile\":"
                << context->profile_diagnostics << ",\"repository\":" << repository
-               << ",\"recovery\":" << RecoveryDiagnosticsSnapshot(*context)
                << ",\"plugins\":"
                << context->plugin_stop_diagnostics << "}\n";
         output.flush();
@@ -373,49 +342,6 @@ DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_toke
         } catch (...) {} // Optional telemetry must never fail runtime startup.
     }
 
-    cabbird::RuntimeRecoveryStore recovery(context->runtime_root);
-    const auto recovery_state = recovery.Load();
-    if (recovery_state.Ok()) {
-        context->safe_mode = recovery_state.state->safe_mode;
-    } else if (recovery_state.error != cabbird::RuntimeRecoveryError::StateUnavailable) {
-        context->safe_mode.minimal_core = true;
-        context->safe_mode.reason = recovery_state.message.empty()
-            ? "Runtime recovery state is unavailable"
-            : "Runtime recovery state rejected: " + recovery_state.message;
-        context->recovery_state_conservative = true;
-    }
-
-    const auto session = context->session.lock();
-    const auto generation = session == nullptr ? 0 : session->Snapshot().generation;
-    std::filesystem::path coordinator_executable =
-        ModuleDirectory(g_core_module) / L"CabbirdCrashCoordinator.exe";
-    if (!std::filesystem::is_regular_file(coordinator_executable)) {
-        coordinator_executable = context->runtime_root / L"CabbirdCrashCoordinator.exe";
-    }
-    auto crash_coordinator = std::make_unique<cabbird::RuntimeCrashCoordinatorClient>(
-        cabbird::RuntimeCrashCoordinatorOptions{
-            context->runtime_root,
-            std::move(coordinator_executable),
-            GetCurrentProcessId(),
-            generation,
-            CABBIRD_SDK_VERSION_STRING});
-    const auto coordinator_started = crash_coordinator->Start();
-    if (coordinator_started.Ok()) {
-        context->crash_coordinator_state = "monitoring";
-        context->crash_coordinator = std::move(crash_coordinator);
-    } else {
-        context->crash_coordinator_state =
-            std::string(cabbird::RuntimeCrashCoordinatorErrorName(
-                coordinator_started.error));
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning,
-            "runtime.crash_coordinator_unavailable",
-            "crash_coordinator=unavailable reason=" + coordinator_started.message);
-    }
-    {
-        std::scoped_lock lock(context->recovery_mutex);
-        context->recovery_diagnostics = RecoveryDiagnosticsJson(*context);
-    }
     context->profile_diagnostics = "null";
     if (!WriteDiagnosticsSummary(context, "starting")) {
         LogDiagnosticsSummaryFailure(context);
@@ -423,11 +349,6 @@ DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_toke
     RuntimeLog(
         context, cabbird::LogLevel::Info, "runtime.start",
         "runtime=start version=" CABBIRD_SDK_VERSION_STRING);
-    if (context->safe_mode.Active()) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning, "runtime.safe_mode",
-            "runtime_safe_mode=" + RecoveryDiagnosticsSnapshot(*context));
-    }
     return stop_token.stop_requested() ? ERROR_CANCELLED : ERROR_SUCCESS;
 }
 
@@ -590,7 +511,6 @@ DWORD PrepareDiagnosticPipe(
                 : cabbird::SerializeRepositoryCoordinatorSnapshotJson(
                       context->repository->Snapshot());
             runtime += ",\"repository\":" + repository +
-                ",\"recovery\":" + RecoveryDiagnosticsSnapshot(*context) +
                 // The dump service's own view of the walk.  Added because "the progress
                 // shows all zeros" has two causes that the plugin CANNOT distinguish from
                 // the outside: the walk is genuinely stalled before its first report, or the
@@ -808,17 +728,6 @@ DWORD PrepareUnityProfile(
     const std::shared_ptr<CoreContext>& context,
     std::stop_token stop_token) {
     if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    if (context->safe_mode.minimal_core) {
-        context->profile_diagnostics =
-            "{\"state\":\"suspended\",\"reason\":\"minimal-core recovery mode\"}";
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning, "profile.suspended",
-            "profile=suspended reason=minimal-core");
-        if (!WriteDiagnosticsSummary(context, "running")) {
-            LogDiagnosticsSummaryFailure(context);
-        }
-        return ERROR_SUCCESS;
-    }
     auto runtime = std::make_shared<cabbird::UnityProfileRuntime>(
         cabbird::app::MakeUnityRuntimeOptions(
             context->runtime_root, context->game_module, context->config));
@@ -843,10 +752,6 @@ DWORD PrepareUnityProfile(
         context, cabbird::LogLevel::Info, "profile.ready",
         "profile=" + context->profile_diagnostics);
     context->profile_runtime = std::move(runtime);
-    if (context->crash_coordinator != nullptr) {
-        static_cast<void>(context->crash_coordinator->SetFailureContext(
-            cabbird::RuntimeFailureSource::RuntimeStartup));
-    }
     return ERROR_SUCCESS;
 }
 
@@ -890,9 +795,6 @@ DWORD PreparePluginHost(
     const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
     if (stop_token.stop_requested()) return ERROR_CANCELLED;
     try {
-        const bool minimal_core = context->safe_mode.minimal_core;
-        const bool suspend_third_party =
-            context->safe_mode.third_party_plugins_suspended;
         auto plugins = std::make_shared<unitymem::PluginManager>(
             context->runtime_root, context->config.plugin_directory,
             context->memory_services,
@@ -941,27 +843,6 @@ DWORD PreparePluginHost(
                 }
                 return static_cast<bool>(runtime->Dispatchers().Post(
                     domain, std::move(owner), generation, std::move(callback)));
-            },
-            [minimal_core, suspend_third_party](
-                const cabbird::PluginManifest& manifest) {
-                if (minimal_core) return false;
-                return !suspend_third_party ||
-                    manifest.id.starts_with("cabbird.builtin.");
-            },
-            [weak = std::weak_ptr<CoreContext>(context)](
-                std::string_view plugin_id,
-                std::uint64_t generation,
-                bool entering) {
-                const auto current = weak.lock();
-                if (current == nullptr || current->crash_coordinator == nullptr) return;
-                if (entering) {
-                    static_cast<void>(current->crash_coordinator->SetFailureContext(
-                        cabbird::RuntimeFailureSource::PluginGeneration,
-                        {}, std::string(plugin_id), generation));
-                } else {
-                    static_cast<void>(current->crash_coordinator->SetFailureContext(
-                        cabbird::RuntimeFailureSource::RuntimeStartup));
-                }
             });
         plugins->SetTranslator(context->translator);
         const auto profile_adapter = context->profile_runtime ? context->profile_runtime->Adapter() : nullptr;
@@ -1079,10 +960,6 @@ DWORD StopPluginHost(
 
 DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
     if (stop_token.stop_requested() || !context->config.platform_enabled) return ERROR_SUCCESS;
-    if (context->crash_coordinator != nullptr) {
-        static_cast<void>(context->crash_coordinator->SetFailureContext(
-            cabbird::RuntimeFailureSource::RenderInitialization));
-    }
     unitymem::PlatformDiagnostics diagnostics;
     diagnostics.translator = context->translator;
     diagnostics.runtime_root = context->runtime_root;
@@ -1255,68 +1132,7 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
     return stopped ? ERROR_SUCCESS : ERROR_TIMEOUT;
 }
 
-DWORD ConfirmRuntimeHealth(
-    const std::shared_ptr<CoreContext>& context,
-    std::stop_token stop_token) {
-    constexpr auto stability_window = std::chrono::seconds(5);
-    const auto deadline = std::chrono::steady_clock::now() + stability_window;
-    while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < deadline) {
-        Sleep(50);
-    }
-    if (stop_token.stop_requested()) return ERROR_SUCCESS;
-    const auto session = context->session.lock();
-    if (session == nullptr ||
-        session->Snapshot().state != CABBIRD_RUNTIME_STATE_RUNNING) {
-        return ERROR_SUCCESS;
-    }
-
-    if (context->crash_coordinator != nullptr) {
-        const auto marked = context->crash_coordinator->MarkHealthy();
-        if (!marked.Ok()) {
-            RuntimeLog(
-                context, cabbird::LogLevel::Warning,
-                "runtime.crash_coordinator_health_rejected",
-                "crash_coordinator_health=rejected reason=" + marked.message,
-                cabbird::LogThreadDomain::Worker);
-        } else {
-            std::scoped_lock lock(context->recovery_mutex);
-            context->crash_coordinator_state = "healthy";
-            context->recovery_diagnostics = RecoveryDiagnosticsJson(*context);
-        }
-    }
-
-    cabbird::RuntimeRecoveryStore recovery(context->runtime_root);
-    const auto recovery_state = recovery.Load();
-    if (recovery_state.Ok()) {
-        const auto healthy = recovery.MarkHealthy();
-        if (!healthy.Ok()) {
-            RuntimeLog(
-                context, cabbird::LogLevel::Warning,
-                "runtime.recovery_health_rejected",
-                "runtime_recovery_health=rejected reason=" + healthy.message,
-                cabbird::LogThreadDomain::Worker);
-        }
-    }
-    RuntimeLog(
-        context, cabbird::LogLevel::Info,
-        "runtime.health_confirmed",
-        "runtime_health=confirmed version=" CABBIRD_SDK_VERSION_STRING,
-        cabbird::LogThreadDomain::Worker);
-    return ERROR_SUCCESS;
-}
-
 void ShutdownCore(const std::shared_ptr<CoreContext>& context) noexcept {
-    try {
-        if (context->crash_coordinator != nullptr) {
-            static_cast<void>(context->crash_coordinator->MarkStopping());
-            static_cast<void>(context->crash_coordinator->WaitForMonitor(
-                std::chrono::milliseconds(500)));
-            std::scoped_lock lock(context->recovery_mutex);
-            context->crash_coordinator_state = "stopped";
-            context->recovery_diagnostics = RecoveryDiagnosticsJson(*context);
-        }
-    } catch (...) {
-    }
     try {
         if (context->crash_reporter != nullptr) context->crash_reporter->Uninstall();
         context->crash_reporter.reset();
@@ -1613,9 +1429,6 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }});
     options.workers.push_back({"platform", [context](std::stop_token stop_token) {
         return RunPlatform(context, stop_token);
-    }});
-    options.workers.push_back({"runtime-health", [context](std::stop_token stop_token) {
-        return ConfirmRuntimeHealth(context, stop_token);
     }});
     return options;
 }

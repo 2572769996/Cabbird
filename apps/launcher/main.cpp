@@ -5,7 +5,6 @@
 #include "cabbird/cabbird_ui_theme.hpp"
 #include "cabbird/liquid_glass.hpp"
 #include "cabbird/runtime_launch.hpp"
-#include "cabbird/runtime_recovery.hpp"
 #include "cabbird/ui_resource_decoder.hpp"
 #include "cabbird/platform_ui_layout.hpp"
 #include "cabbird/config.hpp"
@@ -173,8 +172,6 @@ struct LauncherSnapshot final {
     std::filesystem::path game_directory;
     std::filesystem::path launcher_executable;
     bool launcher_executable_approved{};
-    std::optional<cabbird::RuntimeRecoveryState> recovery;
-    std::string recovery_message;
     std::vector<cabbird::launcher::AttachableProcess> processes;
     DWORD attached_process{};
     bool core_available{};
@@ -781,20 +778,11 @@ public:
             ReconcileRelatedPathsImpl(client);
             const auto saved = PersistConfigurationImpl();
             RefreshHotkeyImpl();
-            RefreshRecoveryImpl();
             RefreshProcessesImpl(ProcessAnnounce::Never);
             if (!saved.Ok()) {
                 PublishMessage(cabbird::MessageId::LauncherStatusUnexpectedFailure,
                     MessageKind::Error, saved.message);
             }
-        });
-    }
-
-    void RestoreRecovery(cabbird::RuntimeRecoveryAxis axis) {
-        Queue(cabbird::MessageId::LauncherStatusRestoringRecovery, [this, axis] {
-            const auto runtime_root = GameDirectory() / L"Cabbird";
-            cabbird::RuntimeRecoveryStore store(runtime_root);
-            PublishRecovery(store.Restore(axis), true);
         });
     }
 
@@ -812,7 +800,6 @@ public:
                 ReconcileRelatedPathsImpl(client);
                 saved = PersistConfigurationImpl();
                 RefreshHotkeyImpl();
-                RefreshRecoveryImpl();
             }
             RefreshProcessesImpl();
             if (!saved.Ok()) {
@@ -878,14 +865,11 @@ public:
             state_.launcher_executable_approved = selected.launcher_executable_approved;
             state_.processes.clear();
             state_.attached_process = 0;
-            state_.recovery.reset();
-            state_.recovery_message.clear();
         }
         Queue(cabbird::MessageId::LauncherStatusScanningLocal, [this, client] {
             ReconcileRelatedPathsImpl(client);
             const auto saved = PersistConfigurationImpl();
             RefreshHotkeyImpl();
-            RefreshRecoveryImpl();
             RefreshProcessesImpl();
             if (!saved.Ok()) {
                 PublishMessage(cabbird::MessageId::LauncherStatusUnexpectedFailure,
@@ -1567,45 +1551,6 @@ private:
         }
     }
 
-    void RefreshRecoveryImpl() {
-        const auto runtime_root = GameDirectory() / L"Cabbird";
-        std::error_code error;
-        if (!std::filesystem::is_directory(runtime_root, error) || error) {
-            std::scoped_lock lock(state_mutex_);
-            state_.recovery.reset();
-            state_.recovery_message.clear();
-            return;
-        }
-        cabbird::RuntimeRecoveryStore store(runtime_root);
-        PublishRecovery(store.Load(), false);
-    }
-
-    void PublishRecovery(cabbird::RuntimeRecoveryResult result, bool announce) {
-        std::scoped_lock lock(state_mutex_);
-        if (result.Ok()) {
-            state_.recovery = std::move(result.state);
-            state_.recovery_message.clear();
-            if (announce) {
-                state_.message = MakeLauncherMessage(
-                    cabbird::MessageId::LauncherStatusRecoveryRestored);
-                state_.message_kind = MessageKind::Success;
-            }
-            return;
-        }
-        state_.recovery.reset();
-        if (result.error == cabbird::RuntimeRecoveryError::StateUnavailable) {
-            state_.recovery_message.clear();
-            return;
-        }
-        state_.recovery_message = std::move(result.message);
-        if (announce) {
-            state_.message = MakeLauncherMessage(
-                cabbird::MessageId::LauncherStatusRecoveryRestoreFailed, {},
-                state_.recovery_message);
-            state_.message_kind = MessageKind::Error;
-        }
-    }
-
     void InitializePathsImpl() {
         cabbird::launcher::RemoveUpdateLeftovers(payload_root_);
         const auto loaded = cabbird::launcher::LoadLauncherConfiguration(configuration_path_);
@@ -1672,7 +1617,6 @@ private:
             std::scoped_lock lock(state_mutex_);
             state_.theme_layout = std::move(theme);
         }
-        RefreshRecoveryImpl();
         RefreshProcessesImpl();
         StartTelemetryImpl();
         if (!saved.Ok()) {
@@ -2411,7 +2355,6 @@ struct LauncherActions final {
     std::function<void(const std::string&, int)> set_background;
     std::function<void(std::filesystem::path)> import_background;
     std::function<void(float)> set_surface_opacity;
-    std::function<void(cabbird::RuntimeRecoveryAxis)> restore_recovery;
 };
 
 LauncherActions ActionsFor(LauncherController& controller) {
@@ -2433,8 +2376,7 @@ LauncherActions ActionsFor(LauncherController& controller) {
         [&controller](int limit) { controller.SetFrameRateLimit(limit); },
         [&controller](const std::string& path, int mode) { controller.SetBackground(path, mode); },
         [&controller](std::filesystem::path path) { controller.ImportBackground(std::move(path)); },
-        [&controller](float opacity) { controller.SetSurfaceOpacity(opacity); },
-        [&controller](cabbird::RuntimeRecoveryAxis axis) { controller.RestoreRecovery(axis); }};
+        [&controller](float opacity) { controller.SetSurfaceOpacity(opacity); }};
 }
 
 void DrawLauncherTitleBar(HWND window, Graphics& graphics) {
@@ -2587,34 +2529,6 @@ void DrawLauncherPaths(HWND window, const LauncherActions& actions,
                 snapshot.selected_client, translator))
             actions.select_game_directory(*selected);
     }
-}
-
-void DrawRecoveryState(const LauncherActions& actions, const LauncherSnapshot& snapshot,
-    const cabbird::Translator& translator) {
-    const bool active = snapshot.recovery && snapshot.recovery->safe_mode.Active();
-    if (!active && snapshot.recovery_message.empty()) return;
-    ImGui::Dummy(Scale(0.0f, 12.0f));
-    ImGui::Separator();
-    ImGui::Dummy(Scale(0.0f, 8.0f));
-    ImGui::TextColored(LauncherMutedInk(), "%s", Text(translator, cabbird::MessageId::LauncherSectionRecovery));
-    if (!snapshot.recovery_message.empty()) {
-        ImGui::TextWrapped("%s", snapshot.recovery_message.c_str());
-        return;
-    }
-    const auto& safe = snapshot.recovery->safe_mode;
-    ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().warning), "%s",
-        Text(translator, cabbird::MessageId::LauncherRecoverySafeModeActive));
-    if (!safe.reason.empty()) ImGui::TextWrapped("%s", safe.reason.c_str());
-    const auto row = [&](bool visible, const char* id, cabbird::MessageId label, cabbird::RuntimeRecoveryAxis axis) {
-        if (!visible) return;
-        ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(Text(translator, label));
-        ImGui::SameLine(ImGui::GetContentRegionMax().x - Scale(140.0f));
-        const auto caption = StableLabel(translator, cabbird::MessageId::LauncherRecoveryRestore, id);
-        if (LauncherChip(caption.c_str(), Scale(140.0f, 38.0f), !snapshot.busy)) actions.restore_recovery(axis);
-    };
-    row(safe.minimal_core, "restore-minimal-core", cabbird::MessageId::LauncherRecoveryMinimalCore, cabbird::RuntimeRecoveryAxis::MinimalCore);
-    row(safe.third_party_plugins_suspended, "restore-third-party", cabbird::MessageId::LauncherRecoveryThirdPartyPlugins, cabbird::RuntimeRecoveryAxis::ThirdPartyPlugins);
-    row(safe.profile_overrides_suspended, "restore-profiles", cabbird::MessageId::LauncherRecoveryProfileOverrides, cabbird::RuntimeRecoveryAxis::ProfileOverrides);
 }
 
 void DrawStartupSettings(const LauncherSnapshot& snapshot,
@@ -3439,7 +3353,6 @@ void DrawSettingsMode(HWND window, const LauncherActions& actions, const Launche
     DrawStartupSettings(snapshot, translator);
     DrawUpdateSettings(actions, snapshot, translator);
     DrawAboutSettings(translator);
-    DrawRecoveryState(actions, snapshot, translator);
 }
 
 void DrawLauncher(HWND window, Graphics& graphics, const LauncherSnapshot& snapshot,

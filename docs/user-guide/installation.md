@@ -98,9 +98,6 @@ game-package\
   记录插件启用状态，覆盖时注意保留（若你想保留原状态）。
 - **卸载**：删掉 `Cabbird\` 目录与 `CabbirdLauncher.exe`。宿主不写注册表，
   配置文件都在自己的目录里。
-- **出事后先别删**：启动器的 `恢复` 面板提供三个开关式恢复项——
-  `最小化 Core / UI`、`第三方插件已暂停`、`Profile 覆盖已暂停`，
-  点 `恢复` 逐项还原（`apps/launcher/main.cpp` 的 `DrawRecoveryState`）。
 
 ## 6. 首次运行会创建什么
 
