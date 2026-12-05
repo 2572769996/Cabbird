@@ -173,6 +173,8 @@
     "plugins.details.feature_matrix": "Feature matrix",
     "plugins.details.feature_provider_missing": "Feature resolver provider is not published.",
     "plugins.details.validated": "Validated",
+    "plugins.details.not_validated": "Not validated",
+    "plugins.details.validation_on_demand": "On demand",
     "plugins.details.missing": "Missing",
     "plugins.details.published_services": "Published services",
     "plugins.details.no_published_services": "No adapter services are published.",

@@ -4487,11 +4487,16 @@ private:
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(feature.id.c_str());
                     ImGui::TableNextColumn();
-                    ImGui::TextColored(feature.available ? SuccessColor() : WarningColor(),
-                        "%s", Text(feature.available ? cabbird::MessageId::PluginsTabAvailable
-                                                     : cabbird::MessageId::CommonUnavailable));
+                    if (!feature.attempted) {
+                        ImGui::TextDisabled("%s", Text(cabbird::MessageId::PluginsValidationOnDemand));
+                    } else {
+                        ImGui::TextColored(feature.available ? SuccessColor() : WarningColor(),
+                            "%s", Text(feature.available ? cabbird::MessageId::PluginsTabAvailable
+                                                         : cabbird::MessageId::CommonUnavailable));
+                    }
                     ImGui::TableNextColumn();
-                    ImGui::TextUnformatted(Text(feature.validated
+                    ImGui::TextUnformatted(Text(!feature.attempted
+                        ? cabbird::MessageId::PluginsNotValidated : feature.validated
                         ? cabbird::MessageId::PluginsValidated
                         : cabbird::MessageId::PluginsMissing));
                     if (!IsCompact()) {

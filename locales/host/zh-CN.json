@@ -173,6 +173,8 @@
     "plugins.details.feature_matrix": "功能矩阵",
     "plugins.details.feature_provider_missing": "功能解析服务尚未发布",
     "plugins.details.validated": "已验证",
+    "plugins.details.not_validated": "未验证",
+    "plugins.details.validation_on_demand": "按需验证",
     "plugins.details.missing": "缺失",
     "plugins.details.published_services": "已发布服务",
     "plugins.details.no_published_services": "没有已发布的适配器服务",
