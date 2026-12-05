@@ -1,6 +1,29 @@
 # Built-in package declarations. cabbird_add_plugin owns staging and installation.
 
 if(CABBIRD_BUILD_BUILTIN_PLUGINS)
+cabbird_add_plugin(HomeInventory
+    SOURCES plugins/HomeInventory/plugin.cpp plugins/HomeInventory/release_assist.cpp
+        plugins/HomeInventory/release_scan.cpp
+    MANIFEST plugins/HomeInventory/manifest.json
+    PACKAGE_NAME HomeInventory)
+target_link_libraries(HomeInventory PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(HomeInventory PRIVATE /utf-8)
+# Derive the embedded scripts from the same Lua sources shipped in the package.
+set(home_inventory_scripts "#pragma once\nnamespace cabbird::plugins::homeinventory::scripts {\n")
+foreach(script IN ITEMS export pet_init pet_batch pet_finish release_scan release_do release_check)
+    set(script_path "${CMAKE_CURRENT_SOURCE_DIR}/plugins/HomeInventory/assets/lua/${script}.lua")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${script_path}")
+    file(READ "${script_path}" script_content)
+    # MSVC limits each literal; adjacent per-line literals form one script.
+    string(REPLACE "\n" "\n)home_lua\"\nR\"home_lua(" script_content "${script_content}")
+    string(APPEND home_inventory_scripts "inline constexpr char k${script}[] = R\"home_lua(${script_content})home_lua\";\n")
+endforeach()
+string(APPEND home_inventory_scripts "}\n")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/HomeInventoryLuaScripts.hpp"
+    CONTENT "${home_inventory_scripts}" @ONLY)
+target_include_directories(HomeInventory PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
 cabbird_add_plugin(TrialKibo
     SOURCES plugins/TrialKibo/plugin.cpp
     MANIFEST plugins/TrialKibo/manifest.json

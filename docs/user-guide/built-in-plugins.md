@@ -13,6 +13,7 @@
 | Player Teleport | `cabbird.player-teleport` | 移动当前受控玩家或列表中的其他角色 |
 | FakeUID | `cabbird.fake-uid` | 替换本地 UID 水印文本 |
 | 试用奇波（Trial Kibo） | `cabbird.trial-kibo` | 本地生成试用奇波、配置属性及编队、骑乘 |
+| 奇波家园（Home Inventory） | `cabbird.home-inventory` | 背包、种子、家园建筑和奇波 JSON 导出，放生分类与二次确认 |
 | Damage Multiplier（倍攻） | `cabbird.damage-replay` | 分别选择自己与两名联机队友的伤害倍攻 |
 | Entity Teleport | `cabbird.entity-teleport` | 筛选实体、指定坐标或带到玩家身边 |
 | Move Speed | `cabbird.move-speed` | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
@@ -45,6 +46,7 @@
 | Player Teleport | `config-player-teleport-settings.json` |
 | FakeUID | `config-fake-uid-settings-v1.json` |
 | 试用奇波（Trial Kibo） | `config-trial-kibo-settings-v1.json` |
+| 奇波家园（Home Inventory） | `config-settings.json` |
 | Damage Multiplier（倍攻） | `config-damage-replay-settings.json` |
 | Entity Teleport | `config-entity-teleport-settings.json` |
 | Move Speed | `config-movement-settings.json` |
@@ -67,6 +69,21 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 `Cabbird/state/ui-window-state.json`。
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
+
+## 奇波家园（Home Inventory）
+
+启用后导出当前账号的背包物品、种子仓库、家园建筑和奇波资料，可手动刷新或开启定时导出。
+`inventory.json` 与 `pets.json` 按 UID 分目录保存于 `Cabbird/state/plugins/cabbird.home-inventory/<UID>/`，
+实际位置以日志中的导出目录为准。奇波资料包含小屋、牧场、家园驻扎、图鉴、基因、天赋、技能、坐骑和资质等原始数据。
+
+“读取仓库的奇波”按批次扫描，按硬保护、建议保留、狗粮备选和放心放生分类，并显示分类理由。
+可按分类和名字筛选、手动选择或全选当前列表；点击放生后显示名单，再次确认才提交游戏原生放生请求。
+锁定、绑定角色、坐骑轮盘、展示台等状态会在发送前重新核对，服务器拒绝或超时后需重新读取仓库。
+成功回执及仓库移除均确认后才更新列表；放生不可撤销。
+
+自动导出间隔、总评档位、工种和天赋保留数量、坐骑速度、御四家保护、物种保底、同种最快坐骑、分类筛选与搜索词会保存并恢复。
+免检小屋、关键词和物种白名单等规则也保存在同一设置文档的 `release` 对象中。
+游戏数据沿用客户端原文，兼容资料由宿主选择；日服使用完整类型名称解析 LuaManager，不内置日服固定地址。
 
 ## Special Kibo Markers
 
