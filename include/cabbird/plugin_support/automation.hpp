@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -210,7 +211,8 @@ public:
                                    std::int32_t* dispatchedSid = nullptr,
                                    int defaultMode = 0,
                                    std::function<bool(CabbirdIl2CppObjectV1*, std::string_view)> objectAccept = {},
-                                   bool hitCollections = false) {
+                                   bool hitCollections = false,
+                                   float hitDistance = 0.0f) {
         if (!PlayerValid(player)) return false;
         const auto* blocked = m.Resolve(r, m.Find(r, "Lens.Gameplay.Modules.Azur.WorldAdapter"),
             "IsBlockBattleByUI", "System.Boolean", {}, true);
@@ -223,19 +225,6 @@ public:
             "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.World.WorldInteract.WorldInteractObject>"));
         if (!dictionary.get()) return false;
         auto objects = m.Enumerate(r, m.CollectionValues(r, dictionary.get()), kInteraction);
-        // A chest also registers a hint object of its own. It is only a fallback: the game drops it
-        // beyond a fixed distance, and the object types know nothing about unloaded scenes.
-        std::vector<Vec3> chestHints;
-        if (defaultMode == 1) {
-            for (const auto& candidate : objects) {
-                auto* hint = candidate.get();
-                if (!hint) continue;
-                Root hintAction(r, m.Invoke(r, m.Member(r, hint, "GetAction", kAction), hint));
-                if (!hintAction.get()) continue;
-                if (m.Name(r, hintAction.get()).find("ChestTipsAction") == std::string::npos) continue;
-                chestHints.push_back(m.Value<Vec3>(r, hint, "GetWorldPosition", "UnityEngine.Vector3"));
-            }
-        }
         std::optional<NativeState> state;
         // Hint/default actions can remain registered after a successful native
         // call. Rotate the start so they cannot starve other loaded pickups.
@@ -253,39 +242,21 @@ public:
             const auto actionName = m.Name(r, action.get());
             if (!accept(actionName)) continue;
             const auto name = m.Name(r, action.get());
-            // The same object is not asked again right away: a chest or a reward page answers by
-            // opening something, and asking again on every tick makes its window flicker.
-            const auto objectSid = m.Value<std::int32_t>(r, object, "GetSID", "System.Int32");
-            // The same object is not asked again for a moment: a chest answers by opening something,
-            // and asking again on every tick makes its window flicker. The gathering nodes keep their
-            // own, much shorter rhythm.
-            const auto dispatchCooldown = name.ends_with(".HitCollectionAction") ? 300 : 3000;
-            if (objectSid == lastDispatchSid_ && GetTickCount64() - lastDispatchTick_ < dispatchCooldown)
-                continue;
             if (name == "Azur.Gameplay.World.WorldInteract.DefaultWorldInteractAction") {
                 if (!m.Value<bool>(r, object, "get_HasInteractionAction", "System.Boolean")) continue;
-                if (defaultMode == 1) {
-                    // The object type is the primary answer; the hint is the safety net for chests
-                    // whose object type is not in the list.
-                    bool isChest = objectAccept && objectAccept(object, actionName);
-                    for (std::size_t hintIndex{}; !isChest && hintIndex < chestHints.size(); ++hintIndex) {
-                        const auto& hint = chestHints[hintIndex];
-                        const auto dx = hint.x - point.x;
-                        const auto dy = hint.y - point.y;
-                        const auto dz = hint.z - point.z;
-                        if (dx * dx + dy * dy + dz * dz <= distance * distance) isChest = true;
-                    }
-                    if (!isChest) continue;
-                }
+                // Only a chest is taken from the default class; everything else it carries (a puzzle
+                // panel, a trigger) is left to the player.
+                if (defaultMode == 1 && (!objectAccept || !objectAccept(object, actionName))) continue;
             }
             // A node that needs one hit with the gathering tool answers its own button only by
             // starting the process: the damage step is asked from the unit behind it, and the server
             // decides the outcome.
             if (hitCollections && name.ends_with(".HitCollectionAction")) {
-                if (!m.Value<bool>(r, object, "get_CanTrigger", "System.Boolean")) continue;
-                // The server only accepts a hit from inside the gathering range, so asking from the
-                // pickup distance of the plugin would only be dropped.
-                const auto reach = std::min<double>(distance, 5.0);
+                // A hit in the middle of a swing restarts the animation, which shows as a stutter.
+                if (m.Field<std::int32_t>(r, action.get(), "m_InteractAnimProcessID", "System.Int32") != -1)
+                    continue;
+                // Gather nodes follow their own reach; the pickup distance is a different job.
+                const auto reach = hitDistance > 0.0f ? hitDistance : distance;
                 if (!InDistance(point, player, reach)) continue;
                 auto sid = m.Value<std::int32_t>(r, object, "GetSID", "System.Int32");
                 const auto now = GetTickCount64();
@@ -329,8 +300,6 @@ public:
                 lastHitTick_ = now;
                 // The rotation stays where it is: the same node is wanted again as soon as its
                 // cooldown allows, while the cooldown itself lets the other objects be seen.
-                lastDispatchSid_ = sid;
-                lastDispatchTick_ = GetTickCount64();
                 if (dispatchedSid) *dispatchedSid = sid;
                 return true;
             }
@@ -347,16 +316,12 @@ public:
                 // lifecycle-version checks and the graph's interaction callback.
                 m.Invoke(r, click_, object, args);
                 nextObject_ = (index + 1) % objects.size();
-                lastDispatchSid_ = sid;
-                lastDispatchTick_ = GetTickCount64();
                 if (dispatchedSid) *dispatchedSid = sid;
                 return true;
             }
             void* args[]{&sid};
             if (m.Value<bool>(r, manager.get(), "TryTriggerButtonClick", "System.Boolean", {"System.Int32"}, args)) {
                 nextObject_ = (index + 1) % objects.size();
-                lastDispatchSid_ = sid;
-                lastDispatchTick_ = GetTickCount64();
                 if (dispatchedSid) *dispatchedSid = sid;
                 return true;
             }
@@ -420,9 +385,6 @@ private:
     std::int32_t clickReason_{};
     std::size_t nextObject_{};
     // One hit per node per moment: the same node would otherwise be asked on every tick.
-    // The object that was dispatched last, so it is not asked again while the game answers it.
-    std::int32_t lastDispatchSid_{};
-    std::uint64_t lastDispatchTick_{};
     std::int32_t lastHitSid_{};
     std::uint64_t lastHitTick_{};
 };
