@@ -148,6 +148,8 @@ struct InputFrameState final {
     std::int32_t mouse_wheel_delta{};
     std::array<bool, kInputKeyCount> keys{};
     std::array<bool, kInputMouseButtonCount> mouse_buttons{};
+    // Foreground ownership of the input source, independent of UI widget focus.
+    bool window_focused{true};
 };
 
 // UI data is only an ingress-time routing decision. It is intentionally absent

@@ -3,6 +3,8 @@
 #include "cabbird/sdk/profile.hpp"
 #include "cabbird/sdk/services/unity_metadata.h"
 #include "cabbird/sdk/config_save_queue.hpp"
+#include "damage_policy.hpp"
+#include "damage_runtime.hpp"
 
 #include <array>
 #include <atomic>
@@ -19,7 +21,7 @@ using cabbird::sdk::Ok;
 using cabbird::sdk::StringView;
 constexpr std::uint32_t kDefaultCount = 10, kMaximumCount = 1024;
 constexpr const char* kSettingsId = "damage-replay-settings";
-constexpr const char* kSettingsSchema = R"({"type":"object","additionalProperties":false,"required":["enabled","replayCount"],"properties":{"enabled":{"type":"boolean"},"replayCount":{"type":"integer","minimum":1,"maximum":1024}}})";
+constexpr const char* kSettingsSchema = R"({"type":"object","additionalProperties":false,"required":["enabled","replayCount"],"properties":{"enabled":{"type":"boolean"},"replayCount":{"type":"integer","minimum":1,"maximum":1024},"includeOtherPlayers":{"type":"boolean"},"otherReplayCount":{"type":"integer","minimum":1,"maximum":1024}}})";
 // These are metadata identities, not version-specific addresses or layouts.
 constexpr const char* kAssembly = "Assembly-CSharp.dll";
 constexpr const char* kNamespace = "Lens.Gameplay.Modules.BigWorld";
@@ -40,12 +42,23 @@ const CabbirdUnityPlayerServiceV1* g_player{};
 cabbird::sdk::Localizer g_text;
 cabbird::sdk::ConfigSaveQueue g_save;
 
-constexpr std::uint64_t Settings(bool enabled, std::uint32_t count) noexcept {
-    return count | (static_cast<std::uint64_t>(enabled) << 32U);
+constexpr std::uint64_t kCountMask = 0x7ffU;
+constexpr std::uint64_t Settings(bool self_enabled, std::uint32_t self_count,
+                                 bool others_enabled, std::uint32_t other_count) noexcept {
+    return (static_cast<std::uint64_t>(self_count) & kCountMask) |
+        ((static_cast<std::uint64_t>(other_count) & kCountMask) << 11U) |
+        (static_cast<std::uint64_t>(self_enabled) << 22U) |
+        (static_cast<std::uint64_t>(others_enabled) << 23U);
 }
-bool Enabled(std::uint64_t value) noexcept { return (value >> 32U) != 0; }
-std::uint32_t Count(std::uint64_t value) noexcept { return static_cast<std::uint32_t>(value); }
-std::atomic<std::uint64_t> g_settings{Settings(false, kDefaultCount)};
+bool SelfEnabled(std::uint64_t value) noexcept { return ((value >> 22U) & 1U) != 0; }
+std::uint32_t SelfCount(std::uint64_t value) noexcept { return static_cast<std::uint32_t>(value & kCountMask); }
+bool OthersEnabled(std::uint64_t value) noexcept { return ((value >> 23U) & 1U) != 0; }
+std::uint32_t OtherCount(std::uint64_t value) noexcept { return static_cast<std::uint32_t>((value >> 11U) & kCountMask); }
+bool Enabled(std::uint64_t value) noexcept { return SelfEnabled(value) || OthersEnabled(value); }
+cabbird::damage_replay::Config Policy(std::uint64_t value) noexcept {
+    return {SelfEnabled(value), SelfCount(value), OthersEnabled(value), OtherCount(value)};
+}
+std::atomic<std::uint64_t> g_settings{Settings(false, kDefaultCount, false, kDefaultCount)};
 std::atomic_bool g_running{};
 std::atomic<int> g_intent{};
 std::mutex g_status_mutex;
@@ -76,6 +89,16 @@ const std::array<NativeMethod, NativeCount> kNativeMethods{{
     {kAssembly, kNamespace, "DamageElement", "SetAttackerCacheInfo", "System.Void", CABBIRD_UNITY_METHOD_V1_INSTANCE, {"UnityEngine.Vector3", "UnityEngine.Vector3"}, 2},
     {kAssembly, kNamespace, "DamageElement", "SetPerformanceCollisionInfo", "System.Void", CABBIRD_UNITY_METHOD_V1_INSTANCE, {"System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.CollisionInfo>"}, 1}
 }};
+enum RuntimeMethod : std::size_t { SetRemote, CreateRelatedVerifyInfo, SetElementVerifyInfo, RuntimeMethodCount };
+struct RuntimeMethodSpec {
+    const char* assembly; const char* namespaze; const char* type; const char* name;
+    const char* result; const char* parameter;
+};
+const std::array<RuntimeMethodSpec, RuntimeMethodCount> kRuntimeMethods{{
+    {kAssembly, kNamespace, "BaseElement", "set_isRemote", "System.Void", "System.Boolean"},
+    {kAssembly, kNamespace, "BaseElement", "CreateRelatedVerifyInfo", "CustomBattleVerifyInfo", "System.Boolean"},
+    {kAssembly, kNamespace, "BaseElement", "set_elementVerifyInfo", "System.Void", "CustomBattleVerifyInfo"}
+}};
 struct Compatibility {
     cabbird::sdk::Profile profile;
     Layout layout;
@@ -87,6 +110,8 @@ struct Compatibility {
 // it is compared with the hidden argument, never dereferenced or invoked here.
 const CabbirdMethodInfoV1* g_method_identity{};
 std::array<const CabbirdMethodInfoV1*, NativeCount> g_native_identity{};
+cabbird::damage_replay::RuntimeMethods g_runtime_methods{};
+std::atomic_bool g_runtime_fixups_ready{};
 CabbirdIl2CppClassV1* g_damage_class{};
 CabbirdIl2CppObjectV1* g_damage_runtime_type{};
 CabbirdIl2CppGCHandleV1 g_type_handle{};
@@ -135,7 +160,7 @@ void RestoreSettings() {
         {bytes.data(), bytes.size()}, &size);
     if (status.code != CABBIRD_STATUS_V1_OK || version != 1 || size > bytes.size())
         throw std::runtime_error(StatusDetail(status));
-    JsonNode document, enabled, count;
+    JsonNode document, enabled, count, include_others, other_count;
     status = g_json->parse(g_json->user, {reinterpret_cast<const char*>(bytes.data()), size}, &document.handle);
     if (status.code != CABBIRD_STATUS_V1_OK) throw std::runtime_error(StatusDetail(status));
     std::int32_t enabled_value{};
@@ -146,11 +171,30 @@ void RestoreSettings() {
         g_json->number_value(g_json->user, count.handle, &count_value).code != CABBIRD_STATUS_V1_OK ||
         !std::isfinite(count_value) || std::floor(count_value) != count_value || count_value < 1 || count_value > kMaximumCount)
         throw std::runtime_error("enabled/replayCount failed the registered settings contract");
-    g_settings.store(Settings(enabled_value != 0, static_cast<std::uint32_t>(count_value)));
+    std::int32_t include_others_value{};
+    double other_count_value = kDefaultCount;
+    const auto include_others_status = g_json->object_find(
+        g_json->user, document.handle, StringView("includeOtherPlayers"), &include_others.handle);
+    if (include_others_status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+        (include_others_status.code != CABBIRD_STATUS_V1_OK ||
+         g_json->boolean_value(g_json->user, include_others.handle, &include_others_value).code != CABBIRD_STATUS_V1_OK))
+        throw std::runtime_error("includeOtherPlayers failed the registered settings contract");
+    const auto other_count_status = g_json->object_find(
+        g_json->user, document.handle, StringView("otherReplayCount"), &other_count.handle);
+    if (other_count_status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+        (other_count_status.code != CABBIRD_STATUS_V1_OK ||
+         g_json->number_value(g_json->user, other_count.handle, &other_count_value).code != CABBIRD_STATUS_V1_OK ||
+         !std::isfinite(other_count_value) || std::floor(other_count_value) != other_count_value ||
+         other_count_value < 1 || other_count_value > kMaximumCount))
+        throw std::runtime_error("otherReplayCount failed the registered settings contract");
+    g_settings.store(Settings(enabled_value != 0, static_cast<std::uint32_t>(count_value),
+        include_others_value != 0, static_cast<std::uint32_t>(other_count_value)));
 }
 void Persist(std::uint64_t settings) {
-    const auto document = std::string("{\"enabled\":") + (Enabled(settings) ? "true" : "false") +
-        ",\"replayCount\":" + std::to_string(Count(settings)) + "}";
+    const auto document = std::string("{\"enabled\":") + (SelfEnabled(settings) ? "true" : "false") +
+        ",\"replayCount\":" + std::to_string(SelfCount(settings)) +
+        ",\"includeOtherPlayers\":" + (OthersEnabled(settings) ? "true" : "false") +
+        ",\"otherReplayCount\":" + std::to_string(OtherCount(settings)) + "}";
     if (!g_save.Queue(document)) Publish("settings.queue-failed", "Settings could not be queued for saving.");
 }
 
@@ -200,6 +244,8 @@ void PrepareCompatibility(const Host& services) {
 struct IdentityResult {
     const CabbirdMethodInfoV1* method{};
     std::array<const CabbirdMethodInfoV1*, NativeCount> native{};
+    std::array<const CabbirdMethodInfoV1*, RuntimeMethodCount> runtime_methods{};
+    bool runtime_methods_ready{};
     CabbirdIl2CppClassV1* damage_class{};
     CabbirdIl2CppObjectV1* runtime_type{};
     CabbirdIl2CppGCHandleV1 handle{};
@@ -270,6 +316,24 @@ CabbirdStatusV1 CABBIRD_CALL ResolveIdentity(void* user, const CabbirdIl2CppApiV
             if (!found) return Error(CABBIRD_STATUS_V1_NOT_FOUND, "fresh replay method identity was not found");
             result.native[i] = found;
         }
+        result.runtime_methods_ready = api->il2cpp_method_get_return_type && api->il2cpp_runtime_invoke && api->il2cpp_object_unbox;
+        for (std::size_t i{}; result.runtime_methods_ready && i < RuntimeMethodCount; ++i) {
+            const auto& spec = kRuntimeMethods[i];
+            auto* owner = runtime.FindClass(spec.assembly, spec.namespaze, spec.type);
+            if (!owner) { result.runtime_methods_ready = false; break; }
+            const CabbirdMethodInfoV1* found{};
+            void* it{};
+            while (const auto* method = api->il2cpp_class_get_methods(owner, &it)) {
+                const auto* name = api->il2cpp_method_get_name(method);
+                if (!name || std::strcmp(name, spec.name) || api->il2cpp_method_get_param_count(method) != 1 ||
+                    runtime.TypeName(api->il2cpp_method_get_return_type(method)) != spec.result ||
+                    runtime.TypeName(api->il2cpp_method_get_param(method, 0)) != spec.parameter) continue;
+                if (found && found != method) { result.runtime_methods_ready = false; break; }
+                found = method;
+            }
+            if (!found) { result.runtime_methods_ready = false; break; }
+            result.runtime_methods[i] = found;
+        }
         result.damage_class = api->il2cpp_class_from_name(image, kNamespace, "DamageElement");
         if (!result.damage_class) return Error(CABBIRD_STATUS_V1_NOT_FOUND, "DamageElement type was not found");
         if (g_type_handle) {
@@ -309,6 +373,25 @@ bool ValidateLiveMetadata() {
         if (status.code != CABBIRD_STATUS_V1_OK || native_result.address != g_compatibility.native[i]) {
             Publish("status.native", "Fresh damage replay method unavailable: {0}", owner + "." + spec.name + "; " + StatusDetail(status));
             return false;
+        }
+    }
+    bool runtime_metadata_ready = true;
+    std::string runtime_metadata_problem;
+    for (std::size_t i{}; i < RuntimeMethodCount; ++i) {
+        const auto& spec = kRuntimeMethods[i];
+        const auto owner = std::string(spec.namespaze) + "." + spec.type;
+        const CabbirdStringViewV1 args[]{StringView(spec.parameter)};
+        const CabbirdUnityMethodRequestV1 runtime_request{sizeof(runtime_request), CABBIRD_UNITY_METHOD_V1_INSTANCE,
+            StringView(g_compatibility.profile.module), StringView(owner), StringView(spec.name),
+            StringView(spec.result), args, 1};
+        CabbirdUnityMethodResultV1 runtime_result{sizeof(runtime_result)};
+        status = g_metadata->resolve_method(g_metadata->user, &runtime_request, &runtime_result);
+        if (status.code != CABBIRD_STATUS_V1_OK || !runtime_result.address) {
+            const auto detail = owner + "." + spec.name + "; " + StatusDetail(status);
+            Publish("status.runtime-method", "Repeat preparation method unavailable: {0}", detail);
+            runtime_metadata_problem = detail;
+            runtime_metadata_ready = false;
+            break;
         }
     }
     if (method.address != g_compatibility.address) {
@@ -356,6 +439,13 @@ bool ValidateLiveMetadata() {
     }
     g_method_identity = identity.method;
     g_native_identity = identity.native;
+    g_runtime_methods = {identity.runtime_methods[SetRemote], identity.runtime_methods[CreateRelatedVerifyInfo],
+        identity.runtime_methods[SetElementVerifyInfo]};
+    g_runtime_fixups_ready.store(runtime_metadata_ready && identity.runtime_methods_ready &&
+        identity.runtime_methods[SetRemote] && identity.runtime_methods[CreateRelatedVerifyInfo] &&
+        identity.runtime_methods[SetElementVerifyInfo]);
+    if (!g_runtime_fixups_ready.load() && runtime_metadata_problem.empty())
+        Publish("status.runtime-method", "Repeat preparation method unavailable: {0}", "IL2CPP invocation or method identity is unavailable");
     g_damage_class = identity.damage_class;
     g_damage_runtime_type = identity.runtime_type;
     g_type_handle = identity.handle;
@@ -405,7 +495,7 @@ struct Lifetime {
 };
 struct Source { std::int32_t entity{}, player{}, attacker{}; };
 enum class Refusal : unsigned { SourceRead, ForeignSource, ElementRead, ElementFree, ReceiverRead, SelfTarget, Changed, PlayerChanged, CallbackFailed,
-    Unsupported, PayloadRead, RentFailed, CopyFailed };
+    Unsupported, PayloadRead, RentFailed, CopyFailed, ReplaySetup };
 void Refuse(Refusal reason, const Source& source, const Lifetime& lifetime, const Controlled& controlled,
             const char* phase, std::uint32_t repeat) {
     const auto stage_index = std::strcmp(phase, "before_original") == 0 ? 0U :
@@ -416,7 +506,7 @@ void Refuse(Refusal reason, const Source& source, const Lifetime& lifetime, cons
     const char* key{}; const char* fallback{};
     switch (reason) {
     case Refusal::SourceRead: key = "refusal.source-read"; fallback = "source fields could not be read"; break;
-    case Refusal::ForeignSource: key = "refusal.foreign"; fallback = "source does not belong to the controlled player"; break;
+    case Refusal::ForeignSource: key = "refusal.foreign"; fallback = "source is outside the enabled player scope"; break;
     case Refusal::ElementRead: key = "refusal.element-read"; fallback = "element lifecycle fields could not be read"; break;
     case Refusal::ElementFree: key = "refusal.element-free"; fallback = "the damage element has finished execution"; break;
     case Refusal::ReceiverRead: key = "refusal.receiver"; fallback = "receiver identity could not be read"; break;
@@ -428,6 +518,7 @@ void Refuse(Refusal reason, const Source& source, const Lifetime& lifetime, cons
     case Refusal::PayloadRead: key = "refusal.payload"; fallback = "the current hit payload could not be read"; break;
     case Refusal::RentFailed: key = "refusal.rent"; fallback = "the game could not rent a fresh damage element"; break;
     case Refusal::CopyFailed: key = "refusal.copy"; fallback = "the game copy did not preserve a fresh active element identity"; break;
+    case Refusal::ReplaySetup: key = "refusal.replay-setup"; fallback = "the fresh damage element could not be prepared for a local repeat"; break;
     }
     const auto explanation = g_text.Text(key, fallback);
     const std::array<std::string, 6> numbers{std::to_string(source.entity), std::to_string(source.player),
@@ -454,11 +545,6 @@ bool Snapshot(std::uintptr_t receiver, std::uintptr_t element, Lifetime& lifetim
     reason = Refusal::ReceiverRead;
     return Read(receiver, layout.receiver_entity, lifetime.receiver_entity) && lifetime.receiver_entity != 0 &&
         Read(receiver, layout.receiver_version, lifetime.receiver_version);
-}
-bool Owned(const Source& source, const Controlled& controlled) noexcept {
-    if (source.player != 0)
-        return source.player == controlled.entity || (controlled.player != 0 && source.player == controlled.player);
-    return source.entity == controlled.entity || source.attacker == controlled.entity;
 }
 using DamageFunction = void(CABBIRD_CALL*)(std::uintptr_t, std::uintptr_t, std::uintptr_t);
 template<class Function> Function NativeCall(Native method) noexcept {
@@ -561,6 +647,28 @@ PendingElement CopyFresh(std::uintptr_t receiver, std::uintptr_t source, const H
         lifetime.receiver_entity != source_lifetime.receiver_entity || lifetime.receiver_version != source_lifetime.receiver_version) return {};
     return pending;
 }
+struct RepeatFixupRequest {
+    std::uintptr_t element{};
+    bool attach_related_verify_info{};
+    bool applied{};
+};
+CabbirdStatusV1 CABBIRD_CALL ApplyRepeatFixupsInRuntime(void* user, const CabbirdIl2CppApiV1* api) {
+    try {
+        if (!user || !api) return Error(CABBIRD_STATUS_V1_INVALID_ARGUMENT, "repeat preparation context is missing");
+        auto& request = *static_cast<RepeatFixupRequest*>(user);
+        request.applied = cabbird::damage_replay::ApplyRepeatFixups(api, g_runtime_methods,
+            reinterpret_cast<CabbirdIl2CppObjectV1*>(request.element), request.attach_related_verify_info);
+        return Ok();
+    } catch (...) { return Error(CABBIRD_STATUS_V1_FAILED, "repeat preparation invocation failed"); }
+}
+bool PrepareRepeatElement(std::uintptr_t element, bool attach_related_verify_info) noexcept {
+    try {
+        if (!g_il2cpp || !g_il2cpp->with_runtime || !element) return false;
+        RepeatFixupRequest request{element, attach_related_verify_info, false};
+        const auto status = g_il2cpp->with_runtime(g_il2cpp->user, ApplyRepeatFixupsInRuntime, &request);
+        return status.code == CABBIRD_STATUS_V1_OK && request.applied;
+    } catch (...) { return false; }
+}
 void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, std::uintptr_t method_info) {
     try {
         const CallbackLease lease;
@@ -569,12 +677,14 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
         if (!original) return;
         const auto settings = g_settings.load();
         if (!g_running.load() || !Enabled(settings) || GetCurrentThreadId() != g_game_thread.load() ||
-            method_info != reinterpret_cast<std::uintptr_t>(g_method_identity) || g_applying || Count(settings) == 1) {
+            method_info != reinterpret_cast<std::uintptr_t>(g_method_identity) || g_applying) {
             original(receiver, element, method_info); return;
         }
         struct Guard { Guard() { g_applying = true; } ~Guard() { g_applying = false; } } guard;
         bool original_called{};
         Source source; Lifetime before; Controlled controlled;
+        auto source_group = cabbird::damage_replay::SourceGroup::Unselected;
+        std::uint32_t replay_count = 1;
         const char* phase = "before_original"; std::uint32_t repeat_index{};
         try {
             if (!ControlledNow(controlled)) { original_called = true; original(receiver, element, method_info); return; }
@@ -582,7 +692,19 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
             const auto& layout = g_compatibility.layout;
             bool replayable = Read(element, layout.source_entity, source.entity) &&
                 Read(element, layout.source_player, source.player) && Read(element, layout.attacker_entity, source.attacker);
-            if (replayable && !Owned(source, controlled)) { refusal = Refusal::ForeignSource; replayable = false; }
+            if (replayable) {
+                source_group = cabbird::damage_replay::ClassifySource(
+                    {source.entity, source.player, source.attacker}, {controlled.entity, controlled.player});
+                replay_count = cabbird::damage_replay::CallsFor(source_group, Policy(settings));
+                if (source_group == cabbird::damage_replay::SourceGroup::Unselected) {
+                    refusal = Refusal::ForeignSource;
+                    replayable = false;
+                } else if (replay_count == 1) {
+                    original_called = true; phase = "original";
+                    original(receiver, element, method_info);
+                    return;
+                }
+            }
             if (replayable) replayable = Snapshot(receiver, element, before, refusal);
             if (replayable && before.receiver_entity == controlled.entity) { refusal = Refusal::SelfTarget; replayable = false; }
             CabbirdIl2CppClassV1* klass{};
@@ -591,13 +713,17 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
             }
             HitPayload payload;
             if (replayable && !ReadPayload(element, payload)) { refusal = Refusal::PayloadRead; replayable = false; }
+            if (replayable && source_group == cabbird::damage_replay::SourceGroup::Other && !g_runtime_fixups_ready.load()) {
+                refusal = Refusal::ReplaySetup; replayable = false;
+            }
             Lifetime pending_lifetime;
             auto pending = replayable ? CopyFresh(receiver, element, payload, before, pending_lifetime, refusal) : PendingElement{};
             if (replayable && !pending.Get()) replayable = false;
             original_called = true; phase = "original";
             original(receiver, element, method_info);
             if (!replayable) { Refuse(refusal, source, before, controlled, "before_original", 0); return; }
-            for (std::uint32_t repeat = 1; repeat < Count(settings) && g_running.load() && Enabled(g_settings.load()); ++repeat) {
+            for (std::uint32_t repeat = 1; repeat < replay_count && g_running.load() &&
+                cabbird::damage_replay::CallsFor(source_group, Policy(g_settings.load())) > 1; ++repeat) {
                 phase = "before_repeat"; repeat_index = repeat;
                 Controlled current;
                 if (!ControlledNow(current) || !(current == controlled)) { Refuse(Refusal::PlayerChanged, source, before, controlled, phase, repeat); break; }
@@ -607,8 +733,14 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
                 // Copy the next input while the current input is still active.
                 // No damage call or copy consumes an element after ExecuteEnd.
                 Lifetime next_lifetime;
-                auto next = repeat + 1 < Count(settings) ? CopyFresh(receiver, pending.Get(), payload, after, next_lifetime, refusal) : PendingElement{};
-                const bool copy_failed = repeat + 1 < Count(settings) && !next.Get();
+                auto next = repeat + 1 < replay_count ? CopyFresh(receiver, pending.Get(), payload, after, next_lifetime, refusal) : PendingElement{};
+                const bool copy_failed = repeat + 1 < replay_count && !next.Get();
+                const bool runtime_fixups_ready = g_runtime_fixups_ready.load();
+                if ((runtime_fixups_ready && !PrepareRepeatElement(pending.Get(), after.receiver_entity != current.entity)) ||
+                    (!runtime_fixups_ready && source_group == cabbird::damage_replay::SourceGroup::Other)) {
+                    Refuse(Refusal::ReplaySetup, source, after, controlled, phase, repeat);
+                    break;
+                }
                 phase = "repeat"; original(receiver, pending.Release(), method_info);
                 if (copy_failed) { Refuse(refusal, source, after, controlled, "before_repeat", repeat + 1); break; }
                 pending = std::move(next); pending_lifetime = next_lifetime;
@@ -641,6 +773,9 @@ bool RemoveHook() {
     // release (or host PreStop) disables the hook and drains its generation.
     g_hook_slot = {};
     g_method_identity = nullptr;
+    g_native_identity = {};
+    g_runtime_methods = {};
+    g_runtime_fixups_ready.store(false);
     g_game_thread.store(0);
     return true;
 }
@@ -672,9 +807,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
             return Error(CABBIRD_STATUS_V1_UNAVAILABLE, "required damage multiplier service is unavailable");
         g_text = cabbird::sdk::Localizer(host);
         g_save.Bind(host, g_config, kSettingsId, 1);
-        g_settings.store(Settings(false, kDefaultCount));
+        g_settings.store(Settings(false, kDefaultCount, false, kDefaultCount));
         g_running.store(false); g_intent.store(0);
-        g_hook_slot = {}; g_compatibility = {}; g_method_identity = nullptr; g_native_identity = {};
+        g_hook_slot = {}; g_compatibility = {}; g_method_identity = nullptr; g_native_identity = {}; g_runtime_methods = {};
+        g_runtime_fixups_ready.store(false);
         g_damage_class = nullptr; g_damage_runtime_type = nullptr; g_type_handle = nullptr;
         g_game_thread.store(0); g_applying = false; g_status.clear();
         g_reported_refusals = 0; g_next_bind = {};
@@ -716,7 +852,7 @@ void CABBIRD_CALL Unload(void*) {
         g_save.Reset();
         g_core = nullptr; g_ui = nullptr; g_hook = nullptr; g_config = nullptr;
         g_json = nullptr; g_il2cpp = nullptr; g_metadata = nullptr; g_player = nullptr;
-        g_compatibility = {}; g_text = {}; g_status.clear();
+        g_compatibility = {}; g_runtime_methods = {}; g_runtime_fixups_ready.store(false); g_text = {}; g_status.clear();
     } catch (...) {}
 }
 void CABBIRD_CALL Update(void*, double) {
@@ -746,18 +882,25 @@ void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
         const cabbird::sdk::UiWindow window(ui, title, &open);
         if (!window) return;
         auto settings = g_settings.load();
-        int enabled = Enabled(settings) ? 1 : 0;
-        const auto enabled_label = g_text.Text("settings.enabled", "Enabled");
-        const bool toggled = ui->checkbox(ui->user, StringView(enabled_label), &enabled) != 0;
-        auto count = Count(settings);
-        const auto count_label = g_text.Text("settings.count", "Total calls per damage event");
-        const bool edited = ui->input_uint32(ui->user, StringView(count_label), &count, 1, 10) != 0;
-        if (toggled || edited) {
-            count = (std::max)(1U, (std::min)(count, kMaximumCount));
-            settings = Settings(enabled != 0, count);
+        int self_enabled = SelfEnabled(settings) ? 1 : 0;
+        const auto enabled_label = g_text.Text("settings.enabled", "Enable my damage multiplier");
+        const bool self_toggled = ui->checkbox(ui->user, StringView(enabled_label), &self_enabled) != 0;
+        auto self_count = SelfCount(settings);
+        const auto count_label = g_text.Text("settings.count", "My damage multiplier (total calls)");
+        const bool self_edited = ui->input_uint32(ui->user, StringView(count_label), &self_count, 1, kMaximumCount) != 0;
+        int others_enabled = OthersEnabled(settings) ? 1 : 0;
+        const auto others_label = g_text.Text("settings.include-other-players", "Enable other players' damage multiplier");
+        const bool others_toggled = ui->checkbox(ui->user, StringView(others_label), &others_enabled) != 0;
+        auto other_count = OtherCount(settings);
+        const auto other_count_label = g_text.Text("settings.other-count", "Other players' damage multiplier (total calls)");
+        const bool others_edited = ui->input_uint32(ui->user, StringView(other_count_label), &other_count, 1, kMaximumCount) != 0;
+        if (self_toggled || self_edited || others_toggled || others_edited) {
+            self_count = (std::max)(1U, (std::min)(self_count, kMaximumCount));
+            other_count = (std::max)(1U, (std::min)(other_count, kMaximumCount));
+            settings = Settings(self_enabled != 0, self_count, others_enabled != 0, other_count);
             g_settings.store(settings);
             Persist(settings);
-            if (toggled) g_intent.store(enabled ? 1 : 2);
+            if (self_toggled || others_toggled) g_intent.store(Enabled(settings) ? 1 : 2);
         }
     } catch (...) {}
 }

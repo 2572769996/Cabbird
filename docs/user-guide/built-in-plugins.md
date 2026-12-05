@@ -12,7 +12,7 @@
 | 帧率解锁（FPS Unlock） | `cabbird.fps-unlock` | 解锁帧率上限并关闭垂直同步 |
 | Player Teleport | `cabbird.player-teleport` | 移动当前受控玩家或列表中的其他角色 |
 | FakeUID | `cabbird.fake-uid` | 替换本地 UID 水印文本 |
-| Damage Multiplier（倍攻） | `cabbird.damage-replay` | 重放当前受控玩家发起的伤害 |
+| Damage Multiplier（倍攻） | `cabbird.damage-replay` | 分别设置自身与其他玩家伤害重放 |
 | Entity Teleport | `cabbird.entity-teleport` | 筛选实体、指定坐标或带到玩家身边 |
 | Move Speed | `cabbird.move-speed` | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
 | 全局速度（Global Speed） | `cabbird.global-speed` | 缩放全局时间速度 |
@@ -69,7 +69,7 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 在插件管理器中启用后，当前世界已收到刷新信息的特殊奇波同时显示原生引导图标与距离，
 远处目标可使用游戏已有的刷新坐标，不要求对应实体已加载。近处目标也保留同款引导图标。
 捕获、刷新信息移除和场景切换由游戏原有流程更新，停用时恢复原生距离范围。
-此插件没有独立窗口或额外设置，加载开关由宿主保存。
+默认按 V 扫描 5 秒、按 9 切换常驻显示；设置窗口可调整距离、时长、进入大世界时自动扫描和快捷键。扫描结束或停用后恢复游戏原始距离，插件启用状态由宿主保存。
 
 ## Entity Overlay
 
@@ -153,16 +153,17 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 
 ## 倍攻（Damage Multiplier）
 
-通过游戏完整伤害流程重放当前受控玩家的普通伤害，不修改原始伤害数值。
-界面只有启用和每次命中的总调用次数（1–1024，默认 10）；1 只保留原调用。
-持续伤害等未校验元素类型、外来来源和玩家自身受到的伤害只执行原调用。
+通过游戏完整伤害流程重放普通伤害，不修改原始伤害数值。自身与其他玩家各有独立开关和调用次数（1–1024，默认 10）；
+调用次数包含原始调用，设为 1 时不重放。其他玩家来源依据伤害元素携带的玩家 ID 判定。
+未携带可识别玩家 ID 的外来来源、持续伤害等未校验元素类型和玩家自身受到的伤害只执行原调用。
 
 原伤害调用恰好一次。每份额外伤害都使用游戏对象池租借、游戏复制方法生成的新 uniqueId 与独立池身份，
 并保留当前碰撞、暴击随机值和攻击者位置输入；每次消费前先准备下一份，最多同时持有两份未消费副本。
 不会重用已经执行结束的元素，也不通过直接改 HP 或只制造飘字实现效果。受控玩家、接收者或副本生命周期变化时停止额外调用，
 已提交副本由游戏正常元素列表负责回收。兼容资料和元数据任一失配即停止绑定，元数据就绪后自动重试。
 
-启用与次数仍通过 `damage-replay-settings` schema 1 保存为 `enabled`/`replayCount`，Worker 落盘、停止补写、加载恢复。
+设置通过 `damage-replay-settings` schema 1 保存；旧配置中的 `enabled`/`replayCount` 继续作为自身设置，
+新增的 `includeOtherPlayers`/`otherReplayCount` 控制其他玩家，Worker 落盘、停止补写、加载恢复。
 关闭窗口不关闭功能，可从管理页重新打开。窗口不显示说明、状态和统计；正常等待安静，真实故障分类去重写日志。
 停止会撤销 Hook、排空回调并释放 RuntimeType 的 GC handle。原生回归不代表当前游戏或服务器已经接受额外伤害。
 

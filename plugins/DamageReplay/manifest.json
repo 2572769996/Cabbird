@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "cabbird.damage-replay",
   "name": "Damage Multiplier",
-  "description": "Replays controlled-player damage through validated game-owned damage execution.",
+  "description": "Replays validated damage events for the local player or other players.",
   "author": "Cabbird",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",

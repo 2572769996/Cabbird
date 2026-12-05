@@ -4,8 +4,8 @@
   "name": "Map Markers",
   "author": "Cabbird / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
-  "description": "Lists exploration markers from the game map, with category filters and teleport actions.",
+  "version": "1.1.0",
+  "description": "Lists exploration markers, kibo eggs, and chests from the game map, with filters, teleport actions, sequential egg collection, and chest opening.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -25,6 +25,10 @@
       "minVersion": 1
     },
     {
+      "id": "cabbird.plugin-state",
+      "minVersion": 1
+    },
+    {
       "id": "cabbird.ui",
       "minVersion": 1
     },
@@ -34,6 +38,10 @@
     },
     {
       "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.scheduler",
       "minVersion": 1
     },
     {
@@ -57,6 +65,7 @@
     "ui",
     "ui-window",
     "configuration",
+    "scheduler",
     "memory-read",
     "unity-il2cpp",
     "unity-player-snapshot",

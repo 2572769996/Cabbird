@@ -87,7 +87,8 @@ void IncrementMonotonic(std::uint64_t& value) noexcept {
 void AppendTransitions(
     const InputSnapshot& previous,
     InputSnapshot& next,
-    std::vector<InputTransition>& transitions) {
+    std::vector<InputTransition>& transitions,
+    const bool suppress_pressed = false) {
     next.pressed_keys.fill(false);
     next.released_keys.fill(false);
     next.pressed_mouse_buttons.fill(false);
@@ -96,6 +97,7 @@ void AppendTransitions(
     for (std::size_t index = 1; index < kInputKeyCount; ++index) {
         if (previous.keys[index] == next.keys[index]) continue;
         if (next.keys[index]) {
+            if (suppress_pressed) continue;
             next.pressed_keys[index] = true;
         } else {
             next.released_keys[index] = true;
@@ -108,6 +110,7 @@ void AppendTransitions(
     for (std::size_t index{}; index < kInputMouseButtonCount; ++index) {
         if (previous.mouse_buttons[index] == next.mouse_buttons[index]) continue;
         if (next.mouse_buttons[index]) {
+            if (suppress_pressed) continue;
             next.pressed_mouse_buttons[index] = true;
         } else {
             next.released_mouse_buttons[index] = true;
@@ -167,7 +170,10 @@ public:
 
             std::vector<InputTransition> transitions;
             transitions.reserve(kInputKeyCount + kInputMouseButtonCount);
-            AppendTransitions(snapshot_, next, transitions);
+            const bool regained_focus = state.window_focused && !window_focused_;
+            window_focused_ = state.window_focused;
+            // Treat held controls as current state after focus returns, not fresh presses.
+            AppendTransitions(snapshot_, next, transitions, regained_focus);
 
             snapshot_ = next;
             transitions_ = transitions;
@@ -177,7 +183,8 @@ public:
             result.snapshot = snapshot_;
             result.ui_capture = capture_;
             result.transitions = transitions_;
-            CollectDispatchesLocked(*capture_, result.transitions, pending);
+            if (state.window_focused)
+                CollectDispatchesLocked(*capture_, result.transitions, pending);
         }
         Dispatch(std::move(pending));
         return result;
@@ -206,6 +213,7 @@ public:
         transitions_ = transitions;
         capture_.reset();
         IncrementMonotonic(capture_sequence_);
+        if (reason == InputResetReason::FocusLost) window_focused_ = false;
 
         return {snapshot_, std::nullopt, transitions_, reason};
     }
@@ -480,6 +488,7 @@ private:
     InputSnapshot snapshot_;
     std::vector<InputTransition> transitions_;
     std::optional<InputUiCaptureSnapshot> capture_;
+    bool window_focused_{true};
     std::uint64_t capture_sequence_{};
     std::unordered_map<std::uint64_t, std::shared_ptr<Entry>> hotkeys_;
     std::uint64_t next_hotkey_{1};

@@ -4,8 +4,8 @@
   "name": "Rarity Scan",
   "author": "Cabbird / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.1.0",
-  "description": "Scans the whole map for wild pets and shows their rarity (ordinary, colour, flash, star colour), with a teleport action for each one. It reads the server's map data and the configuration tables only; it never collects or catches anything.",
+  "version": "1.2.6",
+  "description": "Scans the whole map for wild pets and shows their rarity, with teleport and catch actions for eligible targets.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -41,6 +41,10 @@
       "minVersion": 1
     },
     {
+      "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
       "id": "cabbird.input",
       "minVersion": 1,
       "optional": true
@@ -71,6 +75,7 @@
     "ui-window",
     "input",
     "configuration",
+    "scheduler",
     "memory-read",
     "unity-il2cpp",
     "unity-player-snapshot",

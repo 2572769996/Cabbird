@@ -105,6 +105,7 @@ struct HostWindow {
 InputFrameState PollPlatformInput(HostWindow& host, bool focused) noexcept {
     InputFrameState frame;
     frame.timestamp_milliseconds = GetTickCount64();
+    frame.window_focused = focused;
     if (focused) {
         // The overlay does not receive the game's key messages. Read physical
         // state while either window owns focus, including when the UI is hidden.

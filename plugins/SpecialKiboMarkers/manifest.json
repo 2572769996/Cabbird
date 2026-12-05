@@ -5,7 +5,7 @@
   "author": "Cabbird",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
-  "description": "Shows native special Kibo guide icons at any distance, with multiple targets visible together.",
+  "description": "Shows all native special Kibo guide icons during timed scans or continuously, with a configurable range and hotkeys.",
   "entry": "plugin.dll",
   "api": {"major": 1, "minMinor": 0, "maxMinor": 0},
   "games": ["ap"],
@@ -13,10 +13,15 @@
   "loadPhase": "game-ready",
   "services": [
     {"id": "cabbird.core", "minVersion": 1},
+    {"id": "cabbird.ui", "minVersion": 1},
+    {"id": "cabbird.window", "minVersion": 1},
+    {"id": "cabbird.input", "minVersion": 1},
     {"id": "cabbird.unity.il2cpp", "minVersion": 1},
     {"id": "cabbird.unity.metadata", "minVersion": 1},
     {"id": "cabbird.game-lifecycle", "minVersion": 1},
+    {"id": "cabbird.config", "minVersion": 1},
+    {"id": "cabbird.scheduler", "minVersion": 1},
     {"id": "cabbird.localization", "minVersion": 1}
   ],
-  "capabilities": ["ui", "memory-read", "memory-write", "unity-il2cpp", "unity-metadata"]
+  "capabilities": ["ui", "ui-window", "input", "configuration", "scheduler", "memory-read", "memory-write", "unity-il2cpp", "unity-metadata"]
 }
