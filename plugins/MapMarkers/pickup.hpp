@@ -144,10 +144,13 @@ void ClearEggInteraction(const Runtime& runtime) {
 
 void StartPickup(Context& c, std::int32_t requested) {
     PickupState next;
+    std::set<std::pair<std::int32_t, std::int32_t>> objects;
     std::scoped_lock lock(c.settingsMutex);
     for (const auto& egg : c.eggs_) {
-        if ((requested < 0 || egg.id == requested) && egg.id > 0 && egg.hasPosition && !egg.complete &&
-            Visible(c.settings, egg.sceneId, kEggKind, egg.complete, c.worldId_))
+        if ((requested < 0 || egg.id == requested) && egg.id > 0 && egg.objectId > 0 && egg.live &&
+            egg.hasPosition && !egg.complete &&
+            Visible(c.settings, egg.sceneId, kEggKind, egg.complete, c.worldId_) &&
+            objects.emplace(egg.sceneId, egg.objectId).second)
             next.queue.push_back(egg);
     }
     next.active = !next.queue.empty();
@@ -160,7 +163,7 @@ void StartChestPickup(Context& c, std::int32_t requested, std::int32_t mapId) {
     std::scoped_lock lock(c.settingsMutex);
     next.chests = true;
     for (const auto& marker : c.markers_) {
-        if (marker.kind != kChestKind || !OpenableChest(marker.objectType) ||
+        if (marker.kind != kChestKind || marker.daily || !OpenableChest(marker.objectType) ||
             marker.complete || !marker.hasPosition ||
             !Visible(c.settings, marker.mapId, marker.kind, marker.complete, c.worldId_) ||
             (requested >= 0 && (marker.id != requested || marker.mapId != mapId)))
@@ -169,6 +172,8 @@ void StartChestPickup(Context& c, std::int32_t requested, std::int32_t mapId) {
         Egg chest;
         chest.id = chest.objectId = marker.id;
         chest.sceneId = marker.mapId;
+        chest.objectType = marker.objectType;
+        chest.spawnerId = marker.spawnerId;
         chest.position = marker.position;
         chest.hasPosition = true;
         chest.live = true;
@@ -202,6 +207,10 @@ void AdvancePickup(Context& c, bool success) {
     c.pickup.interactionRequested = false;
     c.pickup.bagBefore = {};
     c.pickup.replyReported = false;
+    c.pickup.spawnStarted = -1;
+    c.pickup.openDeadline = 0;
+    c.pickup.holdNext = 0;
+    c.pickup.answerPolls = 0;
 }
 
 void FinishPickupIfDone(const Runtime& runtime, Context& c) {
@@ -214,12 +223,104 @@ void FinishPickupIfDone(const Runtime& runtime, Context& c) {
 void MarkChestComplete(Context& c, const Egg& chest) {
     if (!c.pickup.chests || !chest.complete) return;
     const auto marker = std::find_if(c.markers_.begin(), c.markers_.end(), [&](const Marker& item) {
-        return item.kind == kChestKind && item.id == chest.id && item.mapId == chest.sceneId;
+        return item.kind == kChestKind && item.id == (chest.daily ? chest.objectId : chest.id) &&
+            item.mapId == chest.sceneId;
     });
     if (marker != c.markers_.end()) {
         marker->complete = true;
         marker->hasProgress = true;
     }
+    if (chest.daily)
+        for (auto& item : c.dailyChests_)
+            if (item.sceneId == chest.sceneId &&
+                ((chest.objectId > 0 && item.objectId == chest.objectId) ||
+                 (chest.refreshPosId > 0 && item.refreshPosId == chest.refreshPosId))) item.complete = true;
+}
+
+void HoldPickupPosition(Context& c, const Egg& target) {
+    if (c.elapsed < c.pickup.holdNext) return;
+    c.pickup.holdNext = c.elapsed + 0.25;
+    const Vector3 approach{target.position.x + 1.2f, target.position.y + 0.6f,
+        target.position.z + 1.2f};
+    std::uint64_t ignored{};
+    QueuePlayerTeleport(c, approach, ignored, &target.position);
+}
+
+void TickDailyPickup(const Runtime& runtime, Context& c) {
+    auto& pickup = c.pickup;
+    Root map(runtime, EggMapService(runtime));
+    if (!map.get()) return;
+    auto& target = pickup.queue[pickup.index];
+    if (target.objectType == kMimicObjectType) {
+        AdvancePickup(c, false);
+        FinishPickupIfDone(runtime, c);
+        return;
+    }
+    if (!target.objectId) {
+        if (pickup.spawnStarted < 0) pickup.spawnStarted = c.elapsed;
+        const auto live = ListedDailyObjects(runtime, c, map.get());
+        if (!pickup.dailyListedScenes.contains(target.sceneId) && RebuildDailyQueue(c, live, target.sceneId))
+            return; // Rebuilding the vector invalidates the current reference.
+        const auto there = FindDailyChest(target, live, pickup.dailyListedScenes.contains(target.sceneId));
+        if (there == DailyThere::Wait && c.elapsed - pickup.spawnStarted < 10.0) return;
+        if (there != DailyThere::Chest) {
+            PickupLog(c, "daily chest place " + std::to_string(target.id) +
+                (there == DailyThere::Mimic ? ": mimic skipped" : ": no unopened chest"));
+            AdvancePickup(c, false);
+            FinishPickupIfDone(runtime, c);
+            return;
+        }
+    }
+    // Local completion can precede the server response. Daily chests are
+    // counted only after the server confirms the dynamic object is complete.
+    DailyServerState(runtime, map.get(), target);
+    if (target.serverKnown && target.complete) {
+        const bool taken = pickup.attempts > 0;
+        MarkChestComplete(c, target);
+        PickupLog(c, "daily chest " + std::to_string(target.objectId) +
+            (taken ? ": server confirmed opened" : ": already opened") +
+            (taken && pickup.bagBefore.total >= 0 && c.bagSampleAt > pickup.interacted ?
+                ", bag delta=" + std::to_string(c.bagLast.total - pickup.bagBefore.total) : ""));
+        AdvancePickup(c, taken);
+        FinishPickupIfDone(runtime, c);
+        return;
+    }
+    if (!pickup.openDeadline) {
+        pickup.openDeadline = c.elapsed + 45.0;
+        BagFingerprint(runtime, pickup.bagBefore);
+        c.bagNextPoll = c.elapsed;
+    }
+    if (!pickup.interactionRequested) {
+        // Never use TryInteractObject[AtPosition] for daily chests: it can
+        // remove the local object without the server giving a reward.
+        if (!PressChestButton(runtime, target.objectId)) {
+            pickup.nextPoll = c.elapsed + 1.0;
+            if (c.elapsed < pickup.openDeadline) return;
+        } else {
+            pickup.interactionRequested = true;
+            pickup.interacted = c.elapsed;
+            ++pickup.attempts;
+            return;
+        }
+    } else if (c.elapsed - pickup.interacted < 3.0) {
+        return;
+    } else {
+        bool active{};
+        void* args[]{&target.objectId};
+        Value(runtime, Member(runtime, map.get(), "IsObjectActive", {"System.Int32"}, "System.Boolean"),
+            map.get(), args, active);
+        if (active && pickup.attempts < 5 && c.elapsed < pickup.openDeadline) {
+            pickup.interactionRequested = false;
+            return;
+        }
+        if (++pickup.answerPolls < 6 && c.elapsed < pickup.openDeadline) {
+            pickup.interacted = c.elapsed;
+            return;
+        }
+    }
+    PickupLog(c, "daily chest " + std::to_string(target.objectId) + ": server did not confirm opening");
+    AdvancePickup(c, false);
+    FinishPickupIfDone(runtime, c);
 }
 
 void TickPickup(const Runtime& runtime, Context& c) {
@@ -236,11 +337,12 @@ void TickPickup(const Runtime& runtime, Context& c) {
         return;
     }
 
+    auto& egg = pickup.queue[pickup.index];
+    if (pickup.phase == PickupPhase::Result) HoldPickupPosition(c, egg);
     if (c.elapsed < pickup.nextPoll) return;
     pickup.nextPoll = c.elapsed + 0.25;
 
-    auto& egg = pickup.queue[pickup.index];
-    if (c.elapsed - pickup.started > (pickup.chests && pickup.phase == PickupPhase::Result ? 45.0 : 30.0)) {
+    if (c.elapsed - pickup.started > (pickup.chests && pickup.phase == PickupPhase::Result ? 65.0 : 30.0)) {
         PickupLog(c, "object " + std::to_string(egg.objectId) + ": timed out waiting for the game");
         AdvancePickup(c, false);
         FinishPickupIfDone(runtime, c);
@@ -262,9 +364,9 @@ void TickPickup(const Runtime& runtime, Context& c) {
         pickup.transferRequested = false;
     }
 
-    RefreshEgg(runtime, c, egg);
-    MarkChestComplete(c, egg);
-    if (egg.complete && (!pickup.chests || !pickup.interactionRequested)) {
+    if (!pickup.daily) RefreshEgg(runtime, c, egg);
+    if (!pickup.daily) MarkChestComplete(c, egg);
+    if (!pickup.daily && egg.complete && (!pickup.chests || !pickup.interactionRequested)) {
         // An object completed before this request is skipped, not a new reward.
         const bool takenByRequest = pickup.interactionRequested;
         ClearEggInteraction(runtime);
@@ -272,7 +374,7 @@ void TickPickup(const Runtime& runtime, Context& c) {
         FinishPickupIfDone(runtime, c);
         return;
     }
-    if (!egg.live || egg.objectId <= 0 || !egg.hasPosition) {
+    if (!egg.hasPosition || (!pickup.daily && (!egg.live || egg.objectId <= 0))) {
         AdvancePickup(c, false);
         FinishPickupIfDone(runtime, c);
         return;
@@ -294,7 +396,7 @@ void TickPickup(const Runtime& runtime, Context& c) {
                 egg.position.y + 0.6f,
                 egg.position.z + 1.2f,
             };
-            if (!QueuePlayerTeleport(c, approach, pickup.moveSequence)) {
+            if (!QueuePlayerTeleport(c, approach, pickup.moveSequence, &egg.position)) {
                 AdvancePickup(c, false);
                 FinishPickupIfDone(runtime, c);
                 return;
@@ -317,6 +419,10 @@ void TickPickup(const Runtime& runtime, Context& c) {
     }
 
     if (pickup.phase == PickupPhase::Result) {
+        if (pickup.daily) {
+            TickDailyPickup(runtime, c);
+            return;
+        }
         if (!pickup.interactionRequested) {
             std::string detail;
             ClearEggInteraction(runtime);

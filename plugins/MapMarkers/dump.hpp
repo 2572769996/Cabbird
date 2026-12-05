@@ -35,7 +35,8 @@ void QueueDump(Context& c) {
             {"mapId", marker.mapId}, {"sceneId", marker.sceneId}, {"worldMapId", marker.worldMapId},
             {"name", marker.name}, {"markId", marker.markId}, {"nodeClass", marker.nodeClass},
             {"cityId", marker.cityId}, {"entityId", marker.entityId}, {"bossType", marker.bossType},
-            {"objectType", marker.objectType}, {"expandId", marker.expandId},
+            {"objectType", marker.objectType}, {"daily", marker.daily},
+            {"spawnerId", marker.spawnerId}, {"expandId", marker.expandId},
             {"mapNodeId", marker.mapNodeId}, {"hideNode", marker.hideNode}, {"sprite", marker.sprite},
             {"mapArea", marker.area}, {"complete", marker.complete}, {"hasProgress", marker.hasProgress},
             {"unlocked", marker.unlocked}, {"shown", marker.shown},
@@ -48,9 +49,15 @@ void QueueDump(Context& c) {
             {"groupId", egg.groupId}, {"spawnerId", egg.spawnerId}, {"live", egg.live},
             {"serverKnown", egg.serverKnown}, {"hasPosition", egg.hasPosition},
             {"complete", egg.complete}, {"active", egg.active},
-            {"pickable", egg.hasPosition && !egg.complete},
+            {"pickable", egg.live && egg.objectId > 0 && egg.hasPosition && !egg.complete},
             {"position", {egg.position.x, egg.position.y, egg.position.z}}});
     }
+    dump["dailyChests"] = Json::array();
+    for (const auto& chest : c.dailyChests_)
+        dump["dailyChests"].push_back({{"placeId", chest.refreshPosId}, {"objectId", chest.objectId},
+            {"sceneId", chest.sceneId}, {"objectType", chest.objectType}, {"live", chest.live},
+            {"serverKnown", chest.serverKnown}, {"complete", chest.complete},
+            {"active", chest.active}, {"position", {chest.position.x, chest.position.y, chest.position.z}}});
     std::scoped_lock lock(c.dumpMutex);
     c.pendingDump = dump.dump(2);
     if (c.dumpScheduled) return;

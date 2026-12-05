@@ -6,7 +6,8 @@ NativeChestAction ChestAction(std::string_view name) {
     if (name == "Azur.Gameplay.World.WorldInteract.DefaultWorldInteractAction")
         return NativeChestAction::Callback;
     if (name == "Azur.Gameplay.World.WorldInteract.DirectSendMessageAction" ||
-        name == "Azur.Gameplay.World.WorldInteract.SetWorldObjComplete")
+        name == "Azur.Gameplay.World.WorldInteract.SetWorldObjComplete" ||
+        name == "Azur.Gameplay.World.WorldInteract.RandomChestAction")
         return NativeChestAction::Button;
     return NativeChestAction::None;
 }

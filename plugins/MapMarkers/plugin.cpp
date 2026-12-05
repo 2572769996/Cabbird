@@ -90,6 +90,10 @@ struct PickupState {
     double started{}, lastMove{}, interacted{}, nextPoll{};
     bool active{}, transferRequested{}, teleportRequested{}, arrivalPending{}, interactionRequested{};
     bool chests{};
+    bool daily{}, all{};
+    std::set<std::int32_t> dailyListedScenes;
+    double spawnStarted{-1}, openDeadline{}, holdNext{};
+    std::uint32_t answerPolls{};
     bool cancellationRequested{};
     Bag bagBefore;
     bool replyReported{};
@@ -341,6 +345,8 @@ struct Marker {
     std::int32_t mapId{};       // the map it stands on
     std::int32_t id{};
     std::int32_t objectType{};
+    bool daily{};
+    std::int32_t spawnerId{};
     std::int32_t expandId{};
     std::int32_t param{};
     std::int32_t sceneId{};
@@ -559,6 +565,7 @@ struct Model {
     std::map<std::int32_t, std::string> mapNames;
     bool picking{};
     bool pickingChests{};
+    std::uint32_t dailyPlaces{}, dailyLive{}, dailyCandidates{};
     std::uint32_t openableChestCount{};
     std::uint32_t pickIndex{}, pickCount{}, pickSuccess{};
 };
@@ -599,6 +606,7 @@ struct Context {
     std::atomic<std::int32_t> eggPickRequested{0};
     std::atomic<std::int32_t> chestPickRequested{0};
     std::atomic<std::int32_t> chestPickMap{0};
+    std::atomic<std::int32_t> dailyPickRequested{0};
     std::atomic<std::int32_t> eggTeleportRequested{0};
     std::atomic<bool> eggStopRequested{false};
     PickupState pickup;
@@ -613,6 +621,7 @@ struct Context {
     std::atomic<std::shared_ptr<const Model>> model{std::make_shared<Model>()};
     std::vector<Marker> markers_;
     std::vector<Egg> eggs_;
+    std::vector<Egg> dailyChests_;
     EggScanState eggScan_;
     // The progress of every goal of the game: how many of its parts are
     // done and whether it is finished.
@@ -1913,12 +1922,18 @@ void Publish(Context& c) {
             model.eggs.push_back(egg);
     model.picking = c.pickup.active;
     model.pickingChests = c.pickup.active && c.pickup.chests;
+    for (const auto& chest : c.dailyChests_) {
+        if (!Visible(settings, chest.sceneId, kChestKind, chest.complete, c.worldId_)) continue;
+        ++model.dailyPlaces;
+        if (chest.live && OpenableChest(chest.objectType)) ++model.dailyLive;
+        if (chest.hasPosition && !chest.complete && chest.objectType != 52) ++model.dailyCandidates;
+    }
     model.pickIndex = c.pickup.index;
     model.pickCount = static_cast<std::uint32_t>(c.pickup.queue.size());
     model.pickSuccess = c.pickup.success;
     model.total = static_cast<std::uint32_t>(c.markers_.size());
     for (const auto& marker : c.markers_)
-        if (marker.kind == kChestKind && OpenableChest(marker.objectType) &&
+        if (marker.kind == kChestKind && !marker.daily && OpenableChest(marker.objectType) &&
             marker.hasPosition && !marker.complete &&
             Visible(settings, marker.mapId, marker.kind, marker.complete, c.worldId_))
             ++model.openableChestCount;
@@ -1983,6 +1998,7 @@ void Publish(Context& c) {
 #include "dump.hpp"
 #include "travel.hpp"
 #include "chest_interaction.hpp"
+#include "daily_chests.hpp"
 #include "pickup.hpp"
 #include "eggs_ui.hpp"
 
@@ -2001,6 +2017,7 @@ std::vector<std::int32_t> MapIds(const Runtime& runtime, Context& c) {
 }
 
 void ReadChests(const Runtime& runtime, Context& c) {
+    ReadDailyChests(runtime, c);
     Root map(runtime, EggMapService(runtime));
     if (!map.get()) return;
 
@@ -2030,6 +2047,7 @@ void ReadChests(const Runtime& runtime, Context& c) {
                 marker.sceneId = city;
                 marker.id = id;
                 marker.objectType = type;
+                marker.spawnerId = chest.spawnerId;
                 marker.position = chest.position;
                 marker.hasPosition = true;
                 marker.complete = chest.complete;
@@ -2039,6 +2057,28 @@ void ReadChests(const Runtime& runtime, Context& c) {
             }
         }
     }
+    for (const auto& chest : c.dailyChests_) {
+        if (!chest.objectId || !OpenableChest(chest.objectType)) continue;
+        auto found = std::find_if(c.markers_.begin(), c.markers_.end(), [&](const Marker& marker) {
+            return marker.kind == kChestKind && marker.id == chest.objectId && marker.mapId == chest.sceneId;
+        });
+        if (found == c.markers_.end()) {
+            Marker marker;
+            marker.id = chest.objectId;
+            marker.kind = kChestKind;
+            marker.mapId = marker.sceneId = chest.sceneId;
+            marker.name = c.text.Text("kind.chest", "Chest");
+            c.markers_.push_back(std::move(marker));
+            found = std::prev(c.markers_.end());
+        }
+        found->daily = true;
+        found->objectType = chest.objectType;
+        found->spawnerId = chest.spawnerId;
+        found->position = chest.position;
+        found->hasPosition = chest.hasPosition;
+        found->complete = chest.complete;
+        found->hasProgress = chest.serverKnown;
+    }
 }
 
 void ReadMarkerServerCompletion(const Runtime& runtime, Context& c) {
@@ -2046,7 +2086,7 @@ void ReadMarkerServerCompletion(const Runtime& runtime, Context& c) {
     if (!map.get()) return;
     for (auto& marker : c.markers_) {
         // Server object IDs belong to the loaded scene and can repeat in other scenes.
-        if (marker.complete || marker.mapId != c.worldId_) continue;
+        if (marker.daily || marker.complete || marker.mapId != c.worldId_) continue;
         for (const auto id : {marker.id, marker.worldMapId}) {
             if (id <= 0) continue;
             Egg object;
@@ -2258,6 +2298,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.eggPickRequested.store(0);
         c.chestPickRequested.store(0);
         c.chestPickMap.store(0);
+        c.dailyPickRequested.store(0);
         c.eggTeleportRequested.store(0);
         c.eggStopRequested.store(false);
         c.phase_ = Phase::Stopped;
@@ -2330,6 +2371,13 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV1* ap
             const auto mapId = c.chestPickMap.exchange(0);
             StartChestPickup(c, chestPick, mapId);
         }
+        const auto dailyPick = c.dailyPickRequested.exchange(0);
+        if (dailyPick) {
+            if (c.pickup.interactionRequested) ClearEggInteraction(runtime);
+            c.manualMove = {};
+            ReadDailyChests(runtime, c);
+            StartDailyPickup(c, dailyPick, c.chestPickMap.exchange(0));
+        }
         const auto eggTeleport = c.eggTeleportRequested.exchange(0);
         if (eggTeleport) {
             const auto egg = std::find_if(c.eggs_.begin(), c.eggs_.end(),
@@ -2400,6 +2448,20 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     0, 0, !model->picking && model->openableChestCount > 0)) {
                 c.chestPickMap.store(0);
                 c.chestPickRequested.store(-1);
+            }
+        }
+
+        if (model && model->dailyPlaces) {
+            const auto places = std::to_string(model->dailyPlaces);
+            const auto live = std::to_string(model->dailyLive);
+            const std::string_view arguments[]{places, live};
+            c.ui->text(c.ui->user, StringView(c.text.Format("state.daily_chests",
+                "Daily chests: {0} places, {1} in the world", arguments)));
+            if (c.ui->button_enabled(c.ui->user,
+                    StringView(c.text.Text("action.pick_daily_chests", "Open daily chests") + "##pick_daily"),
+                    0, 0, !model->picking && model->dailyCandidates > 0)) {
+                c.chestPickMap.store(0);
+                c.dailyPickRequested.store(-1);
             }
         }
 
@@ -2596,7 +2658,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                         if (c.ui->button_enabled(c.ui->user, StringView(openButton), 0, 0,
                                 !model->picking && marker.hasPosition && !marker.complete)) {
                             c.chestPickMap.store(marker.mapId);
-                            c.chestPickRequested.store(marker.id);
+                            if (marker.daily) c.dailyPickRequested.store(marker.id);
+                            else c.chestPickRequested.store(marker.id);
                         }
                     }
                 }
@@ -2616,6 +2679,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             if (c.pickup.active) c.pickup.cancellationRequested = true;
             c.eggPickRequested.store(0);
             c.chestPickRequested.store(0);
+            c.dailyPickRequested.store(0);
             c.chestPickMap.store(0);
             Publish(c);
         }
@@ -2656,7 +2720,8 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         if (c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning || c.tracedRequested.load() ||
             (c.phase_ == Phase::Ready && c.elapsed >= c.bagNextPoll) ||
             c.pickup.active || c.manualMove.active || c.manualRequested.load() ||
-            c.eggPickRequested.load() || c.chestPickRequested.load() || c.eggTeleportRequested.load()) {
+            c.eggPickRequested.load() || c.chestPickRequested.load() || c.dailyPickRequested.load() ||
+            c.eggTeleportRequested.load()) {
             const auto status = c.il2cpp->with_runtime(c.il2cpp->user, RuntimeWork, &c);
             if (!Succeeded(status)) {
                 c.phase_ = Phase::Unavailable;
@@ -2684,7 +2749,7 @@ const CabbirdPluginDescriptorV1 kDescriptor = {
     cabbird::sdk::StringView("cabbird.map-markers"),
     cabbird::sdk::StringView("Map Markers"),
     cabbird::sdk::StringView("Cabbird / CarolBicsi"),
-    cabbird::sdk::StringView("1.2.0"),
+    cabbird::sdk::StringView("1.3.0"),
     Load,
     Start,
     Stop,

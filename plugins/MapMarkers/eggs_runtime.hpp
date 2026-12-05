@@ -229,8 +229,8 @@ void RefreshEgg(const Runtime& runtime, Context& c, Egg& egg) {
     egg.name = MapName(c.text, egg.sceneId);
 }
 
-bool EggActionHoldsEggs(const Runtime& runtime, std::int32_t actionId, std::int32_t eggType,
-    std::map<std::int32_t, bool>& spawners) {
+std::int32_t EggActionObjectType(const Runtime& runtime, std::int32_t actionId, std::int32_t eggType,
+    std::map<std::int32_t, std::int32_t>& spawners) {
     Root row(runtime, EggTableRow(runtime, "TDWorldRebornActionTable",
         "Azur.Gameplay.Table.TDWorldRebornAction", actionId));
     Object* list{};
@@ -252,12 +252,12 @@ bool EggActionHoldsEggs(const Runtime& runtime, std::int32_t actionId, std::int3
                 Root spawner(runtime, EggTableRow(runtime, "TDWorldSpawnerTable",
                     "Azur.Gameplay.Table.TDWorldSpawner", id));
                 std::int32_t type{};
-                const bool isEgg = spawner.get() && StructValue(runtime,
+                if (spawner.get()) StructValue(runtime,
                     Member(runtime, spawner.get(), "get_objectType", {}, "System.Int32"),
-                    spawner.get(), type) && type == eggType;
-                spawners.emplace(id, isEgg);
+                    spawner.get(), type);
+                spawners.emplace(id, type);
             }
-            if (spawners.at(id)) return true;
+            if (spawners.at(id) == eggType || OpenableChest(spawners.at(id))) return spawners.at(id);
         }
     }
     return false;
@@ -266,15 +266,15 @@ bool EggActionHoldsEggs(const Runtime& runtime, std::int32_t actionId, std::int3
 void ReadEggGroups(const Runtime& runtime, Context& c, std::int32_t eggType,
     const std::set<std::int32_t>& observedGroups) {
     if (c.eggScan_.groupsRead && observedGroups.empty()) return;
-    std::map<std::int32_t, bool> groups, actions, spawners;
+    std::map<std::int32_t, std::int32_t> groups, actions, spawners;
     const bool read = WalkTable(runtime, c, "TDWorldRebornPosTable",
         "Azur.Gameplay.Table.TDWorldRebornPos", [&](Object* row) {
         std::int32_t group{};
         if (!StructValue(runtime, Member(runtime, row, "get_groupId", {}, "System.Int32"), row, group))
             return true;
         if (!groups.contains(group)) {
-            bool holdsEggs = observedGroups.contains(group);
-            if (!holdsEggs && !c.eggScan_.groupsRead) {
+            std::int32_t objectType = observedGroups.contains(group) ? eggType : 0;
+            if (!objectType && !c.eggScan_.groupsRead) {
                 Object* rule{};
                 if (StructInvoke(runtime, Member(runtime, row, "get_worldDiffRule", {},
                         "System.Collections.Generic.Dictionary<System.Int32,System.Int32>"), row, rule) && rule) {
@@ -289,19 +289,22 @@ void ReadEggGroups(const Runtime& runtime, Context& c, std::int32_t eggType,
                             void* args[]{&key};
                             if (!Value(runtime, actionAt, ruleRoot.get(), args, action)) continue;
                             if (!actions.contains(action))
-                                actions[action] = EggActionHoldsEggs(runtime, action, eggType, spawners);
-                            if (actions.at(action)) { holdsEggs = true; break; }
+                                actions[action] = EggActionObjectType(runtime, action, eggType, spawners);
+                            if (actions.at(action)) { objectType = actions.at(action); break; }
                         }
                     }
                 }
             }
-            groups[group] = holdsEggs;
+            groups[group] = objectType;
         }
         if (groups.at(group)) {
             Egg candidate;
             if (EggRebornRow(runtime, c, row, candidate)) {
                 c.eggScan_.sceneIds.insert(candidate.sceneId);
-                auto& candidates = c.eggScan_.rebornGroups[group];
+                candidate.objectType = groups.at(group);
+                candidate.daily = candidate.objectType != eggType;
+                auto& candidates = candidate.daily ? c.eggScan_.dailyGroups[group]
+                    : c.eggScan_.rebornGroups[group];
                 if (std::none_of(candidates.begin(), candidates.end(), [&](const Egg& existing) {
                         return existing.id == candidate.id;
                     })) candidates.push_back(std::move(candidate));

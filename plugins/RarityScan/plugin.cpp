@@ -2,8 +2,8 @@
 //
 // Derived from the Cabbird Collectibles plugin (AGPL-3.0-only, CabbirdAP/Cabbird).
 // The catalogue and map-walk mechanics are reimplemented here without the
-// Collectibles profile or reward-receipt hook. This plugin reads game state,
-// moves the player, and submits a catch only after a row action.
+// Collectibles profile, without the reward-receipt hook and without any
+// collection interaction: this plugin READS the game and MOVES the player.
 //
 // Why a separate plugin: Collectibles resolves a map object to a catalogue row
 // through the object's spawner id, and a spawner may carry several catalogue
@@ -26,28 +26,29 @@
 
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <iomanip>
+#include <iterator>
+#include <locale>
+#include <limits>
+#include <sstream>
+#include <tuple>
+#include <type_traits>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iomanip>
+#include <filesystem>
 #include <initializer_list>
-#include <iterator>
 #include <map>
-#include <locale>
-#include <limits>
 #include <memory>
 #include <set>
-#include <sstream>
 #include <string>
 #include <string_view>
-#include <tuple>
-#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -56,11 +57,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
-
-#define HAS_UI_FIELD(uiPtr, fieldName) \
-    ((uiPtr) != nullptr && \
-     (uiPtr)->struct_size >= offsetof(CabbirdUiServiceV1, fieldName) + sizeof((uiPtr)->fieldName) && \
-     (uiPtr)->fieldName != nullptr)
 
 namespace {
 using namespace cabbird::sdk;
@@ -72,18 +68,10 @@ using Field = CabbirdFieldInfoV1;
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
-struct Vector3 { float x{}, y{}, z{}; };
-
-struct MapMemberPoint {
-    std::int32_t petId{};
-    Vector3 position{};
-    std::int32_t specialType{}, specialValue{}, colorfulId{};
-    std::int32_t memberIndex{-1};
-    std::int32_t enemyId{};
+struct Vector3 {
+    float x{}, y{}, z{};
+    bool operator==(const Vector3&) const = default;
 };
-
-using GroupKey = std::pair<std::int32_t, std::int32_t>;
-using MemberKey = std::tuple<std::int32_t, std::int32_t, std::int32_t>;
 
 constexpr auto kConfig = "settings";
 constexpr auto kDefaultKeywords = "\xe6\x98\x9f\xe5\xbd\xa9,\xe5\xbc\x82\xe8\x89\xb2,\xe9\x97\xaa\xe5\x85\x89,\xe5\xa5\x87\xe6\xb3\xa2"; // 星彩,异色,闪光,奇波
@@ -107,6 +95,38 @@ constexpr auto kMapManager = "Azur.Gameplay.World.WorldMapMgr";
 constexpr auto kObjectType = "Lens.Gameplay.Modules.Azur.EWorldObjectType";
 constexpr auto kLangString = "Lens.Gameplay.Modules.BigWorld.Config.LangString";
 constexpr auto kList = "System.Collections.Generic.List<System.Int32>";
+constexpr auto kMonsterList = "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>";
+constexpr auto kEntityType = "Lens.Gameplay.Modules.BigWorld.Entity";
+constexpr auto kSpecialType = "Lens.Gameplay.Modules.BigWorld.EMonsterSpecialType";
+// The day of today, as the cache writes it.
+//
+// The rare pets of the map are new every day, and the walk of the map is
+// what tells where they are. The record of the walk is therefore dated: the
+// places of the pets do not change from one day to the next, but which
+// pets are there does.
+std::string Today() {
+    SYSTEMTIME time{};
+    ::GetLocalTime(&time);
+    char buffer[16]{};
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d",
+        time.wYear, time.wMonth, time.wDay);
+    return buffer;
+}
+
+// The build of this plugin.
+//
+// The plugin is mapped into the game by hand and it is not taken out again,
+// so a new file on the disk is not a new plugin in the game: the plugin has
+// to be restarted before the change shows. The stamp says which build is
+// running, so that "the change is not there" can be told from "the change
+// does not work".
+#define RARITYSCAN_BUILD __DATE__ " " __TIME__
+
+// The assembly the game keeps the creatures of the world in.
+constexpr auto kAssembly = "Assembly-CSharp.dll";
+constexpr auto kBigWorld = "Lens.Gameplay.Modules.BigWorld";
+// The class of the data of a monster of the world.
+constexpr auto kMonsterDataName = "Lens.Gameplay.Modules.BigWorld.MonsterData";
 
 // Object-type enum members, as they appear in the game's metadata. The whole
 // enum is walked because the pet kinds are not known ahead of time: the sync
@@ -173,7 +193,12 @@ inline const ClassProbe kClassProbes[] = {
 enum class Call : std::size_t {
     World, WorldId, Scene, MapManager, Prepared, Objects, Position, Completion,
     MapRow, MapSpawner, MapPosition, MapExpandId, CollectId, CollectType, CollectName, CollectSpawners,
-    CategoryId, CategoryName, CategoryShow, LangValue, TableReady, ServerData, Count
+    CategoryId, CategoryName, CategoryShow, LangValue, TableReady, ServerData, GroupAppearance,
+    // The creatures that are alive right now.
+    AllMonsters, AllAliveEntity, HandleEntity, HandleValid, DataPosition, SpecialType,
+    MonsterConfig, EnemyPetId, ColorfulId, SpecialParam, NotCanBeCatch,
+    BelongUnit, UnitConfigId,
+    Count
 };
 
 struct Shape {
@@ -184,6 +209,15 @@ struct Shape {
     bool isStatic{};
     std::initializer_list<const char*> parameters;
 };
+
+// The three distances the game keeps for the area of interest.
+struct AoiRanges final {
+    std::int32_t visible{};      // the whole area of interest
+    std::int32_t enemyVisible{}; // from where on an enemy is drawn in full
+    std::int32_t enemyHidden{};  // from where on an enemy is not drawn at all
+};
+
+AoiRanges AoiRangeOf(const Runtime& runtime);
 
 inline const Shape kShapes[] = {
     {"Lens.Gameplay.Modules.Azur", "AzurWorld", "get_Instance", kWorld, true, {}},
@@ -214,6 +248,35 @@ inline const Shape kShapes[] = {
     // wild pet lives in the sync data this returns.
     {"Azur.Gameplay.World.Service.Map", "MapService", "GetServerData",
         "Azur.Gameplay.World.Service.Map.ObjectServerData", false, {"System.Int32"}},
+    // The rare appearance of an enemy group. The game looks it up in its
+    // tables, so it also answers for a group that is not in the world.
+    {"Lens.Gameplay.Modules.BigWorld", "EnemyCustomizationUtility",
+     "GetGroupCustomAppearanceData", "System.Boolean", true,
+     {"System.Int32", "Lens.Gameplay.Modules.BigWorld.EnemyGroupCustomAppearanceData&"}},
+    // The creatures that stand in the world right now. The game keeps them
+    // itself, so this is the list of what is alive around the player.
+    {"Lens.Gameplay.Modules.BigWorld", "EntityManager", "GetAllMonsters", kMonsterList, true, {}},
+    // The creatures that are alive. The other list holds the ones that are
+    // gone as well, and their data is not there any more.
+    {"Lens.Gameplay.Modules.BigWorld", "EntityManager", "GetAllAliveEntity", kMonsterList, true, {}},
+    {"Lens.Gameplay.Modules.BigWorld", "EntityHandle", "get_entity", kEntityType, false, {}},
+    {"Lens.Gameplay.Modules.BigWorld", "EntityHandle", "IsValid", "System.Boolean", false, {}},
+    // The place a creature stands, and the rarity of the individual, which
+    // the game holds on the creature itself.
+    {"Lens.Gameplay.Modules.BigWorld", "BaseData", "GetPosition", "UnityEngine.Vector3", false, {}},
+    {"Lens.Gameplay.Modules.BigWorld", "MonsterData", "get_SpecialTypeParam", kSpecialType, false, {}},
+    {"Lens.Gameplay.Modules.BigWorld", "MonsterData", "get_config", "Azur.Gameplay.Table.TDEnemy", false, {}},
+    {"Azur.Gameplay.Table", "TDEnemy", "get_petId", "System.Int32", false, {}},
+    // The other two words the game has for the form of a monster.
+    {"Lens.Gameplay.Modules.BigWorld", "MonsterData", "get_ColorfulId", "System.Int32", false, {}},
+    {"Lens.Gameplay.Modules.BigWorld", "MonsterData", "get_SpecialParam", "System.Int32", false, {}},
+    // The game says of a monster that cannot be caught as a pet.
+    {"Lens.Gameplay.Modules.BigWorld", "MonsterData", "NotCanBePetcatchType", "System.Boolean", false, {}},
+    // The unit the monster stands on. The unit knows the row of the table the
+    // monster is in, and the tables of the game name the pets.
+    {"Lens.Gameplay.Modules.BigWorld", "MonsterData", "get_BelongUnit",
+     "Lens.Gameplay.Modules.Azur.EnemyUnit", false, {}},
+    {"Lens.Gameplay.Modules.Azur", "EnemyUnit", "GetConfigId", "System.Int32", false, {}},
 };
 static_assert(std::size(kShapes) == static_cast<std::size_t>(Call::Count));
 
@@ -334,14 +397,14 @@ struct Settings {
     int currentMapOnly{1};
     // Show the pets of the other maps as well. Their coordinates are right,
     // so they can be walked to as well.
-    int showOtherMaps{1};
+    int showOtherMaps{0};
     // A search over the pet names. Empty means every pet is listed.
     std::string nameFilter;
     std::vector<std::string> states;
     std::vector<std::string> sources;
     std::vector<std::int32_t> maps;
     std::vector<std::int32_t> progress;
-    int preferUnowned{0};
+    int preferUnowned{1};
     int netLog{0};
     std::uint32_t scanKey{0};
     std::uint32_t captureCardId{};
@@ -380,8 +443,8 @@ void from_json(const Json& j, Settings& s) {
     s.showTaken = j.value("showTaken", 0);
     s.nameFilter = j.value("nameFilter", std::string());
     s.currentMapOnly = j.value("currentMapOnly", 1);
-    s.showOtherMaps = j.value("showOtherMaps", 1);
-    s.preferUnowned = j.value("preferUnowned", 0);
+    s.showOtherMaps = j.value("showOtherMaps", 0);
+    s.preferUnowned = j.value("preferUnowned", 1);
     s.netLog = j.value("netLog", 0);
     s.scanKey = j.value("scanKey", 0u);
     s.captureCardId = j.value("captureCardId", 0u);
@@ -419,258 +482,258 @@ struct PinyinEntry {
     const char* full;
 };
 inline const PinyinEntry kPinyin[] = {
-    {"\u62c9", 'l', "la"},
-    {"\u52a0", 'j', "jia"},
-    {"\u91ce", 'y', "ye"},
-    {"\u732a", 'z', "zhu"},
-    {"\u7ea2", 'h', "hong"},
-    {"\u5b9d", 'b', "bao"},
-    {"\u866b", 'c', "chong"},
-    {"\u5c0f", 'x', "xiao"},
-    {"\u96ea", 'x', "xue"},
-    {"\u72fc", 'l', "lang"},
-    {"\u874e", 'x', "xie"},
-    {"\u87af", 'a', "ao"},
-    {"\u66b4", 'b', "bao"},
-    {"\u5f92", 't', "tu"},
-    {"\u5154", 't', "tu"},
-    {"\u8033", 'e', "er"},
-    {"\u9cd0", 'y', "yao"},
-    {"\u98ce", 'f', "feng"},
-    {"\u526a", 'j', "jian"},
-    {"\u9e70", 'y', "ying"},
-    {"\u8c1c", 'm', "mi"},
-    {"\u8513", 'm', "man"},
-    {"\u7075", 'l', "ling"},
-    {"\u5076", 'o', "ou"},
-    {"\u6eda", 'g', "gun"},
-    {"\u5730", 'd', "di"},
-    {"\u72b0", 'q', "qiu"},
-    {"\u7130", 'y', "yan"},
-    {"\u7fce", 'l', "ling"},
-    {"\u9f99", 'l', "long"},
-    {"\u5384", 'e', "e"},
-    {"\u5352", 'z', "zu"},
-    {"\u675c", 'd', "du"},
-    {"\u561f", 'd', "du"},
-    {"\u565c", 'l', "lu"},
-    {"\u5c3e", 'w', "wei"},
-    {"\u706b", 'h', "huo"},
-    {"\u7f8a", 'y', "yang"},
-    {"\u51b0", 'b', "bing"},
-    {"\u8fc5", 'x', "xun"},
-    {"\u9eef", 'a', "an"},
-    {"\u94c1", 't', "tie"},
-    {"\u7403", 'q', "qiu"},
-    {"\u8725", 'x', "xi"},
-    {"\u4e09", 's', "san"},
-    {"\u89d2", 'j', "jiao"},
-    {"\u6597", 'd', "dou"},
-    {"\u79cb", 'q', "qiu"},
-    {"\u65e5", 'r', "ri"},
-    {"\u5b88", 's', "shou"},
-    {"\u671b", 'w', "wang"},
-    {"\u8005", 'z', "zhe"},
-    {"\u5ca9", 'y', "yan"},
-    {"\u7532", 'j', "jia"},
-    {"\u96f7", 'l', "lei"},
-    {"\u51a0", 'g', "guan"},
-    {"\u7266", 'm', "mao"},
-    {"\u7535", 'd', "dian"},
-    {"\u97f3", 'y', "yin"},
-    {"\u82b1", 'h', "hua"},
-    {"\u563b", 'x', "xi"},
-    {"\u54c8", 'h', "ha"},
-    {"\u8760", 'f', "fu"},
-    {"\u76ee", 'm', "mu"},
-    {"\u7ed2", 'r', "rong"},
-    {"\u68ee", 's', "sen"},
-    {"\u5883", 'j', "jing"},
-    {"\u9e7f", 'l', "lu"},
-    {"\u94bb", 'z', "zuan"},
-    {"\u5c71", 's', "shan"},
-    {"\u73af", 'h', "huan"},
-    {"\u7334", 'h', "hou"},
-    {"\u5c9a", 'l', "lan"},
-    {"\u66ae", 'm', "mu"},
-    {"\u9e2e", 'x', "xiao"},
-    {"\u6d6e", 'f', "fu"},
-    {"\u8776", 'd', "die"},
-    {"\u722a", 'z', "zhua"},
-    {"\u63a0", 'l', "lue"},
-    {"\u593a", 'd', "duo"},
-    {"\u70c8", 'l', "lie"},
-    {"\u8c79", 'b', "bao"},
-    {"\u5fc3", 'x', "xin"},
-    {"\u5e03", 'b', "bu"},
-    {"\u91cc", 'l', "li"},
-    {"\u5c3c", 'n', "ni"},
-    {"\u708e", 'y', "yan"},
-    {"\u9b03", 'z', "zong"},
-    {"\u9738", 'b', "ba"},
-    {"\u4e3b", 'z', "zhu"},
-    {"\u67ef", 'k', "ke"},
-    {"\u745e", 'r', "rui"},
-    {"\u590f", 'x', "xia"},
-    {"\u963f", 'a', "a"},
-    {"\u739b", 'm', "ma"},
-    {"\u5c14", 'e', "er"},
-    {"\u8482", 'd', "di"},
-    {"\u4e9a", 'y', "ya"},
-    {"\u84dd", 'l', "lan"},
-    {"\u7fbd", 'y', "yu"},
-    {"\u897f", 'x', "xi"},
-    {"\u683c", 'g', "ge"},
-    {"\u6676", 'j', "jing"},
-    {"\u523a", 'c', "ci"},
-    {"\u9762", 'm', "mian"},
-    {"\u608d", 'h', "han"},
-    {"\u730e", 'l', "lie"},
-    {"\u71c3", 'r', "ran"},
-    {"\u72c2", 'k', "kuang"},
-    {"\u9ca8", 's', "sha"},
-    {"\u5229", 'l', "li"},
-    {"\u7259", 'y', "ya"},
-    {"\u864e", 'h', "hu"},
-    {"\u6697", 'a', "an"},
-    {"\u591c", 'y', "ye"},
-    {"\u5f69", 'c', "cai"},
-    {"\u5de8", 'j', "ju"},
-    {"\u51f6", 'x', "xiong"},
-    {"\u9e1f", 'n', "niao"},
-    {"\u661f", 'x', "xing"},
-    {"\u4e91", 'y', "yun"},
-    {"\u4f0a", 'y', "yi"},
-    {"\u6b27", 'o', "ou"},
-    {"\u5bab", 'g', "gong"},
-    {"\u62a4", 'h', "hu"},
-    {"\u54e8", 's', "shao"},
-    {"\u536b", 'w', "wei"},
-    {"\u602f", 'q', "qie"},
-    {"\u5f71", 'y', "ying"},
-    {"\u4e4b", 'z', "zhi"},
-    {"\u7ffc", 'y', "yi"},
-    {"\u96c0", 'q', "que"},
-    {"\u83c7", 'g', "gu"},
-    {"\u83dc", 'c', "cai"},
-    {"\u9e21", 'j', "ji"},
-    {"\u9ec4", 'h', "huang"},
-    {"\u6bd4", 'b', "bi"},
-    {"\u86d9", 'w', "wa"},
-    {"\u8424", 'y', "ying"},
-    {"\u6728", 'm', "mu"},
-    {"\u82de", 'b', "bao"},
-    {"\u677e", 's', "song"},
-    {"\u58eb", 's', "shi"},
-    {"\u80c6", 'd', "dan"},
-    {"\u7684", 'd', "de"},
-    {"\u8d64", 'c', "chi"},
-    {"\u56e2", 't', "tuan"},
-    {"\u6210", 'c', "cheng"},
-    {"\u5458", 'y', "yuan"},
-    {"\u57c3", 'a', "ai"},
-    {"\u5947", 'q', "qi"},
-    {"\u5965", 'a', "ao"},
-    {"\u6e90", 'y', "yuan"},
-    {"\u5343", 'q', "qian"},
-    {"\u4ee3", 'd', "dai"},
-    {"\u6c34", 's', "shui"},
-    {"\u4e50", 'l', "le"},
-    {"\u8fa3", 'l', "la"},
-    {"\u843d", 'l', "luo"},
-    {"\u732b", 'm', "mao"},
-    {"\u82d7", 'm', "miao"},
-    {"\u4f36", 'l', "ling"},
-    {"\u591a", 'd', "duo"},
-    {"\u6735", 'd', "duo"},
-    {"\u9ed1", 'h', "hei"},
-    {"\u767d", 'b', "bai"},
-    {"\u98de", 'f', "fei"},
-    {"\u4ed4", 'z', "zai"},
-    {"\u8036", 'y', "ye"},
-    {"\u7f57", 'l', "luo"},
-    {"\u8fbe", 'd', "da"},
-    {"\u53e4", 'g', "gu"},
-    {"\u529b", 'l', "li"},
-    {"\u7a7f", 'c', "chuan"},
-    {"\u67d4", 'r', "rou"},
-    {"\u65cb", 'x', "xuan"},
-    {"\u9a6e", 't', "tuo"},
-    {"\u849c", 's', "suan"},
-    {"\u53f6", 'y', "ye"},
-    {"\u9a7c", 't', "tuo"},
-    {"\u5145", 'c', "chong"},
-    {"\u6ee1", 'm', "man"},
-    {"\u6028", 'y', "yuan"},
-    {"\u6c14", 'q', "qi"},
-    {"\u7206", 'b', "bao"},
-    {"\u9f20", 's', "shu"},
-    {"\u7b11", 'x', "xiao"},
-    {"\u6c50", 'x', "xi"},
-    {"\u7c92", 'l', "li"},
-    {"\u624e", 'z', "zha"},
-    {"\u5fb7", 'd', "de"},
-    {"\u7194", 'r', "rong"},
-    {"\u96fe", 'w', "wu"},
-    {"\u8fdb", 'j', "jin"},
-    {"\u5316", 'h', "hua"},
-    {"\u6559", 'j', "jiao"},
-    {"\u6d3e", 'p', "pai"},
-    {"\u5973", 'n', "nv"},
-    {"\u796d", 'j', "ji"},
-    {"\u53f8", 's', "si"},
-    {"\u5e7b", 'h', "huan"},
-    {"\u65ad", 'd', "duan"},
-    {"\u517d", 's', "shou"},
-    {"\u7c98", 'z', "zhan"},
-    {"\u76fe", 'd', "dun"},
-    {"\u5e15", 'p', "pa"},
-    {"\u83ab", 'm', "mo"},
-    {"\u5575", 'b', "bo"},
-    {"\u4e01", 'd', "ding"},
-    {"\u4fe1", 'x', "xin"},
-    {"\u8338", 'r', "rong"},
-    {"\u6469", 'm', "mo"},
-    {"\u7a7a", 'k', "kong"},
-    {"\u547c", 'h', "hu"},
-    {"\u59c6", 'm', "mu"},
-    {"\u6797", 'l', "lin"},
-    {"\u84ec", 'p', "peng"},
-    {"\u95ea", 's', "shan"},
-    {"\u55b5", 'm', "miao"},
-    {"\u68d5", 'z', "zong"},
-    {"\u707c", 'z', "zhuo"},
-    {"\u515c", 'd', "dou"},
-    {"\u957f", 'c', "chang"},
-    {"\u557e", 'j', "jiu"},
-    {"\u6912", 'j', "jiao"},
-    {"\u52c7", 'y', "yong"},
-    {"\u91cd", 'z', "zhong"},
-    {"\u8e44", 't', "ti"},
-    {"\u9c81", 'l', "lu"},
-    {"\u8986", 'f', "fu"},
-    {"\u567c", 'p', "pi"},
-    {"\u556a", 'p', "pa"},
-    {"\u666e", 'p', "pu"},
-    {"\u9686", 'l', "long"},
-    {"\u78d0", 'p', "pan"},
-    {"\u5e93", 'k', "ku"},
-    {"\u514b", 'k', "ke"},
-    {"\u8df3", 't', "tiao"},
-    {"\u7a3b", 'd', "dao"},
-    {"\u8349", 'c', "cao"},
-    {"\u4eba", 'r', "ren"},
-    {"\u82bd", 'y', "ya"},
-    {"\u72d0", 'h', "hu"},
-    {"\u54a9", 'm', "mie"},
-    {"\u55f7", 'a', "ao"},
-    {"\u5927", 'd', "da"},
-    {"\u738b", 'w', "wang"},
-    {"\u549a", 'd', "dong"},
-    {"\u731b", 'm', "meng"},
-    {"\u5c16", 'j', "jian"},
-    {"\u7a1a", 'z', "zhi"},
-    {"\u8ff7", 'm', "mi"},
+    {"拉", 'l', "la"},  // i18n-data
+    {"加", 'j', "jia"},  // i18n-data
+    {"野", 'y', "ye"},  // i18n-data
+    {"猪", 'z', "zhu"},  // i18n-data
+    {"红", 'h', "hong"},  // i18n-data
+    {"宝", 'b', "bao"},  // i18n-data
+    {"虫", 'c', "chong"},  // i18n-data
+    {"小", 'x', "xiao"},  // i18n-data
+    {"雪", 'x', "xue"},  // i18n-data
+    {"狼", 'l', "lang"},  // i18n-data
+    {"蝎", 'x', "xie"},  // i18n-data
+    {"螯", 'a', "ao"},  // i18n-data
+    {"暴", 'b', "bao"},  // i18n-data
+    {"徒", 't', "tu"},  // i18n-data
+    {"兔", 't', "tu"},  // i18n-data
+    {"耳", 'e', "er"},  // i18n-data
+    {"鳐", 'y', "yao"},  // i18n-data
+    {"风", 'f', "feng"},  // i18n-data
+    {"剪", 'j', "jian"},  // i18n-data
+    {"鹰", 'y', "ying"},  // i18n-data
+    {"谜", 'm', "mi"},  // i18n-data
+    {"蔓", 'm', "man"},  // i18n-data
+    {"灵", 'l', "ling"},  // i18n-data
+    {"偶", 'o', "ou"},  // i18n-data
+    {"滚", 'g', "gun"},  // i18n-data
+    {"地", 'd', "di"},  // i18n-data
+    {"犰", 'q', "qiu"},  // i18n-data
+    {"焰", 'y', "yan"},  // i18n-data
+    {"翎", 'l', "ling"},  // i18n-data
+    {"龙", 'l', "long"},  // i18n-data
+    {"厄", 'e', "e"},  // i18n-data
+    {"卒", 'z', "zu"},  // i18n-data
+    {"杜", 'd', "du"},  // i18n-data
+    {"嘟", 'd', "du"},  // i18n-data
+    {"噜", 'l', "lu"},  // i18n-data
+    {"尾", 'w', "wei"},  // i18n-data
+    {"火", 'h', "huo"},  // i18n-data
+    {"羊", 'y', "yang"},  // i18n-data
+    {"冰", 'b', "bing"},  // i18n-data
+    {"迅", 'x', "xun"},  // i18n-data
+    {"黯", 'a', "an"},  // i18n-data
+    {"铁", 't', "tie"},  // i18n-data
+    {"球", 'q', "qiu"},  // i18n-data
+    {"蜥", 'x', "xi"},  // i18n-data
+    {"三", 's', "san"},  // i18n-data
+    {"角", 'j', "jiao"},  // i18n-data
+    {"斗", 'd', "dou"},  // i18n-data
+    {"秋", 'q', "qiu"},  // i18n-data
+    {"日", 'r', "ri"},  // i18n-data
+    {"守", 's', "shou"},  // i18n-data
+    {"望", 'w', "wang"},  // i18n-data
+    {"者", 'z', "zhe"},  // i18n-data
+    {"岩", 'y', "yan"},  // i18n-data
+    {"甲", 'j', "jia"},  // i18n-data
+    {"雷", 'l', "lei"},  // i18n-data
+    {"冠", 'g', "guan"},  // i18n-data
+    {"牦", 'm', "mao"},  // i18n-data
+    {"电", 'd', "dian"},  // i18n-data
+    {"音", 'y', "yin"},  // i18n-data
+    {"花", 'h', "hua"},  // i18n-data
+    {"嘻", 'x', "xi"},  // i18n-data
+    {"哈", 'h', "ha"},  // i18n-data
+    {"蝠", 'f', "fu"},  // i18n-data
+    {"目", 'm', "mu"},  // i18n-data
+    {"绒", 'r', "rong"},  // i18n-data
+    {"森", 's', "sen"},  // i18n-data
+    {"境", 'j', "jing"},  // i18n-data
+    {"鹿", 'l', "lu"},  // i18n-data
+    {"钻", 'z', "zuan"},  // i18n-data
+    {"山", 's', "shan"},  // i18n-data
+    {"环", 'h', "huan"},  // i18n-data
+    {"猴", 'h', "hou"},  // i18n-data
+    {"岚", 'l', "lan"},  // i18n-data
+    {"暮", 'm', "mu"},  // i18n-data
+    {"鸮", 'x', "xiao"},  // i18n-data
+    {"浮", 'f', "fu"},  // i18n-data
+    {"蝶", 'd', "die"},  // i18n-data
+    {"爪", 'z', "zhua"},  // i18n-data
+    {"掠", 'l', "lue"},  // i18n-data
+    {"夺", 'd', "duo"},  // i18n-data
+    {"烈", 'l', "lie"},  // i18n-data
+    {"豹", 'b', "bao"},  // i18n-data
+    {"心", 'x', "xin"},  // i18n-data
+    {"布", 'b', "bu"},  // i18n-data
+    {"里", 'l', "li"},  // i18n-data
+    {"尼", 'n', "ni"},  // i18n-data
+    {"炎", 'y', "yan"},  // i18n-data
+    {"鬃", 'z', "zong"},  // i18n-data
+    {"霸", 'b', "ba"},  // i18n-data
+    {"主", 'z', "zhu"},  // i18n-data
+    {"柯", 'k', "ke"},  // i18n-data
+    {"瑞", 'r', "rui"},  // i18n-data
+    {"夏", 'x', "xia"},  // i18n-data
+    {"阿", 'a', "a"},  // i18n-data
+    {"玛", 'm', "ma"},  // i18n-data
+    {"尔", 'e', "er"},  // i18n-data
+    {"蒂", 'd', "di"},  // i18n-data
+    {"亚", 'y', "ya"},  // i18n-data
+    {"蓝", 'l', "lan"},  // i18n-data
+    {"羽", 'y', "yu"},  // i18n-data
+    {"西", 'x', "xi"},  // i18n-data
+    {"格", 'g', "ge"},  // i18n-data
+    {"晶", 'j', "jing"},  // i18n-data
+    {"刺", 'c', "ci"},  // i18n-data
+    {"面", 'm', "mian"},  // i18n-data
+    {"悍", 'h', "han"},  // i18n-data
+    {"猎", 'l', "lie"},  // i18n-data
+    {"燃", 'r', "ran"},  // i18n-data
+    {"狂", 'k', "kuang"},  // i18n-data
+    {"鲨", 's', "sha"},  // i18n-data
+    {"利", 'l', "li"},  // i18n-data
+    {"牙", 'y', "ya"},  // i18n-data
+    {"虎", 'h', "hu"},  // i18n-data
+    {"暗", 'a', "an"},  // i18n-data
+    {"夜", 'y', "ye"},  // i18n-data
+    {"彩", 'c', "cai"},  // i18n-data
+    {"巨", 'j', "ju"},  // i18n-data
+    {"凶", 'x', "xiong"},  // i18n-data
+    {"鸟", 'n', "niao"},  // i18n-data
+    {"星", 'x', "xing"},  // i18n-data
+    {"云", 'y', "yun"},  // i18n-data
+    {"伊", 'y', "yi"},  // i18n-data
+    {"欧", 'o', "ou"},  // i18n-data
+    {"宫", 'g', "gong"},  // i18n-data
+    {"护", 'h', "hu"},  // i18n-data
+    {"哨", 's', "shao"},  // i18n-data
+    {"卫", 'w', "wei"},  // i18n-data
+    {"怯", 'q', "qie"},  // i18n-data
+    {"影", 'y', "ying"},  // i18n-data
+    {"之", 'z', "zhi"},  // i18n-data
+    {"翼", 'y', "yi"},  // i18n-data
+    {"雀", 'q', "que"},  // i18n-data
+    {"菇", 'g', "gu"},  // i18n-data
+    {"菜", 'c', "cai"},  // i18n-data
+    {"鸡", 'j', "ji"},  // i18n-data
+    {"黄", 'h', "huang"},  // i18n-data
+    {"比", 'b', "bi"},  // i18n-data
+    {"蛙", 'w', "wa"},  // i18n-data
+    {"萤", 'y', "ying"},  // i18n-data
+    {"木", 'm', "mu"},  // i18n-data
+    {"苞", 'b', "bao"},  // i18n-data
+    {"松", 's', "song"},  // i18n-data
+    {"士", 's', "shi"},  // i18n-data
+    {"胆", 'd', "dan"},  // i18n-data
+    {"的", 'd', "de"},  // i18n-data
+    {"赤", 'c', "chi"},  // i18n-data
+    {"团", 't', "tuan"},  // i18n-data
+    {"成", 'c', "cheng"},  // i18n-data
+    {"员", 'y', "yuan"},  // i18n-data
+    {"埃", 'a', "ai"},  // i18n-data
+    {"奇", 'q', "qi"},  // i18n-data
+    {"奥", 'a', "ao"},  // i18n-data
+    {"源", 'y', "yuan"},  // i18n-data
+    {"千", 'q', "qian"},  // i18n-data
+    {"代", 'd', "dai"},  // i18n-data
+    {"水", 's', "shui"},  // i18n-data
+    {"乐", 'l', "le"},  // i18n-data
+    {"辣", 'l', "la"},  // i18n-data
+    {"落", 'l', "luo"},  // i18n-data
+    {"猫", 'm', "mao"},  // i18n-data
+    {"苗", 'm', "miao"},  // i18n-data
+    {"伶", 'l', "ling"},  // i18n-data
+    {"多", 'd', "duo"},  // i18n-data
+    {"朵", 'd', "duo"},  // i18n-data
+    {"黑", 'h', "hei"},  // i18n-data
+    {"白", 'b', "bai"},  // i18n-data
+    {"飞", 'f', "fei"},  // i18n-data
+    {"仔", 'z', "zai"},  // i18n-data
+    {"耶", 'y', "ye"},  // i18n-data
+    {"罗", 'l', "luo"},  // i18n-data
+    {"达", 'd', "da"},  // i18n-data
+    {"古", 'g', "gu"},  // i18n-data
+    {"力", 'l', "li"},  // i18n-data
+    {"穿", 'c', "chuan"},  // i18n-data
+    {"柔", 'r', "rou"},  // i18n-data
+    {"旋", 'x', "xuan"},  // i18n-data
+    {"驮", 't', "tuo"},  // i18n-data
+    {"蒜", 's', "suan"},  // i18n-data
+    {"叶", 'y', "ye"},  // i18n-data
+    {"驼", 't', "tuo"},  // i18n-data
+    {"充", 'c', "chong"},  // i18n-data
+    {"满", 'm', "man"},  // i18n-data
+    {"怨", 'y', "yuan"},  // i18n-data
+    {"气", 'q', "qi"},  // i18n-data
+    {"爆", 'b', "bao"},  // i18n-data
+    {"鼠", 's', "shu"},  // i18n-data
+    {"笑", 'x', "xiao"},  // i18n-data
+    {"汐", 'x', "xi"},  // i18n-data
+    {"粒", 'l', "li"},  // i18n-data
+    {"扎", 'z', "zha"},  // i18n-data
+    {"德", 'd', "de"},  // i18n-data
+    {"熔", 'r', "rong"},  // i18n-data
+    {"雾", 'w', "wu"},  // i18n-data
+    {"进", 'j', "jin"},  // i18n-data
+    {"化", 'h', "hua"},  // i18n-data
+    {"教", 'j', "jiao"},  // i18n-data
+    {"派", 'p', "pai"},  // i18n-data
+    {"女", 'n', "nv"},  // i18n-data
+    {"祭", 'j', "ji"},  // i18n-data
+    {"司", 's', "si"},  // i18n-data
+    {"幻", 'h', "huan"},  // i18n-data
+    {"断", 'd', "duan"},  // i18n-data
+    {"兽", 's', "shou"},  // i18n-data
+    {"粘", 'z', "zhan"},  // i18n-data
+    {"盾", 'd', "dun"},  // i18n-data
+    {"帕", 'p', "pa"},  // i18n-data
+    {"莫", 'm', "mo"},  // i18n-data
+    {"啵", 'b', "bo"},  // i18n-data
+    {"丁", 'd', "ding"},  // i18n-data
+    {"信", 'x', "xin"},  // i18n-data
+    {"茸", 'r', "rong"},  // i18n-data
+    {"摩", 'm', "mo"},  // i18n-data
+    {"空", 'k', "kong"},  // i18n-data
+    {"呼", 'h', "hu"},  // i18n-data
+    {"姆", 'm', "mu"},  // i18n-data
+    {"林", 'l', "lin"},  // i18n-data
+    {"蓬", 'p', "peng"},  // i18n-data
+    {"闪", 's', "shan"},  // i18n-data
+    {"喵", 'm', "miao"},  // i18n-data
+    {"棕", 'z', "zong"},  // i18n-data
+    {"灼", 'z', "zhuo"},  // i18n-data
+    {"兜", 'd', "dou"},  // i18n-data
+    {"长", 'c', "chang"},  // i18n-data
+    {"啾", 'j', "jiu"},  // i18n-data
+    {"椒", 'j', "jiao"},  // i18n-data
+    {"勇", 'y', "yong"},  // i18n-data
+    {"重", 'z', "zhong"},  // i18n-data
+    {"蹄", 't', "ti"},  // i18n-data
+    {"鲁", 'l', "lu"},  // i18n-data
+    {"覆", 'f', "fu"},  // i18n-data
+    {"噼", 'p', "pi"},  // i18n-data
+    {"啪", 'p', "pa"},  // i18n-data
+    {"普", 'p', "pu"},  // i18n-data
+    {"隆", 'l', "long"},  // i18n-data
+    {"磐", 'p', "pan"},  // i18n-data
+    {"库", 'k', "ku"},  // i18n-data
+    {"克", 'k', "ke"},  // i18n-data
+    {"跳", 't', "tiao"},  // i18n-data
+    {"稻", 'd', "dao"},  // i18n-data
+    {"草", 'c', "cao"},  // i18n-data
+    {"人", 'r', "ren"},  // i18n-data
+    {"芽", 'y', "ya"},  // i18n-data
+    {"狐", 'h', "hu"},  // i18n-data
+    {"咩", 'm', "mie"},  // i18n-data
+    {"嗷", 'a', "ao"},  // i18n-data
+    {"大", 'd', "da"},  // i18n-data
+    {"王", 'w', "wang"},  // i18n-data
+    {"咚", 'd', "dong"},  // i18n-data
+    {"猛", 'm', "meng"},  // i18n-data
+    {"尖", 'j', "jian"},  // i18n-data
+    {"稚", 'z', "zhi"},  // i18n-data
+    {"迷", 'm', "mi"},  // i18n-data
 };
 // The table as a map, built once.
 const std::unordered_map<std::string, std::pair<char, std::string>>& PinyinTable() {
@@ -794,14 +857,27 @@ struct EntryRow {
     std::vector<std::int32_t> spawners;
 };
 
-enum class TargetEvidence { Cached, Server, Live };
+enum class TargetEvidence : std::uint8_t { Cached, Server, Live };
 
 struct Target {
+    std::int32_t memberIndex{-1};
+    TargetEvidence evidence{TargetEvidence::Cached};
+    std::uint32_t caughtCount{};
     std::int32_t mapId{};
     std::int32_t objectId{};
     std::int32_t petId{};
+    // How many of the kind of this pet the player has caught. The first five
+    // of a kind give experience, so the number is what the player is after.
+    std::int32_t caught{-1};
+    // How many of a kind of pet give experience. The table of the game says
+    // it, and it is not the same number for every kind.
+    std::int32_t caughtLimit{5};
+    // The number of the pet in the codex of the game, the "星临图志".
+    std::int32_t iconography{};
+    // The enemy of the pet: the creature itself. The object of a target is
+    // the group it is in, so the enemy is the better name of a pet.
+    std::int32_t enemyId{};
     std::int32_t groupId{};
-    std::int32_t memberIndex{-1};
     // The world this target stands in. The game has several big maps and each
     // one has its own coordinates, so a pet of another world cannot be walked
     // to from here.
@@ -809,10 +885,11 @@ struct Target {
     // The point on the big map the target stands on. The game travels to a
     // point, not to a place.
     std::int32_t pointId{};
+    // The rarity of the individual: normal, colour, flash, and so on. The
+    // server decides it, and it tells only the ones near the player.
     std::int32_t specialType{};
     std::int32_t specialValue{};
     std::int32_t colorfulId{};
-    std::uint32_t caughtCount{}, caughtLimit{};
     double position[3]{};
     std::int32_t typeId{};
     std::string category;
@@ -822,13 +899,29 @@ struct Target {
     std::string petName;
     std::string rarity;
     std::string kind;
-    std::string completion{"\u672a\u77e5"};
-    TargetEvidence evidence{TargetEvidence::Cached};
+    std::string completion{};
     bool matchedByType{true};
     // The live entity behind this target, when the game has it loaded. It is
     // the address of the pet's data object, and it is only good inside the
     // frame it was read in.
     std::uint64_t entityId{};
+    // Two rows are the same row when they say the same thing about the same
+    // pet. The address of the live entity is not part of it: it changes with
+    // every load of the game, and a list that is rebuilt for it would start
+    // again on every frame.
+    bool operator==(const Target& other) const {
+        return mapId == other.mapId && objectId == other.objectId && petId == other.petId &&
+            memberIndex == other.memberIndex && evidence == other.evidence && petName == other.petName &&
+            caught == other.caught && caughtLimit == other.caughtLimit &&
+            iconography == other.iconography && enemyId == other.enemyId &&
+            groupId == other.groupId && worldId == other.worldId && pointId == other.pointId &&
+            specialType == other.specialType && specialValue == other.specialValue &&
+            colorfulId == other.colorfulId && typeId == other.typeId &&
+            position[0] == other.position[0] && position[1] == other.position[1] &&
+            position[2] == other.position[2] && category == other.category &&
+            name == other.name && kind == other.kind && completion == other.completion &&
+            matchedByType == other.matchedByType;
+    }
 };
 
 struct CaptureCandidate {
@@ -870,18 +963,18 @@ struct AoiDiagnostics {
 // 星彩奇波 / 闪光星彩奇波.
 std::string RarityLabel(std::int32_t specialType) {
     switch (specialType) {
-        case 1: return "\u5f02\u8272\u5947\u6ce2";
-        case 2: return "\u95ea\u5149\u5947\u6ce2";
-        case 3: return "\u95ea\u5149\u5f02\u8272\u5947\u6ce2";
-        case 4: return "\u661f\u5f69\u5947\u6ce2";
-        case 5: return "\u95ea\u5149\u661f\u5f69\u5947\u6ce2";
-        default: return "\u666e\u901a\u5947\u6ce2";
+        case 1: return "异色奇波";  // i18n-data
+        case 2: return "闪光奇波";  // i18n-data
+        case 3: return "闪光异色奇波";  // i18n-data
+        case 4: return "星彩奇波";  // i18n-data
+        case 5: return "闪光星彩奇波";  // i18n-data
+        default: return "普通奇波";  // i18n-data
     }
 }
 
 // The rarity categories the filter offers, in the game's own order.
 inline const char* const kRarityNames[kRarityCount] = {
-    "\u666e\u901a\u5947\u6ce2", "\u5f02\u8272\u5947\u6ce2", "\u95ea\u5149\u5947\u6ce2", "\u95ea\u5149\u5f02\u8272\u5947\u6ce2", "\u661f\u5f69\u5947\u6ce2", "\u95ea\u5149\u661f\u5f69\u5947\u6ce2"};
+    "普通奇波", "异色奇波", "闪光奇波", "闪光异色奇波", "星彩奇波", "闪光星彩奇波"};  // i18n-data
 
 // The catalogue stage walks the two game tables the Collectibles plugin reads:
 //   TDWorldCollectingType  -> the rarity/category rows (id, show, localized name)
@@ -1301,7 +1394,7 @@ private:
 
 enum class Phase { Stopped, Binding, Catalogue, Scanning, Ready, Unavailable };
 enum class Completion { Unknown, Incomplete, Complete };
-enum class Command { None, Scan, Export, Query, ClearMap };
+enum class Command { None, Scan, Export, Query };
 
 struct CategoryRow {
     std::int32_t id{};
@@ -1334,6 +1427,12 @@ struct AreaRow {
     std::int32_t unknownObject{};
     Vector3 unknownPosition{};
     bool hasUnknown{};
+    // One object of this area that the game has placed. The sweep goes there
+    // too, for a place the game has put something is a place the player can
+    // be carried to, while the middle of a cell may be in the air.
+    std::int32_t firstObject{};
+    Vector3 firstPosition{};
+    bool hasFirst{};
     bool operator==(const AreaRow&) const = default;
 };
 
@@ -1342,6 +1441,9 @@ struct Model {
     std::string failure;
     std::vector<Target> targets;
     std::vector<CategoryRow> categories;
+    // The rare kinds of pet, each with its count. They are a list of their
+    // own, because their numbers are not the numbers of the individual
+    // rarities.
     std::vector<NameRow> names;
     // The map the player is standing in, and the maps that were scanned.
     std::int32_t worldId{};
@@ -1353,11 +1455,18 @@ struct Model {
     std::uint32_t remoteGroups{}, remoteRareGroups{}, storePets{}, mapIdCount{};
     std::uint32_t mapObjects{}, mapKnown{}, mapRare{};
     std::uint32_t rareTotal{}, rareTaken{};
-    std::uint32_t mapDataGroups{}, mapDataWithPets{}, mapDataEmpty{};
-    std::string mapDataDate;
     std::uint32_t petTotal{}, petKnown{};
+    // How many groups of the map the walk has read, how many there are, and
+    // how many of them hold no pet.
+    std::uint32_t trackedTotal{}, trackedKnown{}, trackedEmpty{};
+    // The pets the walk over the map has found.
+    std::uint32_t sweepFound{};
     std::vector<AreaRow> areas{};
     std::vector<std::string> kindRows;
+    // Every value the columns of the table hold, so the filter of a column can
+    // say what it can be cut down to.
+    std::vector<std::string> states;
+    std::vector<std::string> sources;
     bool operator==(const Model&) const = default;
 };
 
@@ -1389,9 +1498,21 @@ struct GroupAppearance {
 // hand.
 enum class Sweep : std::uint8_t { Idle, Teleport, Wait, Scan };
 
+// A group of enemies of the map, and where it stands.
+struct SweepGroup {
+    std::int32_t id{};
+    std::array<double, 3> position{};
+};
+
 struct SweepPoint {
+    // How often this place has been walked to.
+    std::uint32_t visits{};
     std::int64_t cellId{};
     double position[3]{};
+    // The groups of the map that this place stands close enough to wake up.
+    // The server decides the rarity of a group only when the player is near
+    // it, so the place is walked to until every group of it has answered.
+    std::vector<std::int32_t> groups;
 };
 
 // The rarities as three flags, the one shape both sides agree on.
@@ -1403,13 +1524,185 @@ struct RarityFlags {
 // with a different rarity each time, so every rarity is kept.
 struct CaughtRarity {
     std::vector<RarityFlags> list;
+    // The number the game itself gives the rarity of every pet it has. The
+    // three flags do not say the same thing: a star coloured pet says it is
+    // coloured and not special, while its number says five. The number is
+    // the one that is compared.
+    std::vector<std::int32_t> specials;
     bool known{};
+    bool HasSpecial(std::int32_t rarity) const {
+        for (const auto entry : specials)
+            if (entry == rarity) return true;
+        return false;
+    }
     bool Has(RarityFlags want) const {
         for (const auto& entry : list)
             if (entry.special == want.special && entry.flash == want.flash && entry.color == want.color)
                 return true;
         return false;
     }
+};
+
+// The places that hold nothing, though the tables say there is a rare pet
+// there.
+//
+// The game's own tables keep a record of every group that ever was, and the
+// record of a group that is resolved still says it is a star coloured one.
+// The server has the last word about it, and it says the group is over.
+//
+// A place is left out when the server says the group of it is resolved, and
+// when the place is the same as another one that was left out. The place is
+// compared by its own numbers, for the same place is written twice: once by
+// the walk of the map and once by the groups.
+struct VoidPlace {
+    double x{};
+    double y{};
+    double z{};
+    // How near two places must be to be the same one.
+    static constexpr double kReach = 1.0;
+    bool Same(const VoidPlace& other) const {
+        const auto dx = x - other.x;
+        const auto dy = y - other.y;
+        const auto dz = z - other.z;
+        return dx * dx + dy * dy + dz * dz <= kReach * kReach;
+    }
+};
+
+// A place the game's own data holds, that is not a real one.
+//
+// The table of the groups says that a star colour stands at this place, but
+// nothing is there: the game puts a placeholder in its data. The player must
+// not be sent there, for there is nothing to catch.
+//
+// Only this place is left out, and only the star colour of it. Everything
+// else that stands near it is still shown, for the other places of the map
+// are real.
+// One member of an enemy group, as the game tells it: the kind of the
+// creature, the rarity it has now, and the place it stands at.
+struct GroupMember {
+    std::int32_t memberIndex{-1};
+    // The pet was caught: the group has a new one in its place.
+    bool caught{};
+    std::int32_t configId{};
+    std::int32_t rarity{};
+    std::int32_t colorfulId{};
+    double position[3]{};
+};
+
+// The mark of a group: what it holds and where.
+//
+// The game does not give a group an id that stays the same: the same group
+// is told about under different ids, and the walk of the map reaches it
+// again and again. The members of it are the same every time, and they are
+// what says that it is the same group.
+std::string GroupMark(const std::vector<GroupMember>& members) {
+    std::string mark;
+    for (const auto& member : members) {
+        mark += std::to_string(member.configId);
+        mark += '@';
+        mark += std::to_string(static_cast<long long>(member.position[0] * 100.0));
+        mark += ',';
+        mark += std::to_string(static_cast<long long>(member.position[1] * 100.0));
+        mark += ',';
+        mark += std::to_string(static_cast<long long>(member.position[2] * 100.0));
+        mark += ';';
+    }
+    return mark;
+}
+
+// The coarse mark of a group: the kinds of its members and where it stands.
+//
+// The mark of a group is exact: the members of it and the places they stand
+// at. But the game does not always tell about a group the same way twice:
+// a member that has not spawned yet is not in the list, so the exact mark
+// of the group is not the same both times, and the group would be held
+// twice.
+//
+// The coarse mark does not have that trouble: the kinds of the members and
+// the place of the group are the same both times. Two groups of the same
+// kinds at the same place are one group.
+std::string CoarseMark(const std::vector<GroupMember>& members) {
+    std::string mark;
+    double x = 0.0, y = 0.0, z = 0.0;
+    std::vector<std::int32_t> kinds;
+    kinds.reserve(members.size());
+    for (const auto& member : members) {
+        kinds.push_back(member.configId);
+        x += member.position[0];
+        y += member.position[1];
+        z += member.position[2];
+    }
+    if (kinds.empty()) return mark;
+    x /= static_cast<double>(kinds.size());
+    y /= static_cast<double>(kinds.size());
+    z /= static_cast<double>(kinds.size());
+    // The kinds, in the order they come, and the place of the group to the
+    // nearest ten metres.
+    for (const auto kind : kinds) {
+        mark += std::to_string(kind);
+        mark += ',';
+    }
+    mark += '@';
+    mark += std::to_string(static_cast<long long>(x * 10.0));
+    mark += ',';
+    mark += std::to_string(static_cast<long long>(y * 10.0));
+    mark += ',';
+    mark += std::to_string(static_cast<long long>(z * 10.0));
+    return mark;
+}
+
+// What a group says about its rare member: which of its members is the rare
+// one, and how rare it is.
+struct GroupRare {
+    std::int32_t index{};
+    std::int32_t rarity{};
+};
+
+struct BlockedPlace {
+    double x{};
+    double y{};
+    double z{};
+};
+
+constexpr BlockedPlace kBlockedStarColor{
+    -144.87001037597656, 167.67201232910156, -769.2100219726562};
+constexpr double kBlockedReach = 1.0;
+
+// Whether the place is the one that is blocked.
+bool IsBlockedPlace(double x, double y, double z) {
+    const auto dx = x - kBlockedStarColor.x;
+    const auto dy = y - kBlockedStarColor.y;
+    const auto dz = z - kBlockedStarColor.z;
+    return dx * dx + dy * dy + dz * dz <= kBlockedReach * kBlockedReach;
+}
+
+// A creature that is alive, and the rarity the game gives it.
+struct AliveCreature {
+    // The name of the class of the data of the creature, for the sake of the
+    // dump.
+    std::string dataClass;
+    // The other two words the game has for the form of the creature, and
+    // whether it can be caught as a pet.
+    std::int32_t specialParam{};
+    bool canCatch{};
+    // The row of the table the creature is in, and the pet of that row.
+    std::int32_t enemyId{};
+    // The id the creature has in the game. It tells one creature from
+    // another of the same kind, which the name does not.
+    std::int32_t entityId{};
+    std::int32_t petId{};
+    std::int32_t specialType{};
+    std::int32_t colorfulId{};
+    std::string name;
+    double position[3]{};
+    double distance{};
+};
+struct MapMemberPoint {
+    std::int32_t petId{};
+    Vector3 position{};
+    std::int32_t specialType{}, specialValue{}, colorfulId{};
+    std::int32_t memberIndex{-1};
+    std::int32_t enemyId{};
 };
 
 struct Context {
@@ -1422,14 +1715,22 @@ struct Context {
     // callbacks, so it is read once while the plugin loads.
     const CabbirdPluginStateServiceV1* state{};
     std::wstring stateDirectory_;
-    std::wstring pluginDirectory_;
     const CabbirdUiServiceV1* ui{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdConfigServiceV1* config{};
+    const CabbirdInputServiceV1* input{};
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdUnityPlayerServiceV1* player{};
     const CabbirdUnityPlayerTeleportServiceV1* teleport{};
-    const CabbirdInputServiceV1* input{};
+    // The storage of the host and the scheduler of the host. The record of the
+    // map is a large document: it is written through the storage of the host,
+    // and the write happens in the worker domain, for the game domain must
+    // not do file I/O.
+    const CabbirdStorageServiceV1* storage{};
+    const CabbirdSchedulerServiceV1* scheduler{};
+    std::mutex cacheLock_;
+    std::string cachePending_;
+    bool cacheTaskQueued_{};
     ConfigSaveQueue saves;
     Settings settings;
     std::array<char, 256> keywordBuffer{};
@@ -1437,17 +1738,25 @@ struct Context {
     std::array<char, 128> nameBuffer{};
     std::atomic<std::shared_ptr<const Settings>> options;
     std::atomic<std::shared_ptr<const Model>> model;
+    std::atomic<Command> command{Command::None};
+    // Set when the list has to be rebuilt because the search changed.
+    // Whether the scan hit a fault and must not run again.
+    bool faulted_{};
+    std::atomic_bool publishRequested{false};
+    // The names of the areas, by the scene they belong to. They tell the
+    // maps apart, which the bare numbers of the world ids do not.
+    std::map<std::int32_t, std::string> areaNames_;
+    // The name of the map the player is in.
+    std::string worldName_;
+    std::atomic_bool areaTeleportRequested{false};
+
     std::atomic<std::shared_ptr<const CaptureCandidate>> captureRequest;
     std::atomic<std::shared_ptr<const CaptureView>> captureView;
     std::atomic<std::shared_ptr<const CaptureInventory>> captureInventory;
     std::atomic<std::shared_ptr<const AoiDiagnostics>> aoiDiagnostics;
-    std::atomic<Command> command{Command::None};
     std::atomic_bool clearMapRequested{false};
     std::atomic_bool saveRequested{false};
-    CabbirdGenerationHandleV1 scanHotkey{};
     std::uint32_t captureTarget{};
-    CabbirdInputSnapshotV1 captureInput{sizeof(CabbirdInputSnapshotV1)};
-    bool hotkeyError{};
     bool filtersOpen{true};
     std::string captureScript_;
     bool captureScriptReady_{};
@@ -1469,22 +1778,22 @@ struct Context {
     Clock::time_point captureNextPoll_{};
     Clock::time_point captureSettlementDeadline_{};
     Clock::time_point aoiNextProbe_{};
-    // Set when the list has to be rebuilt because the search changed.
-    // Whether the scan hit a fault and must not run again.
-    bool faulted_{};
-    const char* scanStage_{"idle"};
-    std::atomic_bool publishRequested{false};
-    // The names of the areas, by the scene they belong to. They tell the
-    // maps apart, which the bare numbers of the world ids do not.
-    std::map<std::int32_t, std::string> areaNames_;
-    // The name of the map the player is in.
-    std::string worldName_;
     std::atomic<std::shared_ptr<const Target>> manualRequest;
     std::shared_ptr<const Target> manualArrivalTarget_;
-    std::atomic_bool areaTeleportRequested{false};
     std::atomic<std::array<double, 3>> areaTeleport{{0.0, 0.0, 0.0}};
-    std::atomic_bool exportRequested{false};
     CabbirdGenerationHandleV1 window{};
+    // The key that starts a scan. It is bound by the host, so it stays bound
+    // while the window is closed and the player is in the game.
+    CabbirdGenerationHandleV1 scanHotkey{};
+    // The window is waiting for the player to press the key that starts a
+    // scan. The keys that were down when the capture began are remembered, so
+    // the key that was held down to click the button is not taken for it.
+    bool capturingScanKey{};
+    CabbirdInputSnapshotV1 captureInput{};
+    bool hotkeyError{};
+    bool captureNoticeLogged{};
+    // The capture is cancelled once per attempt, so the reason is written
+    // down once and not on every frame.
     Catalog catalog;
     std::array<const Method*, static_cast<std::size_t>(Call::Count)> methods_{};
     Field *mapField_{}, *localField_{}, *serverField_{}, *syncField_{}, *bornPositionField_{};
@@ -1498,6 +1807,14 @@ struct Context {
     // they would never become known and they would keep the coverage from
     // ever reaching a hundred percent.
     bool IsPetKind(std::int32_t type) const {
+        const auto name = kindNameFor(type);
+        return name == "FixedEnemies" || name == "RandomEnemies" || name == "ChestEnemies" ||
+            name == "Npc" || name == "NpcKiBo";
+    }
+
+    // The kinds the server tracks one by one. Only these can ever become
+    // known, for the server says nothing about the rest.
+    bool IsTrackedKind(std::int32_t type) const {
         const auto name = kindNameFor(type);
         return name == "FixedEnemies" || name == "RandomEnemies" || name == "ChestEnemies";
     }
@@ -1518,17 +1835,86 @@ struct Context {
     Phase phase_{Phase::Stopped};
     std::uint32_t entities_{};
     std::uint32_t tick_{}, stalls_{};
+    // The filter the player has just asked for. The list of a column is
+    // opened after the table, for a popup belongs to the window and the table
+    // has an id of its own.
+    std::string filterWanted_;
+    // When the codex of the game was read the last time. The count of the
+    // catches follows the game, and the game is asked now and then.
+    Clock::time_point lastCatalogRead_{};
     std::uint32_t remoteGroups_{}, remoteRareGroups_{}, storePets_{}, mapIdCount_{}, probeMaps_{};
+    // How many rare pets the server has told about, and how often the nodes
+    // have been read.
+    std::uint32_t storeListCount_{}, specialReads_{};
+    // The pets the walk over the map has found. They are counted apart, for
+    // the same pet is seen again from the next place.
+    std::set<std::int32_t> sweepPets_;
+    // The rare ones the walk has found. They are counted apart, for the
+    // same one is seen again from the next place.
+    std::set<std::int32_t> sweepRareIds_;
+    // The state of every object the server has told about. A row that comes
+    // from the table of the groups does not know whether the pet of it was
+    // caught, and this is where it learns it.
+    std::map<std::pair<std::int32_t, std::int32_t>, std::string> objectCompletion_;
+    // The nearest pet of every kind that is alive around the player. The
+    // rows of the map show the place of the group, and the pets of a group
+    // stand around it: when the player stands near a group, the place of the
+    // pet is known, and the row is corrected with it.
+    std::map<std::int32_t, AliveCreature> nearestByPet_;
+    // The groups whose rare member is gone. The group says itself which of
+    // its members is the rare one, and when that member is not among the
+    // units it has, the rare pet of it was caught.
+    // The groups whose rare pet was caught: the group says which of its
+    // members is the rare one, and that member is not there any more.
+    // The key carries the map.
+    std::set<std::pair<std::int32_t, std::int32_t>> caughtGroupIds_;
+    // The members of every group the walk has reached. The group says where
+    // each of its members stands, so this is the truth about the group, and
+    // the tables of the map are only what the group would hold.
+    //
+    // It is kept when the walk is over, for the walk is what reaches the
+    // groups that are far away.
+    //
+    // The key is the id of the group, and the mark of it is kept beside it:
+    // the game tells about the same group under different ids, and the mark
+    // is what says that it is the same one. The group is then held once.
+    //
+    // The key of it carries the map as well: the same number stands for a
+    // different group on another map, and the two are both of them.
+    std::map<std::pair<std::int32_t, std::int32_t>, std::vector<GroupMember>> groupMembers_;
+    // The mark of every group that is held. The key carries the map too.
+    std::map<std::pair<std::int32_t, std::string>, std::pair<std::int32_t, std::int32_t>> groupMarks_;
+    // The coarse mark of every group that is held: the kinds of its members
+    // and where it stands.
+    std::map<std::pair<std::int32_t, std::string>, std::pair<std::int32_t, std::int32_t>> coarseMarks_;
+    // What every group says about its rare member. The key carries the map.
+    std::map<std::pair<std::int32_t, std::int32_t>, GroupRare> groupRares_;
+    // The groups the game says are created around the player, and the place
+    // the player stands. A group that is near the player and is not among
+    // them is a group the game has taken away, and the only thing that takes
+    // a pet away is the player.
+    std::set<std::int32_t> liveGroupIds_{};
+    double playerPosition_[3]{};
+    bool playerKnown_{};
+    // The count of the creatures the last reading found, and how long it has
+    // not changed.
+    std::uint32_t sweepAliveLast_{}, sweepAliveStable_{};
     std::vector<std::string> probe_;
-    Json probeJson = Json::object();
     // The whole-map pet walk.
     std::vector<std::size_t> wholeMapKinds_;
     std::vector<std::int32_t> wholeMapIds_;
     std::set<std::int32_t> wholeMapIdsSet_;
     std::uint32_t wholeMapIdCount_{};
     std::size_t wholeMapKindIndex_{}, wholeMapIndex_{};
-    bool wholeMapGathering_{true}, wholeMapDone_{}, liveMembersLoaded_{};
+    bool wholeMapGathering_{true}, wholeMapDone_{};
+    // How often the map was not ready in a row.  The scan waits for it, for
+    // the player may be travelling to another part of it.
+    std::uint32_t mapStalls_{};
     bool entitiesScanned_{}, specialScanned_{};
+    // The groups of the server's cache that are already in the list.
+    std::set<std::int32_t> remoteListed_;
+    // The server's cache of the objects is to be read again.
+    bool remoteWanted_{};
     // The pet that is to be brought to the player, named rather than pointed
     // at: a managed object does not survive between the frames, so the pet is
     // looked up again when the time comes.
@@ -1537,20 +1923,29 @@ struct Context {
     std::uint32_t noNameCount_{};
     std::uint32_t wholeMapScanned_{}, wholeMapWithServer_{}, wholeMapNoServer_{}, wholeMapNoSync_{},
         wholeMapWithSpecial_{}, wholeMapRare_{}, wholeMapHaveSpecial_{}, wholeMapWithResults_{},
+    wholeMapRollRare_{},
         wholeMapCompleted_{}, wholeMapIncomplete_{}, wholeMapInactive_{}, wholeMapActive_{};
+    // The types of the rolls that are rows of the table of the groups, and
+    // the ones that are not.
+    std::uint32_t wholeMapRollTypes_{}, wholeMapRollTypesUnknown_{}, wholeMapRollAsked_{};
     std::map<std::int32_t, std::uint32_t> wholeMapStates_;
     std::map<std::string, std::uint32_t> wholeMapSyncClasses_;
     std::map<std::int32_t, std::uint32_t> wholeMapResultValues_;
+    // The keys of the rolls, for a key says which member of the group the
+    // roll was about.
+    std::map<std::uint32_t, std::uint32_t> wholeMapResultKeys_;
     std::map<std::int32_t, MapNode> nodes_;
     std::set<std::int32_t> appearanceSeen_;
     std::set<std::int32_t> rareSeen_;
     // The objects the server has marked as taken.
+    std::set<std::int32_t> takenIds_;
     bool petStoreProbed_{};
+    // The store of the pets the player owns, and the store of the rare pets
+    // on the map. They do not change while the game runs.
+    Object* petStore_{};
+    Object* mapStore_{};
     // Every caught pet id and the feature it carries.
     std::set<std::int32_t> caughtConfigIds_;
-    std::map<std::int32_t, std::pair<std::uint32_t, std::uint32_t>> petProgress_;
-    Clock::time_point nextPetProgress_{};
-    Clock::time_point nextPetProgressRequest_{};
     std::map<std::int32_t, std::uint32_t> caughtFeatures_;
     // How many caught pets carry each feature.
     std::map<std::uint32_t, std::uint32_t> featureCounts_;
@@ -1559,6 +1954,13 @@ struct Context {
     Json caughtRareList_ = Json::array();
     // The rarity flags of every caught pet, by the pet's id.
     std::map<std::int32_t, CaughtRarity> caughtRarityFlags_;
+    // What the codex of the game says about every kind of pet: the level it
+    // has reached and the experience it has. This is the count of the
+    // catches, said by the game itself.
+    std::map<std::int32_t, std::pair<std::int32_t, std::int32_t>> catalogInfo_;
+    // How many times a kind of pet may be reported to the codex. That is
+    // the number the game counts the rewards by.
+    std::map<std::int32_t, std::int32_t> petReportTimes_;
     std::set<std::int32_t> mapTargetsSeen_;
     // Every pet the server has ever told us about, kept across scans: the
     // server sends an area's objects only once, so the list of the whole map
@@ -1566,21 +1968,96 @@ struct Context {
     // The pets the server has told us about. The key carries the map as well
     // as the object: the same object id stands for a different pet on another
     // map, and one must not overwrite the other.
-    std::map<MemberKey, Target> known_;
+    std::map<std::pair<std::int32_t, std::int32_t>, Target> known_;
+    std::vector<Target> legacyMembers_;
     // How many of the known pets the server has marked as taken.
     std::uint32_t rareGone_{};
     std::vector<Target> nodeTargets_;
+    // The rare pets that are alive right now. The map's nodes only carry the
+    // place where a pet may be born, so the pet in front of the player is only
+    // known to the game itself.
+    std::vector<Target> liveTargets_;
+    // The rare pets of the enemy groups of the map. The groups are known the
+    // whole time, and the game keeps the rare appearance of a group in its
+    // own tables.
+    std::vector<Target> groupTargets_;
+    std::uint32_t groupRareCount_{};
+    // How far the live groups stand from the player, and how they are spread.
+    std::uint32_t groupDistances_{};
+    double groupFarthest_{};
+    double groupNearest_{};
+    double groupDistanceSum_{};
+    std::map<std::int32_t, std::uint32_t> groupDistanceSteps_;
+    // How many objects were asked for their server state, how many had one,
+    // and how many of them held a rare member.
+    std::uint32_t serverAsked_{};
+    std::uint32_t serverHit_{};
+    std::uint32_t serverRare_{};
+    // The groups the server says hold nothing at all. They are not groups
+    // of pets, and a row of one of them sends the player to an empty place.
+    std::uint32_t emptyGroups_{};
+    // The groups the walk has come to. A group it came to and found no
+    // member in holds no pet, and a row of it sends the player to an empty
+    // place.
+    //
+    // The answer is about one day only: the rare pets are new every day, so
+    // a group that holds nothing today may hold one tomorrow.
+    // The groups the walk has come to. The key carries the map.
+    std::set<std::pair<std::int32_t, std::int32_t>> visitedGroups_;
+    // The map that came with the plugin: the places of the pets of every
+    // map. It is the base of the record, and the walk of the map adds to it.
+    bool mapDataLoaded_{};
+    // The directory the plugin is in. The host only answers it while the
+    // plugin loads, so it is kept.
+    std::string pluginDirectory_;
+    std::map<std::pair<std::int32_t, std::int32_t>, std::vector<MapMemberPoint>> liveMembers_;
+    // The groups the map of the plugin holds.
+    std::uint32_t mapDataGroups_{};
+    // The objects whose pet is gone although the object still stands on the
+    // map: a group whose rare member is gone, and a creature that was caught.
+    // The only thing that takes a pet away is the player, so a place that was
+    // read once is remembered for good. The key carries the map.
+    std::set<std::pair<std::int32_t, std::int32_t>> goneGroups_;
+    // The day the record of the walk was made.
+    std::string cacheDay_;
+    // The walk is asked to forget everything it has read, so that the map
+    // can be read again from the beginning.
+    std::atomic_bool clearMap_{};
+    // The living pets and the enemy groups are read once per scan, because
+    // they change while the player walks around.
+    bool liveScanned_{};
+    CabbirdIl2CppGCHandleV1 liveScan_{};
+    std::int32_t liveScanWorld_{};
+    // The manager of the map, which answers where an object of the map stands.
+    Object* mapManager_{};
+    // How many enemy groups the game knows, and how many of them hold a rare
+    // pet.
+    std::uint32_t liveCount_{};
+    std::uint32_t liveRareCount_{};
     std::map<std::int32_t, Vector3> positionCache_;
-    std::map<GroupKey, std::vector<MapMemberPoint>> mapData_;
-    std::map<GroupKey, std::vector<MapMemberPoint>> liveMembers_;
-    std::uint32_t mapDataGroups_{}, mapDataWithPets_{}, mapDataEmpty_{};
-    std::string mapDataDate_;
     // The object type of every object of the map, by its id.
     std::map<std::int32_t, std::int32_t> objectKind_;
     // Every pet object the map has revealed. The map streams in, so this grows
     // while the player moves and the count is only meaningful accumulated.
     std::set<std::int32_t> petIds_;
     std::uint32_t petTotal_{}, petKnown_{};
+    // The kinds the server tracks one by one, and the ones it has told about.
+    std::uint32_t trackedTotal_{}, trackedKnown_{};
+    // The groups the walk has come to and found no pet in.
+    std::uint32_t trackedEmpty_{};
+    // How far the game shows the enemies around the player, in metres.
+    std::int32_t aoiRange_{};
+    // The whole area of interest, and the distance at which an enemy is not
+    // drawn at all.  The one above is the distance at which an enemy is still
+    // drawn in full.
+    std::int32_t aoiVisibleRange_{};
+    std::int32_t aoiInvisibleDist_{};
+    // How many objects the table of the map could place, and how many it
+    // could not.
+    std::uint32_t tablePositions_{}, tableMisses_{};
+    // The side of a piece of the map. It is about as wide as the piece the
+    // game shows around the player at once.
+    double cellSize_{50.0};
     // The index of the kind an object belongs to, or -1.
     std::int32_t kindIndexOf(std::int32_t objectId) const {
         const auto found = objectKind_.find(objectId);
@@ -1593,29 +2070,130 @@ struct Context {
     std::vector<AreaRow> cells_;
     Sweep sweep_{Sweep::Idle};
     std::vector<SweepPoint> sweepPoints_;
+    // The places of the map the game itself offers for travelling. They are
+    // better landing spots than the middle of an area, because the game
+    // guarantees that they can be reached.
+    std::vector<std::array<double, 3>> sweepPlaces_;
+    std::string sweepFailure;
+    // The place the player stood when the sweep began, so the player can be
+    // put back when it is over.
+    std::array<double, 3> sweepOrigin_{};
+    bool sweepHasOrigin_{};
+    std::int32_t sweepWorldId_{};
+    std::uint64_t sweepOriginEntityId_{};
+    std::uint64_t sweepOriginGeneration_{};
+    std::atomic_bool sweepStartRequested_{};
+    // The walk is after the groups the map has not been read at yet.
+    std::atomic_bool sweepMissingRequested_{};
+    // Whether the walk is after the groups the map has not been read at
+    // yet. The whole map is walked over otherwise.
+    bool sweepMissing_{};
+    std::atomic_bool sweepGoBack_{};
         // How often every area was visited: an area that is still not covered
     // after a visit gets a second chance.
     std::map<std::int64_t, std::uint32_t> sweepVisits_;
+    // The walk of a step of the sweep does not walk the map again.
+    bool sweepStep_{};
     std::size_t sweepIndex_{};
     std::uint32_t sweepWait_{};
+    // Whether the game has been told to write its messages into its log.
+    // Whether the game is loading a new area. The game says it itself: the
+    // flow of the transfer runs while the new area is loaded, and the groups
+    // of that area are not there before it is over.
+    bool loading_{};
+    // The groups that did not say what they hold, over the whole walk.
+    std::uint32_t sweepSilent_{};
+    // The extra wait for them, at this place.
+    std::uint32_t sweepSilentWait_{};
     std::uint32_t sweepLastKnown_{}, sweepIdle_{};
-    bool sweepMissingOnly_{true};
-    bool sweepOriginValid_{};
-    bool sweepReturnPending_{};
-    std::uint64_t sweepOriginGeneration_{};
-    std::int32_t sweepWorldId_{};
-    double sweepOrigin_[3]{};
+    // The groups of the map, and the places they are walked to.
+    std::vector<SweepGroup> sweepGroups_;
+    // The groups that have answered, and the ones that are still waiting.
+    std::map<std::int32_t, bool> sweepRolled_;
+    // The groups the server has rolled the rarity of. The server does it only
+    // when the player stands near the group, so this is what says whether a
+    // walk has reached what it was after.
+    std::map<std::int32_t, bool> wholeMapRolled_;
+    // How long the current place has been waited for, and how many groups of
+    // it are still waiting.
+    std::uint32_t sweepWaited_{};
+    std::uint32_t sweepPending_{};
+    // How many groups have answered, and how many places had groups that did
+    // not answer in time.
+    std::uint32_t sweepRolledCount_{}, sweepUnanswered_{};
     std::map<std::int32_t, std::string> enemyNames_;
+    // The rarity of the kind of pet, by the pet's id. It says how rare the
+    // kind is in the game, so a pet of a rare kind is worth walking to even
+    // when the individual itself is an ordinary one.
+    std::map<std::int32_t, std::int32_t> petRare_;
+    // The roll of the server for a group: the rarity it says and the species
+    // of the member that has it.
+    struct Roll {
+        std::int32_t type{};
+        std::int32_t rarity{};
+    };
+    std::map<std::int32_t, Roll> wholeMapRolls_;
+    // What the roll of the server says about the groups it has rolled.
+    Json rollDetail_ = Json::array();
+    // The places that hold nothing, though the tables say there is a rare pet
+    // there.
+    std::vector<VoidPlace> voidPlaces_;
+    // The creatures that are alive around the player.
+    std::map<std::pair<std::int32_t, std::int32_t>, std::set<std::int32_t>> visibleMembers_;
+    std::vector<AliveCreature> alive_;
+    std::vector<AliveCreature> alivePending_;
+    CabbirdIl2CppGCHandleV1 aliveScan_{};
+    std::int32_t aliveScanIndex_{}, aliveScanCount_{}, aliveScanWorld_{};
+    std::uint64_t aliveScanPlayer_{};
+    std::array<double, 3> aliveScanOrigin_{};
+    // The rare pets that are alive right now. They are the ones the player
+    // can walk to at once, and the game says of each of them what it is.
+    std::vector<Target> aliveTargets_;
+    // Whether the game has the creatures around the player now. The creatures
+    // of the area the player stands in are all of them there, whatever their
+    // rarity: the server sends the area, and the game keeps the ones it has.
+    // So a place of the map that has no creature now has none, and the pet of
+    // it was caught or killed.
+    bool aliveRead_{};
+    // When the creatures around the player were read the last time. The game
+    // holds a few hundred of them and every one of them costs a few reads, so
+    // they are read on an interval and not on every frame of the scan.
+    Clock::time_point lastAliveRead_{};
+    // The last line that was said about them, so that the log does not fill
+    // with the same line sixty times a second.
+    std::string aliveSummary_;
+    // The rare pets that were found while they were alive. They are kept, for
+    // the walk goes on and the ones that were found are still worth having.
+    // The rare pets that were found while the player walks over the map.
+    //
+    // The key is the kind of the pet and the rarity of it, and not the id of
+    // the creature: the game gives a creature another id every time the
+    // area is loaded, so the same pet would be held once for every id it
+    // was told about.
+    std::map<std::tuple<std::int32_t, std::int32_t, std::int32_t>, Target> liveFound_;
+    std::uint32_t aliveTotal_{}, aliveRare_{}, aliveCount_{}, aliveCatchable_{};
+    // How far the game keeps the creatures around the player.
+    double aliveMaxDistance_{};
+    // How far the game keeps the pets around the player.
+    double alivePetDistance_{};
+    // The pets within fifty, a hundred and two hundred metres.
+    std::uint32_t alivePetsNear20_{}, alivePetsNear35_{}, alivePetsNear50_{}, alivePetsUnder100_{};
     std::map<std::int32_t, std::vector<std::int32_t>> groupEnemies_;
     std::map<std::int32_t, std::int32_t> enemyBasePet_;
     // The enemy that stands on a unit, by the unit's id.
     std::map<std::int32_t, std::int32_t> enemyUnit_;
     // The enemy an enemy pack stands for.
     std::map<std::int32_t, std::int32_t> enemyPackEnemy_;
-    std::map<std::int32_t, std::int32_t> enemyPackCatchType_;
-    std::set<MemberKey> uncatchableMembers_;
-    std::set<GroupKey> taskGroups_;
     std::map<std::int32_t, std::string> petNames_;
+    // The number of the pet in the codex of the game, the "星临图志".
+    // It is the number the player sees there, and it is the one the list is
+    // sorted by.
+    std::map<std::int32_t, std::int32_t> petIconography_;
+    // The rarity of the kind of pet, for the rare kinds.
+    // The weights of the rare forms of each kind of pet, by the form.
+    std::map<std::int32_t, std::map<std::int32_t, std::int32_t>> petSpecialWeight_;
+    // The categories the game keeps its collectibles in, by their id.
+    std::map<std::int32_t, std::string> collectingTypes_;
     bool tablesReady_{};
     bool knownLoaded_{}, areasDone_{};
     bool recheckPending_{};
@@ -1627,258 +2205,17 @@ struct Context {
     std::uint32_t recheckWait_{};
     std::vector<std::string> wholeMapIdKinds_;
     std::string kindName_;
-    std::vector<Object*> nodeLists_;    Json rareDetail_ = Json::array();
+    std::vector<Object*> nodeLists_;
+    Json rareDetail_ = Json::array();
     std::uint32_t appearanceNodes_{};
     bool nodesReady_{};
-    bool exportPending_{};
     std::string detail_;
 };
-
-void ReadPetProgress(const Context& c, Target& target) {
-    const auto found = c.petProgress_.find(target.petId);
-    if (found == c.petProgress_.end()) return;
-    std::tie(target.caughtCount, target.caughtLimit) = found->second;
-}
-
-template <class Fn>
-bool ForEachObjectDictionary(const Runtime& runtime, Object* dictionary, Fn&& visit);
-
-Object* FindPetStore(const Runtime& runtime) {
-    const auto& api = runtime.Functions();
-    auto* managerClass = runtime.FindClassAnyImage("Lens.Gameplay.UI", "StoreManager");
-    if (!managerClass) return nullptr;
-    Object* manager{};
-    for (const auto* name : {"get_Instance", "get_instance"}) {
-        const auto* getter = runtime.FindMethodBySignature(managerClass, name, {});
-        if (getter && Invoke(runtime, getter, nullptr, nullptr, manager) && manager) break;
+bool IsVoidPlace(const Context& c, double x, double y, double z) {
+    for (const auto& place : c.voidPlaces_) {
+        if (place.Same({x, y, z})) return true;
     }
-    if (!manager) {
-        for (const auto* fieldName : {"m_instance", "s_Instance", "Instance"}) {
-            auto* field = runtime.FindField(managerClass, fieldName);
-            if (!field) continue;
-            api.il2cpp_field_static_get_value(field, &manager);
-            if (manager) break;
-        }
-    }
-    if (!manager) return nullptr;
-    auto* dictField = runtime.FindField(api.il2cpp_object_get_class(manager), "m_typeDict");
-    Object* dictionary{};
-    if (dictField) api.il2cpp_field_get_value(manager, dictField, &dictionary);
-    Object* result{};
-    ForEachObjectDictionary(runtime, dictionary, [&](Object*, Object* store) {
-        if (!store) return true;
-        const auto name = runtime.TypeName(api.il2cpp_class_get_type(api.il2cpp_object_get_class(store)));
-        if (name == "Lens.Gameplay.UI.PetStore") { result = store; return false; }
-        return true;
-    });
-    return result;
-}
-
-void RefreshPetProgress(const Runtime& runtime, Context& c) {
-    const auto now = Clock::now();
-    if (c.nextPetProgress_ != Clock::time_point{} && now < c.nextPetProgress_) return;
-    c.nextPetProgress_ = now + std::chrono::seconds(1);
-    auto* store = FindPetStore(runtime);
-    if (!store) return;
-    const auto* method = Member(runtime, store, "GetPetCatalogInfo", {"System.Int32"},
-        "System.ValueTuple<System.Int32,System.Int32>");
-    if (!method) return;
-    std::set<std::int32_t> ids;
-    for (const auto& entry : c.petNames_) ids.insert(entry.first);
-    for (const auto& entry : c.known_) if (entry.second.petId > 0) ids.insert(entry.second.petId);
-    bool changed = false;
-    for (auto id : ids) {
-        void* args[]{&id};
-        Object* result{};
-        if (!Invoke(runtime, method, store, args, result) || !result) continue;
-        std::int32_t caught{}, limit{};
-        if (!ReadField(runtime, result, "Item1", "System.Int32", caught) ||
-            !ReadField(runtime, result, "Item2", "System.Int32", limit)) continue;
-        const auto found = c.petProgress_.find(id);
-        if (found == c.petProgress_.end() || found->second != std::pair{static_cast<std::uint32_t>(std::max(0, caught)),
-                static_cast<std::uint32_t>(std::max(0, limit))}) changed = true;
-        c.petProgress_[id] = {static_cast<std::uint32_t>(std::max(0, caught)),
-            static_cast<std::uint32_t>(std::max(0, limit))};
-    }
-    if (changed) c.publishRequested.store(true);
-}
-
-bool HasGroup(const Context& c, std::int32_t worldId, std::int32_t objectId) {
-    const auto first = c.known_.lower_bound({worldId, objectId, -1});
-    return first != c.known_.end() && first->second.worldId == worldId && first->second.objectId == objectId;
-}
-
-bool ValidPosition(const Vector3& position) {
-    return std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z);
-}
-
-void UpdateGroupCatchability(Context& c, std::int32_t worldId, std::int32_t objectId, std::int32_t expandId) {
-    const auto group = c.groupEnemies_.find(expandId);
-    if (group == c.groupEnemies_.end()) return;
-    bool allUncatchable = !group->second.empty();
-    for (std::size_t index = 0; index < group->second.size(); ++index) {
-        const auto type = c.enemyPackCatchType_.find(group->second[index]);
-        if (type == c.enemyPackCatchType_.end()) { allUncatchable = false; continue; }
-        // MonsterData.ECatchType: FierceMonster and StoryEnemy are rejected by the game.
-        const MemberKey key{worldId, objectId, static_cast<std::int32_t>(index)};
-        if (type->second == 1 || type->second == 2) {
-            c.uncatchableMembers_.insert(key);
-            c.known_.erase(key);
-        } else {
-            allUncatchable = false;
-            c.uncatchableMembers_.erase(key);
-        }
-    }
-    const MemberKey legacyGroup{worldId, objectId, -1};
-    if (allUncatchable) {
-        c.uncatchableMembers_.insert(legacyGroup);
-        c.known_.erase(legacyGroup);
-    } else {
-        c.uncatchableMembers_.erase(legacyGroup);
-    }
-}
-
-void StoreGroupMembers(Context& c, const Target& group, std::int32_t specialIndex, bool settled,
-    bool hasSync = true, const std::set<std::int32_t>* visibleMembers = nullptr) {
-    const GroupKey key{group.worldId, group.objectId};
-    const auto bundled = c.mapData_.find(key);
-    const auto live = c.liveMembers_.find(key);
-    const bool taskCreated = c.taskGroups_.contains(key);
-    if (taskCreated && (live == c.liveMembers_.end() || live->second.empty())) {
-        std::erase_if(c.known_, [&](const auto& entry) {
-            return entry.second.worldId == group.worldId && entry.second.objectId == group.objectId;
-        });
-        return;
-    }
-    auto members = taskCreated || bundled == c.mapData_.end() ? std::vector<MapMemberPoint>{} : bundled->second;
-    for (auto& member : members) {
-        if (!member.enemyId) continue;
-        const auto pet = c.enemyBasePet_.find(member.enemyId);
-        member.petId = pet != c.enemyBasePet_.end() ? pet->second :
-            c.petNames_.contains(member.enemyId) ? member.enemyId : 0;
-    }
-    Vector3 anchor{
-        static_cast<float>(group.position[0]),
-        static_cast<float>(group.position[1]),
-        static_cast<float>(group.position[2])};
-    const bool hasAnchor = ValidPosition(anchor) &&
-        (anchor.x != 0.0f || anchor.y != 0.0f || anchor.z != 0.0f);
-    if (hasAnchor) {
-        constexpr float kMaxGroupRadiusSquared = 40.0f * 40.0f;
-        for (auto& member : members) {
-            const auto dx = member.position.x - anchor.x;
-            const auto dy = member.position.y - anchor.y;
-            const auto dz = member.position.z - anchor.z;
-            if (dx * dx + dy * dy + dz * dz > kMaxGroupRadiusSquared)
-                member.position = anchor;
-        }
-    }
-    std::set<std::size_t> matched;
-    if (live != c.liveMembers_.end()) {
-        for (const auto& member : live->second) {
-            auto slot = members.size();
-            float best = std::numeric_limits<float>::max();
-            for (std::size_t i = 0; i < members.size(); ++i) {
-                if (matched.contains(i)) continue;
-                if (member.memberIndex >= 0) {
-                    const auto index = members[i].memberIndex >= 0 ? members[i].memberIndex :
-                        static_cast<std::int32_t>(i);
-                    if (member.memberIndex == index) { slot = i; break; }
-                    continue;
-                }
-                if (members[i].petId != member.petId) continue;
-                const auto dx = members[i].position.x - member.position.x;
-                const auto dy = members[i].position.y - member.position.y;
-                const auto dz = members[i].position.z - member.position.z;
-                const auto distance = dx * dx + dy * dy + dz * dz;
-                if (distance <= best) { best = distance; slot = i; }
-            }
-            if (slot == members.size()) members.push_back(member);
-            else members[slot] = member;
-            matched.insert(slot);
-        }
-    }
-
-    // Completed encounters can still report their old rare slot.
-    auto rare = group.specialType ? specialIndex : -1;
-    if (!members.empty() && group.specialType) {
-        const auto reported = std::find_if(members.begin(), members.end(), [&](const MapMemberPoint& member) {
-            return member.specialType == group.specialType && member.specialValue == group.specialValue &&
-                member.colorfulId == group.colorfulId;
-        });
-        if (reported != members.end()) rare = reported->memberIndex >= 0 ? reported->memberIndex :
-            static_cast<std::int32_t>(reported - members.begin());
-    }
-
-    auto old = c.known_.lower_bound({key.first, key.second, -1});
-    while (old != c.known_.end() && old->second.worldId == key.first && old->second.objectId == key.second)
-        old = c.known_.erase(old);
-
-    for (std::size_t i = 0; i < std::max<std::size_t>(1, members.size()); ++i) {
-        if (!members.empty() && members[i].petId <= 0) continue;
-        Target target = group;
-        target.memberIndex = members.empty() ? specialIndex : static_cast<std::int32_t>(i);
-        if (!members.empty()) {
-            const auto& member = members[i];
-            if (member.memberIndex >= 0) target.memberIndex = member.memberIndex;
-            target.petId = member.petId;
-            target.position[0] = member.position.x;
-            target.position[1] = member.position.y;
-            target.position[2] = member.position.z;
-            if (const auto name = c.petNames_.find(target.petId); name != c.petNames_.end())
-                target.petName = name->second;
-            else if (target.petId != group.petId)
-                target.petName.clear();
-            if (!hasSync || target.memberIndex != rare) {
-                target.specialType = hasSync ? 0 : member.specialType;
-                target.specialValue = hasSync ? 0 : member.specialValue;
-                target.colorfulId = hasSync ? 0 : member.colorfulId;
-            }
-        }
-        if (c.uncatchableMembers_.contains({target.worldId, target.objectId, target.memberIndex})) continue;
-        target.rarity = RarityLabel(target.specialType);
-        target.category = target.rarity;
-        const bool nearby = matched.contains(i);
-        target.evidence = nearby ? TargetEvidence::Live : group.evidence;
-        const bool resolved = settled || (visibleMembers && (visibleMembers->empty() ||
-            (target.memberIndex >= 0 && !visibleMembers->contains(target.memberIndex))));
-        target.completion = resolved ? "\u5df2\u5b8c\u6210" :
-            nearby ? "\u91ce\u751f" : group.completion;
-        target.name = target.petName.empty() ? std::string{} : target.petName + "  ";
-        target.name += "obj=" + std::to_string(target.objectId) + " idx=" + std::to_string(target.memberIndex);
-        ReadPetProgress(c, target);
-        c.known_.emplace(MemberKey{target.worldId, target.objectId, target.memberIndex}, std::move(target));
-    }
-}
-
-void StoreLiveGroup(Context& c, std::int32_t objectId, bool settled) {
-    const GroupKey key{c.worldId_, objectId};
-    if (!c.liveMembers_.contains(key) && !c.taskGroups_.contains(key)) return;
-    Target group;
-    group.worldId = c.worldId_;
-    group.objectId = objectId;
-    group.kind = c.kindName_;
-    StoreGroupMembers(c, group, -1, settled, false);
-    ++c.entities_;
-}
-
-void ResolveKnownPets(Context& c) {
-    std::erase_if(c.known_, [&](const auto& entry) { return c.uncatchableMembers_.contains(entry.first); });
-    std::vector<Target> groups;
-    for (auto& [key, target] : c.known_) {
-        const auto pet = c.enemyBasePet_.find(target.petId);
-        if (pet != c.enemyBasePet_.end()) {
-            target.petId = pet->second;
-            if (const auto name = c.petNames_.find(target.petId); name != c.petNames_.end()) {
-                target.petName = name->second;
-                target.name = target.petName + "  obj=" + std::to_string(target.objectId) +
-                    " idx=" + std::to_string(target.memberIndex);
-            }
-        }
-        if (c.tablesReady_ && target.memberIndex < 0) groups.push_back(target);
-    }
-    for (const auto& group : groups)
-        StoreGroupMembers(c, group, group.groupId, group.completion == "\u5df2\u5b8c\u6210");
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1978,6 +2315,7 @@ bool WorldState(const Runtime& runtime, Context& c, Object*& world, Object*& map
         c.detail_ = "MapService.get_IsScenePrepared is false";
         return false;
     }
+    c.mapManager_ = manager;
     api.il2cpp_field_get_value(map, c.localField_, &local);
     if (!local) { c.detail_ = "MapService.m_Local is null"; return false; }
     api.il2cpp_field_get_value(map, c.serverField_, &server);
@@ -2051,7 +2389,9 @@ enum class Walk { Progress, Retry, Fatal };
 template <class Fn>
 bool ForEachIntDictionary(const Runtime& runtime, Object* dictionary, Fn&& visit);
 
-Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapService, Object* mapManager);
+Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapService, Object* server,
+    Object* mapManager);
+Walk ScanRemoteOnly(const Runtime& runtime, Context& c);
 Walk ReadSpecialPetList(const Runtime& runtime, Context& c);
 Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c);
 void BuildNameTables(const Runtime& runtime, Context& c);
@@ -2064,6 +2404,11 @@ std::int32_t ResolveRareEnemy(const Runtime& runtime, Context& c, std::int32_t o
 RarityFlags FlagsOfMapRarity(std::int32_t rarity);
 CaughtRarity RarityOf(const Context& c, std::int32_t petId);
 void ProbePetStores(const Runtime& runtime, Context& c);
+void ReadCaughtPets(const Runtime& runtime, Context& c);
+
+bool ValidPosition(const Vector3& position) {
+    return std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z);
+}
 
 bool ReadLiveMembers(const Runtime& runtime, Context& c, Object* world) {
     constexpr auto groupType = "Lens.Gameplay.Modules.Azur.EnemyGroupUnit";
@@ -2191,16 +2536,24 @@ Walk ScanSpecialPets(const Runtime& runtime, Context& c) {
         c.detail_ = "map not prepared";
         return Walk::Retry;
     }
-    // (1) the server's whole-map object cache: the authoritative roll.
-    const auto remote = ScanRemoteSpecialPets(runtime, c, map, mapManager);
-    if (remote == Walk::Fatal) return remote;
     // (2) the game's own map list of rare wild pets.
+    //
+    // The list is read again on every scan. The server sends it when the rare
+    // pets spawn, and that is long after the first scan, so a list that is
+    // read once is a list that is empty for the rest of the game.
+    const auto before = c.storeListCount_;
     if (ReadSpecialPetList(runtime, c) == Walk::Fatal) {
         c.detail_ = "map store unavailable: " + c.detail_;
     }
     // (2b) the same list as map nodes: names and positions included.
-    if (ReadSpecialPetNodes(runtime, c) == Walk::Fatal) {
-        c.detail_ = "map nodes unavailable: " + c.detail_;
+    //
+    // The nodes are read again when the list has grown, for the nodes are the
+    // ones that carry the name and the place of a rare pet.
+    if (!c.specialScanned_ || c.storeListCount_ != before || (++c.specialReads_ % 30) == 0) {
+        if (ReadSpecialPetNodes(runtime, c) == Walk::Fatal) {
+            c.detail_ = "map nodes unavailable: " + c.detail_;
+        }
+        c.specialScanned_ = true;
     }
     // (3) the map list carries ids, not positions. The map manager knows where
     // an object is created, so the position comes from there.
@@ -2219,6 +2572,41 @@ Walk ScanSpecialPets(const Runtime& runtime, Context& c) {
         }
     }
     return Walk::Progress;
+}
+
+// Walk a dictionary whose keys and values are both numbers.
+//
+// The pair the enumerator hands out is a value with two numbers in it, and it
+// comes in a box. The numbers are read from the data behind the box, at the
+// place they sit in it, because a field of a value cannot be read by its own
+// name here: the offset of a field counts from the head of the object, and
+// the data behind the box has no head.
+template <class Fn>
+bool ReadIntWeights(const Runtime& runtime, Object* dictionary, Fn&& visit) {
+    if (!dictionary) return false;
+    const auto* enumerator = Member(runtime, dictionary, "GetEnumerator", {});
+    if (!enumerator) return false;
+    Object* enumeratorObject{};
+    if (!Invoke(runtime, enumerator, dictionary, nullptr, enumeratorObject) || !enumeratorObject) return false;
+    Root root(runtime, enumeratorObject);
+    const auto* moveNext = Member(runtime, root.get(), "MoveNext", {}, "System.Boolean");
+    const auto* current = Member(runtime, root.get(), "get_Current", {});
+    if (!moveNext || !current) return false;
+    const auto& api = runtime.Functions();
+    for (std::uint32_t guard = 0; guard < 4096; ++guard) {
+        bool more{};
+        if (!StructValue(runtime, moveNext, root.get(), more) || !more) break;
+        Object* pair{};
+        if (!StructInvoke(runtime, current, root.get(), pair) || !pair) break;
+        const auto* storage = api.il2cpp_object_unbox(pair);
+        if (!storage) break;
+        std::int32_t key{};
+        std::int32_t weight{};
+        std::memcpy(&key, storage, sizeof(key));
+        std::memcpy(&weight, static_cast<const char*>(storage) + 4, sizeof(weight));
+        if (!visit(key, weight)) break;
+    }
+    return true;
 }
 
 // Walk a dictionary of int keys and object values.
@@ -2243,16 +2631,18 @@ bool ForEachIntDictionary(const Runtime& runtime, Object* dictionary, Fn&& visit
         auto* keyField = pairClass ? runtime.FindField(pairClass, "key") : nullptr;
         auto* valueField = pairClass ? runtime.FindField(pairClass, "value") : nullptr;
         if (!keyField || !valueField) break;
+        auto* unboxed = reinterpret_cast<Object*>(api.il2cpp_object_unbox(pair));
         std::int32_t key{};
-        api.il2cpp_field_get_value(pair, keyField, &key);
+        api.il2cpp_field_get_value(unboxed, keyField, &key);
         Object* value{};
-        api.il2cpp_field_get_value(pair, valueField, &value);
+        api.il2cpp_field_get_value(unboxed, valueField, &value);
         if (!visit(key, value)) break;
     }
     return true;
 }
 
-Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapService, Object* mapManager) {
+Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapService, Object* server,
+    Object* mapManager) {
     const auto& api = runtime.Functions();
     auto* serviceClass = const_cast<Class*>(api.il2cpp_object_get_class(mapService));
     auto* cacheField = runtime.FindField(serviceClass, "m_RemoteServerDataCache");
@@ -2262,28 +2652,54 @@ Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapServic
     if (!cache) { c.detail_ = "MapService.m_RemoteServerDataCache is null"; return Walk::Fatal; }
 
     std::uint32_t groups = 0, rareGroups = 0;
-    ForEachIntDictionary(runtime, cache, [&](std::int32_t mapId, Object* inner) -> bool {
+    ForEachIntDictionary(runtime, cache, [&](std::int32_t , Object* inner) -> bool {
         if (!inner) return true;
         ForEachIntDictionary(runtime, inner, [&](std::int32_t objectId, Object* serverData) -> bool {
             if (!serverData) return true;
             ++groups;
+            // Whether the group is resolved. The server keeps the state of
+            // every object it has told about, and a group that was resolved
+            // is one whose rare pet was caught.
+            //
+            // The map of the world does not hold it any more: a caught pet
+            // is taken off the map, so the walk over the map never comes to
+            // it. The server's own cache does, and this is where the state of
+            // it is read.
+            {
+                bool done = false;
+                Object* state{};
+                std::int32_t completionId = objectId;
+                void* completionArgs[]{&completionId};
+                const auto* completion = c.methods_[static_cast<std::size_t>(Call::Completion)];
+                if (server && completion &&
+                    Invoke(runtime, completion, server, completionArgs, state) && state) {
+                    const auto* storage = api.il2cpp_object_unbox(state);
+                    if (storage) {
+                        std::int32_t raw{};
+                        std::memcpy(&raw, storage, sizeof(raw));
+                        if (raw == c.completeState_) done = true;
+                    }
+                }
+                if (done) c.takenIds_.insert(objectId);
+            }
             Object* sync{};
             api.il2cpp_field_get_value(serverData, c.syncField_, &sync);
             if (!sync) return true;
             auto* syncClass = const_cast<Class*>(api.il2cpp_object_get_class(sync));
-            const auto* specialTypeMethod = Member(runtime, sync, "get_SpecialType", {}, "System.Int32");
+            const auto* specialTypeMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialType", {});
             if (!specialTypeMethod) return true;
             std::int32_t specialType{};
             if (!Value(runtime, specialTypeMethod, sync, nullptr, specialType) || specialType == 0) return true;
             ++rareGroups;
 
             std::int32_t specialIndex{}, specialValue{}, colorfulId{};
-            const auto* indexMethod = Member(runtime, sync, "get_SpecialIndex", {}, "System.Int32");
-            const auto* valueMethod = Member(runtime, sync, "get_SpecialValue", {}, "System.Int32");
-            const auto* colorfulMethod = Member(runtime, sync, "get_ColorfulId", {}, "System.Int32");
+            const auto* indexMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialIndex", {});
+            const auto* valueMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialValue", {});
+            const auto* colorfulMethod = runtime.FindMethodBySignature(syncClass, "get_ColorfulId", {});
             if (indexMethod) Value(runtime, indexMethod, sync, nullptr, specialIndex);
             if (valueMethod) Value(runtime, valueMethod, sync, nullptr, specialValue);
             if (colorfulMethod) Value(runtime, colorfulMethod, sync, nullptr, colorfulId);
+
 
             // The rare one is the group member at SpecialIndex.
             std::int32_t rareId = 0;
@@ -2301,6 +2717,9 @@ Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapServic
                 }
             }
             if (rareId <= 0) return true;
+            // A group that is already in the list is left alone, for the
+            // cache is read again after every walk.
+            if (!c.remoteListed_.insert(objectId).second) return true;
 
             Vector3 position{};
             bool found{};
@@ -2334,6 +2753,20 @@ Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapServic
     c.remoteGroups_ = groups;
     c.remoteRareGroups_ = rareGroups;
     return Walk::Progress;
+}
+
+// The reading of the server's cache of the objects it has told about.
+//
+// The server sends the objects of a piece of the map when the player arrives
+// there, and they land in this cache. So it is read again after every walk,
+// for that is where the new rolls are.
+Walk ScanRemoteOnly(const Runtime& runtime, Context& c) {
+    Object *world{}, *map{}, *local{}, *server{}, *mapManager{};
+    if (!WorldState(runtime, c, world, map, local, server, mapManager)) {
+        c.detail_ = "map not prepared";
+        return Walk::Retry;
+    }
+    return ScanRemoteSpecialPets(runtime, c, map, server, mapManager);
 }
 
 // Read the special-pet list into the target table. The static chain the game
@@ -2376,6 +2809,7 @@ Walk ReadSpecialPetList(const Runtime& runtime, Context& c) {
     const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"}, "Protocal.Cs.WorldSpecialMonster");
     if (!item) { c.detail_ = "special pet list get_Item unavailable"; return Walk::Fatal; }
     c.storePets_ = count;
+    c.storeListCount_ = static_cast<std::uint32_t>(count);
 
     for (std::int32_t index = 0; index < count; ++index) {
         Object* monster{};
@@ -2406,7 +2840,6 @@ Walk ReadSpecialPetList(const Runtime& runtime, Context& c) {
         target.petId = static_cast<std::int32_t>(petId);
     target.worldId = c.worldId_;
         target.petId = static_cast<std::int32_t>(petId);
-        ReadPetProgress(c, target);
         target.groupId = static_cast<std::int32_t>(groupId);
         target.specialType = static_cast<std::int32_t>(specialType);
         target.rarity = RarityLabel(static_cast<std::int32_t>(specialType));
@@ -2426,6 +2859,10 @@ Walk ReadSpecialPetList(const Runtime& runtime, Context& c) {
 // the localized name and the map position.
 Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
     const auto& api = runtime.Functions();
+    // The nodes are read again, so the ones of the last reading are taken
+    // away first: the list is built from the beginning every time.
+    if (c.entities_ >= c.nodeTargets_.size()) c.entities_ -= static_cast<std::uint32_t>(c.nodeTargets_.size());
+    c.nodeTargets_.clear();
     auto* azurWorld = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
     const auto* getMapMgr = azurWorld ? runtime.FindMethodBySignature(azurWorld, "get_MapMgr", {}) : nullptr;
     Object* manager{};
@@ -2452,16 +2889,16 @@ Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
     // The map store's mark dictionary: its keys are the map ids the game knows.
     Object* mapStore{};
     {
-        auto* azurWorld = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
-        const auto* getMapMgr = azurWorld ? runtime.FindMethodBySignature(azurWorld, "get_MapMgr", {}) : nullptr;
-        Object* manager{};
-        if (getMapMgr && Invoke(runtime, getMapMgr, nullptr, nullptr, manager) && manager) {
-            auto* managerClass = const_cast<Class*>(api.il2cpp_object_get_class(manager));
-            const auto* getStore = runtime.FindMethodBySignature(managerClass, "GetMapStore", {});
-            if (getStore) Invoke(runtime, getStore, manager, nullptr, mapStore);
+        auto* storeWorld = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
+        const auto* getStoreMgr = storeWorld ? runtime.FindMethodBySignature(storeWorld, "get_MapMgr", {}) : nullptr;
+        Object* storeManager{};
+        if (getStoreMgr && Invoke(runtime, getStoreMgr, nullptr, nullptr, storeManager) && storeManager) {
+            auto* storeManagerClass = const_cast<Class*>(api.il2cpp_object_get_class(storeManager));
+            const auto* getStore = runtime.FindMethodBySignature(storeManagerClass, "GetMapStore", {});
+            if (getStore) Invoke(runtime, getStore, storeManager, nullptr, mapStore);
             if (!mapStore) {
-                const auto* getStoreProperty = runtime.FindMethodBySignature(managerClass, "get_mapStore", {});
-                if (getStoreProperty) Invoke(runtime, getStoreProperty, manager, nullptr, mapStore);
+                const auto* getStoreProperty = runtime.FindMethodBySignature(storeManagerClass, "get_mapStore", {});
+                if (getStoreProperty) Invoke(runtime, getStoreProperty, storeManager, nullptr, mapStore);
             }
         }
     }
@@ -2470,7 +2907,6 @@ Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
         auto* markField = runtime.FindField(storeClass, "m_markInfoDic");
         Object* marks{};
         if (markField) api.il2cpp_field_get_value(mapStore, markField, &marks);
-        c.probeJson["mapStoreReachable"] = true;
         if (marks) {
             Json markProbe = Json::object();
             ForEachIntDictionary(runtime, marks, [&](std::int32_t mapId, Object* inner) -> bool {
@@ -2483,7 +2919,6 @@ Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
                 candidates.push_back(mapId);
                 return true;
             });
-            c.probeJson["marks"] = std::move(markProbe);
         }
         // The mythical-pet list and the store's own special list.
         for (const auto* name : {"m_mythicalPets", "m_specialPets", "m_specialPets_sunc", "m_manyKiboAppears"}) {
@@ -2495,10 +2930,8 @@ Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
                 Root listRoot(runtime, list);
                 Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"), listRoot.get(), nullptr, count);
             }
-            c.probeJson[name] = count;
         }
     } else {
-        c.probeJson["mapStoreReachable"] = false;
     }
     // Distinct, and capped: the mark dictionary can hold many maps.
     {
@@ -2610,7 +3043,6 @@ Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
             }
         }
     }
-    c.probeJson["nodes"] = std::move(nodeProbe);
     c.storePets_ = static_cast<std::uint32_t>(total);
     return Walk::Progress;
 }
@@ -2664,12 +3096,12 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
                     std::int32_t count{};
                     Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"),
                         listRoot.get(), nullptr, count);
-                    c.probeJson[std::string("nodeList:") + listName] = count;
                 }
             }
             if (c.nodeLists_.empty()) { c.detail_ = "MapManager.GetMapNodeDic returned null"; return false; }
         }
     }
+
 
     const auto readNodes = [&](Object* list) {
         if (!list) return;
@@ -2756,9 +3188,9 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
         for (auto& entry : c.nodes_) {
             GroupAppearance appearance{};
             auto id = entry.first;
-            void* args[]{&id, &appearance};
+            void* appearanceArgs[]{&id, &appearance};
             bool found{};
-            if (!Value(runtime, getAppearance, nullptr, args, found) || !found) continue;
+            if (!Value(runtime, getAppearance, nullptr, appearanceArgs, found) || !found) continue;
             entry.second.hasAppearance = true;
             entry.second.specialType = appearance.specialType;
             entry.second.specialIndex = appearance.specialIndex;
@@ -2766,11 +3198,8 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
             entry.second.colorful = appearance.colorful;
             ++c.appearanceNodes_;
         }
-        c.probeJson["appearanceNodes"] = c.appearanceNodes_;
     } else {
-        c.probeJson["appearanceNodes"] = -1;
     }
-    c.probeJson["nodeCount"] = c.nodes_.size();
     return true;
 }
 
@@ -2785,7 +3214,6 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
 // The position comes from the server data's own born position, which is where
 // the object sits on the map.
 Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
-    c.scanStage_ = "world state";
     Object *world{}, *map{}, *local{}, *server{}, *manager{};
     if (!WorldState(runtime, c, world, map, local, server, manager)) {
         c.detail_ = "map not prepared";
@@ -2809,52 +3237,25 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             }
             // Another map: the ids that were gathered belong to the old one.
             c.wholeMapIds_.clear();
-            c.wholeMapIdKinds_.clear();
-            c.positionCache_.clear();
-            c.petIds_.clear();
-            c.worldName_.clear();
             c.wholeMapIdsSet_.clear();
             c.wholeMapKinds_.clear();
             c.wholeMapGathering_ = true;
             c.wholeMapDone_ = false;
-            c.liveMembersLoaded_ = false;
             c.wholeMapIndex_ = 0;
             c.wholeMapKindIndex_ = 0;
             c.wholeMapIdCount_ = 0;
             c.wholeMapWithServer_ = 0;
             c.wholeMapRare_ = 0;
+            // The marks of the rolls are of this walk alone.
+            c.wholeMapRolled_.clear();
         }
     }
 
     // The tables that name the pets.
-    c.scanStage_ = "name tables";
     BuildNameTables(runtime, c);
 
     // The player's caught pets, and the game's own rare pet list.
-    c.scanStage_ = "pet stores";
     ProbePetStores(runtime, c);
-    if (!c.liveMembersLoaded_ || !c.wholeMapGathering_) {
-        c.scanStage_ = "live enemy groups";
-        c.liveMembersLoaded_ = ReadLiveMembers(runtime, c, world);
-    }
-    if (c.manualArrivalTarget_ && !c.recheckPending_) {
-        auto target = *std::exchange(c.manualArrivalTarget_, {});
-        const bool nearby = RefreshTargetFromLive(c, target);
-        CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-        CabbirdUnityPlayerWriteResultV1 result{sizeof(result)};
-        const bool havePlayer = c.player && Succeeded(c.player->snapshot(c.player->user, &player));
-        const bool haveResult = c.teleport && c.teleport->state && Succeeded(c.teleport->state(c.teleport->user, &result));
-        if (c.core && c.core->log) {
-            char message[384]{};
-            std::snprintf(message, sizeof(message),
-                "RarityScan teleport arrival: world=%d object=%d member=%d pet=%d live=%d target=%.2f,%.2f,%.2f playerValid=%d player=%.2f,%.2f,%.2f resultValid=%d result=%d applied=%.2f,%.2f,%.2f",
-                target.worldId, target.objectId, target.memberIndex, target.petId, nearby,
-                target.position[0], target.position[1], target.position[2], havePlayer,
-                player.position[0], player.position[1], player.position[2], haveResult, result.result_code,
-                result.applied_position[0], result.applied_position[1], result.applied_position[2]);
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
-        }
-    }
 
     // The enemy-group object types. A pet can also stand in the world as a
     // plain npc, so those kinds are walked too.
@@ -2875,7 +3276,6 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
     // The map's node list, so a rare pet gets its name. The node lists live on
     // the big-map manager, which is a different object from the world map
     // manager that answers the position query.
-    c.scanStage_ = "map nodes";
     std::int32_t worldId{};
     if (Value(runtime, c.methods_[static_cast<std::size_t>(Call::WorldId)], world, nullptr, worldId) && worldId > 0) {
         auto* azurWorld = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
@@ -2885,8 +3285,38 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             BuildNodeIndex(runtime, c, mapMgr, worldId);
     }
 
+    // The map's own answer: every node whose group carries a rare member.
+    // This is the whole-map list the game itself draws on the big map.
+    for (const auto& entry : c.nodes_) {
+        if (!entry.second.hasAppearance || !entry.second.specialType) continue;
+        const auto& node = entry.second;
+        if (c.appearanceSeen_.count(entry.first)) continue;
+        c.appearanceSeen_.insert(entry.first);
+        Target target;
+        target.mapId = static_cast<std::int32_t>(c.targets_.size() + 1);
+        target.objectId = entry.first;
+        target.petId = node.specialIndex;
+    target.worldId = c.worldId_;
+        target.petId = node.specialIndex;
+        target.groupId = node.specialIndex;
+        target.specialType = node.specialType;
+        target.colorfulId = node.colorful;
+        target.specialValue = node.color;
+        target.rarity = RarityLabel(node.specialType);
+        target.category = target.rarity;
+        target.kind = "node";
+        target.name = node.name.empty() ? std::string("") : node.name + "  ";
+        target.name += "node=" + std::to_string(entry.first) + " idx=" + std::to_string(node.specialIndex) +
+            " color=" + std::to_string(node.color) + " colorful=" + std::to_string(node.colorful) +
+            " pos=node";
+        target.position[0] = node.position.x;
+        target.position[1] = node.position.y;
+        target.position[2] = node.position.z;
+        c.nodeTargets_.push_back(std::move(target));
+        ++c.entities_;
+    }
+
     // The object ids of every pet kind, gathered first.
-    c.scanStage_ = "map object ids";
     if (c.wholeMapGathering_) {
         const auto kindIndex = c.wholeMapKindIndex_ < c.wholeMapKinds_.size() ? c.wholeMapKinds_[c.wholeMapKindIndex_] : 0;
         std::int32_t kind = kindIndex < c.kinds_.size() ? c.kinds_[kindIndex] : 0;
@@ -2920,48 +3350,43 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         if (c.wholeMapKindIndex_ >= c.wholeMapKinds_.size()) {
             c.wholeMapGathering_ = false;
             c.wholeMapIndex_ = 0;
-            c.probeJson["wholeMapKinds"] = Json::array();
-            for (const auto index : c.wholeMapKinds_) {
-                if (index < c.kindNames_.size()) c.probeJson["wholeMapKinds"].push_back(c.kindNames_[index]);
-            }
-            c.probeJson["wholeMapIds"] = c.wholeMapIds_.size();
         }
         return Walk::Progress;
     }
 
     // The whole-map walk.
-    c.scanStage_ = "server pet groups";
-    std::uint32_t budget = 1500;
-    while (budget && c.wholeMapIndex_ < c.wholeMapIds_.size()) {
+    //
+    // The counts of the walk are of this walk alone, for they say what the
+    // server has told right now. They are reset when the walk starts over.
+    if (c.wholeMapIndex_ == 0) {
+        c.wholeMapWithServer_ = 0;
+        c.wholeMapNoServer_ = 0;
+        c.wholeMapNoSync_ = 0;
+        c.wholeMapWithSpecial_ = 0;
+        c.wholeMapRare_ = 0;
+        c.wholeMapHaveSpecial_ = 0;
+        c.wholeMapWithResults_ = 0;
+        c.wholeMapRolled_.clear();
+        c.wholeMapResultValues_.clear();
+    }
+    std::uint32_t budget = 24;
+    const auto deadline = Clock::now() + std::chrono::microseconds(1500);
+    while (budget && c.wholeMapIndex_ < c.wholeMapIds_.size() && Clock::now() < deadline) {
         --budget;
         const auto objectId = c.wholeMapIds_[c.wholeMapIndex_++];
+        if (c.core && c.core->log && (c.wholeMapIndex_ % 25 == 0)) {
+            const std::string detail = "RarityScan: walking object " +
+                std::to_string(c.wholeMapIndex_) + " of " + std::to_string(c.wholeMapIds_.size());
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        }
         c.kindName_ = c.wholeMapIndex_ <= c.wholeMapIdKinds_.size() ? c.wholeMapIdKinds_[c.wholeMapIndex_ - 1]
             : std::string("pet");
-        // Task placeholders can outlive their spawned enemies and server records.
-        // Classify before any missing-server or missing-sync fallback.
-        {
-            Object* row{};
-            std::int32_t rowId = objectId;
-            std::int32_t worldId = c.worldId_;
-            void* rowArgs[]{&rowId, &worldId};
-            if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MapRow)], nullptr, rowArgs, row) && row) {
-                Root rowRoot(runtime, row);
-                std::int32_t isStory{};
-                if (StructValue(runtime, Member(runtime, rowRoot.get(), "get_isstory", {}, "System.Int32"),
-                        rowRoot.get(), isStory)) {
-                    const GroupKey key{c.worldId_, objectId};
-                    if (isStory == 1) c.taskGroups_.insert(key);
-                    else c.taskGroups_.erase(key);
-                }
-            }
-        }
         ++c.wholeMapScanned_;
         std::int32_t id = objectId;
         void* serverArgs[]{&id};
         Object* serverData{};
         if (!Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::ServerData)], map, serverArgs, serverData) || !serverData) {
             ++c.wholeMapNoServer_;
-            StoreLiveGroup(c, objectId, false);
             continue;
         }
         ++c.wholeMapWithServer_;
@@ -2969,8 +3394,8 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         // caught, or the encounter is over. Such a group is not on the map any
         // more, so it must not be listed. The accumulated list has to forget
         // it as well: a pet that was caught must disappear from the list.
-        bool settled = false;
         {
+            bool done = false;
             Object* state{};
             std::int32_t completionId = objectId;
             void* completionArgs[]{&completionId};
@@ -2980,11 +3405,11 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                     std::int32_t raw{};
                     std::memcpy(&raw, storage, sizeof(raw));
                     c.wholeMapStates_[raw]++;
-                    if (raw == c.completeState_) { ++c.wholeMapCompleted_; settled = true; }
+                    if (raw == c.completeState_) { ++c.wholeMapCompleted_; done = true; }
                     if (raw == c.incompleteState_) ++c.wholeMapIncomplete_;
                 }
             }
-            if (!settled) {
+            if (!done) {
                 // The object data carries its own flag; it is the one that
                 // turns true the moment the pet is caught.
                 auto* completeField = runtime.FindField(api.il2cpp_object_get_class(serverData), "complete");
@@ -2992,43 +3417,86 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                     !(api.il2cpp_field_get_flags(completeField) & 0x10u)) {
                     bool complete{false};
                     api.il2cpp_field_get_value(serverData, completeField, &complete);
-                    if (complete) { ++c.wholeMapCompleted_; settled = true; }
+                    if (complete) { ++c.wholeMapCompleted_; done = true; }
                 }
             }
-            if (settled) {
-                ++c.rareGone_;
-                auto member = c.known_.lower_bound({c.worldId_, objectId, -1});
-                while (member != c.known_.end() && member->second.worldId == c.worldId_ &&
-                        member->second.objectId == objectId) {
-                    member->second.completion = "\u5df2\u5b8c\u6210";
-                    member->second.evidence = TargetEvidence::Server;
-                    ++member;
+            const auto completionKey = std::make_pair(c.worldId_, objectId);
+            if (done) c.goneGroups_.insert(completionKey);
+            else c.goneGroups_.erase(completionKey);
+            if (done) {
+                // The server says this group is resolved, so it is not on the
+                // map. It is remembered as gone, for the group of the tables
+                // still holds it and would show it as a place to walk to.
+                // The place of the group is remembered, so the rare pets of
+                // this place are not listed again.
+                {
+                    Vector3 place{};
+                    bool found{};
+                    std::int32_t placeId = objectId;
+                    void* placeArgs[]{&placeId, &place};
+                    const auto* positionMethod = c.methods_[static_cast<std::size_t>(Call::Position)];
+                    if (positionMethod && Value(runtime, positionMethod, c.mapManager_, placeArgs, found) &&
+                            found && std::isfinite(place.x) && std::isfinite(place.y) &&
+                            std::isfinite(place.z)) {
+                        const VoidPlace voidPlace{place.x, place.y, place.z};
+                        if (!IsVoidPlace(c, place.x, place.y, place.z))
+                            c.voidPlaces_.push_back(voidPlace);
+                    }
                 }
+                // The pet is gone, but the record of it stays: the list has to
+                // show that a rare pet was here and that it is taken. The
+                // rarity itself is read further down, so the object is kept
+                // and only marked.
+                //
+                // The server's flag is about the group, not about one pet
+                // inside it. Only a rare pet can be gone because of it: an
+                // ordinary pet in a settled group is simply wild, and marking
+                // it as taken would hide it from the list.
+                ++c.rareGone_;
+                const auto known = c.known_.find(std::make_pair(c.worldId_, objectId));
+                if (known != c.known_.end()) {
+                    known->second.completion = c.text.Text("state.caught", "Caught");
+                } else {
+                    c.takenIds_.insert(objectId);
+                }
+            } else {
+                c.takenIds_.erase(objectId);
             }
         }
-        // Inactive server records remain useful as unconfirmed destinations.
-        bool active = false;
+        // A group the server holds as inactive is not in the world either, but
+        // that is also true of every group far from the player, so it is only
+        // counted: the completion state is the one that means "gone".
         {
             auto* activeField = runtime.FindField(api.il2cpp_object_get_class(serverData), "active");
             if (activeField && runtime.TypeName(api.il2cpp_field_get_type(activeField)) == "System.Boolean" &&
                 !(api.il2cpp_field_get_flags(activeField) & 0x10u)) {
+                bool active{true};
                 api.il2cpp_field_get_value(serverData, activeField, &active);
                 if (!active) ++c.wholeMapInactive_; else ++c.wholeMapActive_;
             }
         }
         Object* sync{};
         api.il2cpp_field_get_value(serverData, c.syncField_, &sync);
-        if (!sync) { ++c.wholeMapNoSync_; StoreLiveGroup(c, objectId, settled); continue; }
+        if (!sync) { ++c.wholeMapNoSync_; continue; }
         auto* syncClass = api.il2cpp_object_get_class(sync);
         const auto className = runtime.TypeName(api.il2cpp_class_get_type(syncClass));
         ++c.wholeMapSyncClasses_[className];
 
-        const auto* specialTypeMethod = Member(runtime, sync, "get_SpecialType", {}, "System.Int32");
+        const auto* specialTypeMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialType", {});
         const auto* haveSpecialMethod = runtime.FindMethodBySignature(syncClass, "get_HaveSpecial", {});
         if (haveSpecialMethod) {
             bool haveSpecial{};
             if (Value(runtime, haveSpecialMethod, sync, nullptr, haveSpecial) && haveSpecial) ++c.wholeMapHaveSpecial_;
         }
+        // The roll of the server.
+        //
+        // It is the list of the groups of the random group, and the type of
+        // each of them: the key is the number of the group and the value is
+        // the type. The type is a row of the table of the random appearance
+        // of the world, and that table is what says what the group is. The
+        // rarity is not in the roll itself.
+        std::int32_t rollType = 0, rollGroup = 0;
+        Json rollPairs = Json::array();
         const auto* randomResults = runtime.FindMethodBySignature(syncClass, "get_RandomResults", {});
         if (randomResults) {
             Object* results{};
@@ -3038,7 +3506,11 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                 if (Value(runtime, Member(runtime, resultsRoot.get(), "get_Count", {}, "System.Int32"),
                         resultsRoot.get(), nullptr, count) && count > 0) {
                     ++c.wholeMapWithResults_;
-                    const auto* pair = Member(runtime, resultsRoot.get(), "get_Current", {});
+                    // The group has answered: the server has rolled its rarity.
+                    // The mark is only for a group that really holds a roll,
+                    // for a group that holds none has not answered at all.
+                    c.wholeMapRolled_[objectId] = true;
+
                     const auto* enumerator = Member(runtime, resultsRoot.get(), "GetEnumerator", {});
                     Object* enumeratorObject{};
                     if (enumerator && Invoke(runtime, enumerator, resultsRoot.get(), nullptr, enumeratorObject) &&
@@ -3051,60 +3523,173 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                             if (!StructValue(runtime, moveNext, enumeratorRoot.get(), more) || !more) break;
                             Object* entry{};
                             if (!StructInvoke(runtime, current, enumeratorRoot.get(), entry) || !entry) break;
-                            auto* entryClass = const_cast<Class*>(api.il2cpp_object_get_class(entry));
-                            auto* valueField = runtime.FindField(entryClass, "value");
-                            if (!valueField) continue;
-                            if (runtime.TypeName(api.il2cpp_field_get_type(valueField)) != "System.Int32") continue;
+                            // The entry is a pair of a key and a value. The
+                            // field's place is counted from the head of an
+                            // object, and the box of a value has no head, so
+                            // the pair is read by its own place.
+                            const auto* storage = api.il2cpp_object_unbox(entry);
+                            if (!storage) continue;
+                            std::uint32_t key{};
                             std::int32_t value{};
-                            api.il2cpp_field_get_value(entry, valueField, &value);
+                            std::memcpy(&key, storage, sizeof(key));
+                            std::memcpy(&value, static_cast<const char*>(storage) + sizeof(key),
+                                sizeof(value));
                             ++c.wholeMapResultValues_[value];
+                            ++c.wholeMapResultKeys_[key];
+                            if (!rollType) {
+                                rollType = value;
+                                rollGroup = static_cast<std::int32_t>(key);
+                            }
+                            if (rollPairs.size() < 12) {
+                                rollPairs.push_back({{"group", static_cast<std::int32_t>(key)},
+                                    {"type", value}});
+                            }
                         }
                     }
                 }
             }
         }
-        if (!specialTypeMethod) { StoreLiveGroup(c, objectId, settled); continue; }
+        if (!specialTypeMethod) continue;
         ++c.wholeMapWithSpecial_;
         std::int32_t specialType{};
-        if (!Value(runtime, specialTypeMethod, sync, nullptr, specialType)) { StoreLiveGroup(c, objectId, settled); continue; }
+        if (!Value(runtime, specialTypeMethod, sync, nullptr, specialType)) continue;
+        // The roll names the type of the group, and the type is a row of the
+        // table of the groups of the world. That row says which monsters are
+        // in the group and what the group looks like, so the game is asked
+        // about the type and not about the object.
+        std::int32_t rollAppearance[4]{};
+        std::int32_t rollRarity = 0;
+        bool rollAsked = false;
+        if (rollType > 0) {
+            rollAsked = Value(runtime, c.methods_[static_cast<std::size_t>(Call::GroupAppearance)],
+                nullptr, nullptr, rollAppearance);
+            if (rollAsked) {
+                ++c.wholeMapRollAsked_;
+                rollRarity = rollAppearance[1];
+            }
+            if (c.groupEnemies_.count(rollType)) ++c.wholeMapRollTypes_;
+            else ++c.wholeMapRollTypesUnknown_;
+            if (rollRarity > 0) {
+                ++c.wholeMapRollRare_;
+                c.wholeMapRolls_[objectId] = {rollType, rollRarity};
+            }
+        }
         if (specialType) ++c.wholeMapRare_;
 
         // The rare member of the group.
-        std::int32_t specialIndex{-1}, colorfulId{}, specialValue{};
-        const auto* indexMethod = Member(runtime, sync, "get_SpecialIndex", {}, "System.Int32");
-        const auto* valueMethod = Member(runtime, sync, "get_SpecialValue", {}, "System.Int32");
-        const auto* colorfulMethod = Member(runtime, sync, "get_ColorfulId", {}, "System.Int32");
+        std::int32_t specialIndex{}, colorfulId{}, specialValue{};
+        const auto* indexMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialIndex", {});
+        const auto* valueMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialValue", {});
+        const auto* colorfulMethod = runtime.FindMethodBySignature(syncClass, "get_ColorfulId", {});
         if (indexMethod) Value(runtime, indexMethod, sync, nullptr, specialIndex);
         if (valueMethod) Value(runtime, valueMethod, sync, nullptr, specialValue);
         if (colorfulMethod) Value(runtime, colorfulMethod, sync, nullptr, colorfulId);
-        if (c.settings.netLog && c.core && c.core->log) {
-            char detail[192]{};
-            std::snprintf(detail, sizeof(detail),
-                "RarityScan server map sync: map=%d object=%d type=%d member=%d",
-                c.worldId_, objectId, specialType, specialIndex);
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+
+        const auto groupKey = std::make_pair(c.worldId_, objectId);
+        c.groupRares_[groupKey] = {specialIndex, specialType};
+        Object* visibleList{};
+        if (Invoke(runtime, Member(runtime, sync, "get_VisibleEnemies", {}, kList),
+                sync, nullptr, visibleList) && visibleList) {
+            Root visibleRoot(runtime, visibleList);
+            std::int32_t count{};
+            const auto* item = Member(runtime, visibleRoot.get(), "get_Item", {"System.Int32"}, "System.Int32");
+            bool known = item && Value(runtime, Member(runtime, visibleRoot.get(), "get_Count", {}, "System.Int32"),
+                visibleRoot.get(), nullptr, count) && count >= 0;
+            std::set<std::int32_t> visible;
+            for (std::int32_t index = 0; known && index < count; ++index) {
+                std::int32_t member{};
+                void* args[]{&index};
+                known = Value(runtime, item, visibleRoot.get(), args, member);
+                if (known) visible.insert(member);
+            }
+            if (known) c.visibleMembers_[groupKey] = std::move(visible);
+        }
+
+        // The groups the server has rolled, with what the roll says about
+        // them. It is the only place where the rarity of a group is told.
+        if (rollType > 0 && c.rollDetail_.size() < 40) {
+            Json detail = Json::object();
+            detail["objectId"] = objectId;
+            detail["rollType"] = rollType;
+            detail["rollGroup"] = rollGroup;
+            detail["rollAsked"] = rollAsked;
+            detail["rollRarity"] = rollRarity;
+            detail["rollAppearance"] = {rollAppearance[0], rollAppearance[1], rollAppearance[2],
+                rollAppearance[3]};
+            detail["rollInGroupTable"] = c.groupEnemies_.count(rollType) > 0;
+            detail["pairs"] = std::move(rollPairs);
+            detail["specialIndex"] = specialIndex;
+            detail["specialValue"] = specialValue;
+            detail["colorfulId"] = colorfulId;
+            detail["syncSpecialType"] = specialType;
+            // The members of the group, for the rare one is one of them.
+            Json members = Json::array();
+            {
+                const auto* allMethod = runtime.FindMethodBySignature(syncClass, "get_AllEnemies", {});
+                Object* list{};
+                if (allMethod && Invoke(runtime, allMethod, sync, nullptr, list) && list) {
+                    Root listRoot(runtime, list);
+                    std::int32_t count{};
+                    Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"),
+                        listRoot.get(), nullptr, count);
+                    const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"},
+                        "System.Int32");
+                    if (item) {
+                        for (std::int32_t index = 0; index < count && index < 8; ++index) {
+                            auto member = index;
+                            std::int32_t value{};
+                            void* memberArgs[]{&member};
+                            if (Value(runtime, item, listRoot.get(), memberArgs, value))
+                                members.push_back(value);
+                        }
+                    }
+                }
+            }
+            detail["members"] = std::move(members);
+            c.rollDetail_.push_back(std::move(detail));
         }
 
         // The group members: the visible ones and the whole group.
+        //
+        // The number of the members is kept as well: a group the server
+        // says holds no member at all is not a group of pets, and a row of
+        // it sends the player to a place where no pet stands. A number that
+        // could not be read is not a number of zero.
         std::int32_t memberId = 0;
-        const auto memberAt = [&](const char* listName) -> std::int32_t {
+        std::int32_t allCount = -1;
+        std::int32_t visibleCount = -1;
+        const auto memberAt = [&](const char* listName, std::int32_t& count) -> std::int32_t {
             const auto* allMethod = runtime.FindMethodBySignature(syncClass, listName, {});
             Object* list{};
             if (!allMethod || !Invoke(runtime, allMethod, sync, nullptr, list) || !list) return 0;
             Root listRoot(runtime, list);
-            std::int32_t count{};
-            Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"), listRoot.get(), nullptr, count);
+            std::int32_t read{};
+            Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"), listRoot.get(), nullptr, read);
+            count = read;
             const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"}, "System.Int32");
-            if (!item || count <= 0) return 0;
+            if (!item || read <= 0) return 0;
             auto index = specialIndex;
-            if (index < 0 || index >= count) index = 0;
+            if (index < 0 || index >= read) index = 0;
             std::int32_t member{};
             void* indexArgs[]{&index};
             if (Value(runtime, item, listRoot.get(), indexArgs, member)) return member;
             return 0;
         };
-        memberId = memberAt("get_AllEnemies");
-        if (!memberId) memberId = memberAt("get_VisibleEnemies");
+        memberId = memberAt("get_AllEnemies", allCount);
+        if (!memberId) memberId = memberAt("get_VisibleEnemies", visibleCount);
+        // The server says the group holds nothing at all.
+        if (allCount == 0 && visibleCount == 0) {
+            ++c.emptyGroups_;
+            continue;
+        }
+        // The walk has come to this group and found no member in it: the
+        // group holds no pet. A row of it sends the player to a place where
+        // nothing stands.
+        if (c.visitedGroups_.count(std::make_pair(c.worldId_, objectId)) &&
+            !c.groupMembers_.count(std::make_pair(c.worldId_, objectId))) {
+            ++c.emptyGroups_;
+            continue;
+        }
         if (!memberId) {
             // Record what the lists hold, so an empty list is visible in the
             // dump instead of being indistinguishable from a failed read.
@@ -3126,7 +3711,6 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                         sample += std::to_string(value) + ",";
                 }
             }
-            c.probeJson["rareGroups"] = sample;
         }
 
         // The position. The server data's born position is only set for the
@@ -3140,13 +3724,52 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             positionSource = "born";
         } else {
             position = Vector3{};
-            // The static map table knows where the object stands; this is the
-            // spot the big map draws its icon on.
-            {
+            // The place the group really stands at. The manager knows it.
+            //
+            // The static map table is only the second choice: it holds the
+            // place the big map draws its icon on, and that is not always the
+            // place the group stands at. A row that says the place of the
+            // icon sends the player to a spot with the wrong monsters on it.
+            for (const auto candidateValue : {memberId, objectId}) {
+                auto candidate = candidateValue;
+                if (!candidate) continue;
+                bool found{};
+                Vector3 spawn{};
+                void* positionArgs[]{&candidate, &spawn};
+                if (Value(runtime, c.methods_[static_cast<std::size_t>(Call::Position)], manager, positionArgs, found) &&
+                    found && std::isfinite(spawn.x) && std::isfinite(spawn.y) && std::isfinite(spawn.z)) {
+                    position = spawn;
+                    positionSource = "spawn";
+                    break;
+                }
+            }
+            if (positionSource.empty()) {
+                // The static map table knows where the object stands; this is
+                // the spot the big map draws its icon on.
+                //
+                // The table holds more than the groups of enemies: it holds
+                // everything that stands on the map. The manager of the
+                // groups knows the groups of enemies and nothing else, so an
+                // object it does not know is not a group of enemies, and a
+                // row of it sends the player to a place where nothing
+                // stands.
+                bool known = false;
+                {
+                    auto candidate = objectId;
+                    bool found{};
+                    Vector3 spawn{};
+                    void* positionArgs[]{&candidate, &spawn};
+                    if (Value(runtime, c.methods_[static_cast<std::size_t>(Call::Position)], manager, positionArgs, found) &&
+                        found && std::isfinite(spawn.x) && std::isfinite(spawn.y) &&
+                        std::isfinite(spawn.z)) {
+                        known = true;
+                    }
+                }
+                if (!known) continue;
                 Object* row{};
                 std::int32_t rowId = objectId;
-                std::int32_t world = c.worldId_;
-                void* rowArgs[]{&rowId, &world};
+                std::int32_t rowWorld = c.worldId_;
+                void* rowArgs[]{&rowId, &rowWorld};
                 if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MapRow)], nullptr, rowArgs, row) && row) {
                     Root rowRoot(runtime, row);
                     Vector3 mapped{};
@@ -3154,21 +3777,6 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                         std::isfinite(mapped.x) && (mapped.x != 0.0 || mapped.y != 0.0 || mapped.z != 0.0)) {
                         position = mapped;
                         positionSource = "table";
-                    }
-                }
-            }
-            if (positionSource.empty()) {
-                for (const auto candidateValue : {memberId, objectId}) {
-                    auto candidate = candidateValue;
-                    if (!candidate) continue;
-                    bool found{};
-                    Vector3 spawn{};
-                    void* positionArgs[]{&candidate, &spawn};
-                    if (Value(runtime, c.methods_[static_cast<std::size_t>(Call::Position)], manager, positionArgs, found) &&
-                        found && std::isfinite(spawn.x) && std::isfinite(spawn.y) && std::isfinite(spawn.z)) {
-                        position = spawn;
-                        positionSource = "spawn";
-                        break;
                     }
                 }
             }
@@ -3223,7 +3831,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             // caught member can be found in the data instead of by guesswork.
             if (sync) {
                 Json syncFields = Json::object();
-                auto* syncClass = api.il2cpp_object_get_class(sync);
+                auto* syncDataClass = api.il2cpp_object_get_class(sync);
                 static const char* const kSyncFields[] = {
                     "SpecialType", "SpecialIndex", "SpecialValue", "ColorfulId", "HaveSpecial",
                     "IsActive", "IsComplete", "IsLocalObjectActive", "Alive", "Dead", "Captured",
@@ -3232,7 +3840,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                     "completeState", "m_Complete", "m_Active", "m_State", "m_Index", "m_Id",
                 };
                 for (const auto* name : kSyncFields) {
-                    auto* field = runtime.FindField(syncClass, name);
+                    auto* field = runtime.FindField(syncDataClass, name);
                     if (!field) continue;
                     const auto typeName = runtime.TypeName(api.il2cpp_field_get_type(field));
                     const auto flags = api.il2cpp_field_get_flags(field);
@@ -3308,6 +3916,20 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         }
         // The name of the pet itself, from the group's configuration.
         if (petName.empty()) petName = PetName(runtime, c, objectId, specialIndex);
+        // The type of the group is a row of the table of the groups, and that
+        // row holds the monsters of the group.
+        if (petName.empty() && rollType > 0) {
+            const auto group = c.groupEnemies_.find(rollType);
+            if (group != c.groupEnemies_.end()) {
+                for (const auto enemy : group->second) {
+                    const auto named = c.enemyNames_.find(enemy);
+                    if (named == c.enemyNames_.end()) continue;
+                    petName = named->second;
+                    break;
+                }
+            }
+        }
+
         // A pet whose name could not be resolved is worth a record: the chain
         // that leads to the name is kept, so the step that fails is visible.
         if (petName.empty() && c.noNameCount_ < 8) {
@@ -3321,65 +3943,117 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             ++c.noNameCount_;
         }
 
+        // The place of this object holds nothing, though the table says there
+        // is a rare pet there. The server says the group of it is resolved.
+        if (IsVoidPlace(c, position.x, position.y, position.z)) continue;
+        // The one place the game fills with a placeholder. Only the star
+        // colour of it is left out.
+        if ((specialType == 4 || specialType == 5) &&
+            IsBlockedPlace(position.x, position.y, position.z)) continue;
         Target target;
+        target.mapId = static_cast<std::int32_t>(c.targets_.size() + 1);
         target.objectId = objectId;
         target.petId = petId ? petId : memberId;
+        target.enemyId = memberId;
         target.groupId = specialIndex;
+        // The map this pet stands in. A pet of another map cannot be walked
+        // to from here: every map has its own coordinates.
         target.worldId = c.worldId_;
         target.pointId = pointId;
         target.specialType = specialType;
         target.specialValue = specialValue;
         target.colorfulId = colorfulId;
-        target.evidence = TargetEvidence::Server;
-        target.completion = active ? "\u672a\u5b8c\u6210" : "\u672a\u77e5";
+        target.rarity = RarityLabel(specialType);
+        target.category = target.rarity;
         target.kind = c.kindName_;
-        target.petName = std::move(petName);
+        target.completion = c.text.Text("state.unknown", "Unknown");
+        target.name = petName.empty() ? std::string("") : petName + "  ";
+        target.petName = petName;
+        target.name += "obj=" + std::to_string(objectId) +
+            " idx=" + std::to_string(specialIndex);
         target.position[0] = position.x;
         target.position[1] = position.y;
         target.position[2] = position.z;
-        const GroupKey key{c.worldId_, objectId};
-        const auto bundled = c.mapData_.find(key);
-        std::set<std::int32_t> visibleMembers;
-        bool visibilityKnown = false;
-        Object* visibleList{};
-        if (Invoke(runtime, Member(runtime, sync, "get_VisibleEnemies", {}, kList),
-                sync, nullptr, visibleList) && visibleList) {
-            Root visibleRoot(runtime, visibleList);
-            std::int32_t count{};
-            const auto* item = Member(runtime, visibleRoot.get(), "get_Item", {"System.Int32"}, "System.Int32");
-            visibilityKnown = item && Value(runtime,
-                Member(runtime, visibleRoot.get(), "get_Count", {}, "System.Int32"),
-                visibleRoot.get(), nullptr, count) && count >= 0;
-            for (std::int32_t index = 0; visibilityKnown && index < count; ++index) {
-                std::int32_t member{};
-                void* args[]{&index};
-                visibilityKnown = Value(runtime, item, visibleRoot.get(), args, member);
-                if (visibilityKnown) visibleMembers.insert(member);
+        // The list accumulates: a scan adds what the server has told us since
+        // the last one and never removes what it told us before.
+        {
+            auto& slot = c.known_[std::make_pair(target.worldId, objectId)];
+            // A rare pet that was caught keeps its state, but everything else
+            // about it is refreshed: the name and the pet id are learned over
+            // time. An ordinary pet never keeps a taken state: the server's
+            // flag is about the group, not about one pet in it.
+            const auto wasTaken = slot.completion == c.text.Text("state.caught", "Caught") && target.specialType != 0;
+            slot = target;
+            // The player's own list is the authority. The same kind of pet can
+            // be caught with different rarities, so the rarity has to match:
+            // a caught ordinary pet says nothing about the star coloured one
+            // standing next to it.
+            if (petId && c.caughtConfigIds_.count(petId)) {
+                const auto caught = RarityOf(c, petId);
+                if (caught.known) {
+                    // The map's numbering and the client's one differ, so both
+                    // are brought to the same three flags before they are
+                    // compared.
+                    const auto want = FlagsOfMapRarity(specialType);
+                    slot.completion = caught.Has(want) ? c.text.Text("state.caught", "Caught")
+                                                  : c.text.Text("state.unknown", "Unknown");
+                } else {
+                    slot.completion = wasTaken ? c.text.Text("state.caught", "Caught")
+                                              : c.text.Text("state.unknown", "Unknown");
+                }
+            } else if (specialType) {
+                // A settled group covers the whole group, so it is only used
+                // for the rare pets, where it means the rare one is gone.
+                // An ordinary pet in a settled group is simply wild.
+                //
+                // A pet that was caught keeps its state: the server only knows
+                // the groups that are near the player, so the flag of a group
+                // of another map says nothing, and the state that was found
+                // before is the one that holds.
+                slot.completion = (wasTaken || c.takenIds_.count(objectId))
+                    ? c.text.Text("state.caught", "Caught")
+                    : c.text.Text("state.unknown", "Unknown");
+            } else {
+                slot.completion = c.text.Text("state.unknown", "Unknown");
             }
         }
-        if (c.taskGroups_.contains(key) || (bundled != c.mapData_.end() && !bundled->second.empty()) || c.liveMembers_.contains(key) ||
-            (!positionSource.empty() && (specialType || petId) && ValidPosition(position)))
-            StoreGroupMembers(c, target, specialIndex, settled, true,
-                visibilityKnown ? &visibleMembers : nullptr);
         ++c.entities_;
     }
     if (c.wholeMapIndex_ >= c.wholeMapIds_.size()) {
         c.wholeMapDone_ = true;
+        // The known pets, split by their rarity. The ordinary ones are the
+        // probe: they show what the server has told about, whatever the
+        // rarity is, so a walk that reaches new ground shows here.
+        std::uint32_t knownRare = 0;
+        std::uint32_t knownOrdinary = 0;
+        for (const auto& entry : c.known_) {
+            if (entry.second.specialType > 0) ++knownRare; else ++knownOrdinary;
+        }
         Json classes = Json::object();
         std::uint32_t shown = 0;
         for (const auto& entry : c.wholeMapSyncClasses_) {
             if (shown++ >= 12) break;
             classes[entry.first] = entry.second;
         }
-        c.probeJson["wholeMap"] = {{"scanned", c.wholeMapScanned_}, {"withServer", c.wholeMapWithServer_},
-            {"noServer", c.wholeMapNoServer_}, {"noSync", c.wholeMapNoSync_},
-            {"withSpecialType", c.wholeMapWithSpecial_}, {"rare", c.wholeMapRare_},
-            {"haveSpecial", c.wholeMapHaveSpecial_}, {"withRandomResults", c.wholeMapWithResults_},
-            {"completed", c.wholeMapCompleted_}, {"incomplete", c.wholeMapIncomplete_},
-            {"inactive", c.wholeMapInactive_}, {"active", c.wholeMapActive_}, {"states", c.wholeMapStates_},
-            {"ids", c.wholeMapIdCount_},
-            {"resultValues", c.wholeMapResultValues_}, {"syncClasses", std::move(classes)}};
-        c.probeJson["wholeMapIds"] = c.wholeMapIds_.size();
+        // The whole of the creatures that are alive, so the picture of them
+        // can be looked at: how many of each kind there are, how far away
+        // they stand, and what the game says of them.
+        {
+            Json sample = Json::array();
+            Json kinds = Json::object();
+            for (const auto& creature : c.alive_) {
+                kinds[creature.dataClass] = kinds.value(creature.dataClass, std::uint32_t{0}) + 1;
+                if (sample.size() >= 400) continue;
+                Json row = Json::object();
+                row["name"] = creature.name;
+                row["dataClass"] = creature.dataClass;
+                row["specialType"] = creature.specialType;
+                row["canCatch"] = creature.canCatch;
+                row["enemyId"] = creature.enemyId;
+                row["distance"] = creature.distance;
+                sample.push_back(std::move(row));
+            }
+        }
     }
     return Walk::Progress;
 }
@@ -3406,10 +4080,11 @@ bool ForEachLongDictionary(const Runtime& runtime, Object* dictionary, Fn&& visi
         auto* keyField = runtime.FindField(pairClass, "key");
         auto* valueField = runtime.FindField(pairClass, "value");
         if (!keyField || !valueField) break;
+        auto* unboxed = reinterpret_cast<Object*>(api.il2cpp_object_unbox(pair));
         std::int64_t key{};
-        api.il2cpp_field_get_value(pair, keyField, &key);
+        api.il2cpp_field_get_value(unboxed, keyField, &key);
         Object* value{};
-        api.il2cpp_field_get_value(pair, valueField, &value);
+        api.il2cpp_field_get_value(unboxed, valueField, &value);
         if (!visit(key, value)) break;
     }
     return true;
@@ -3420,6 +4095,566 @@ bool ForEachLongDictionary(const Runtime& runtime, Object* dictionary, Fn&& visi
 // The names of the areas, by the scene they belong to.
 std::map<std::int32_t, std::string> BuildAreaNames(const Runtime& runtime, Context& c);
 
+// ---------------------------------------------------------------------------
+// The pets that are alive right now
+// ---------------------------------------------------------------------------
+
+// The pets that are alive in the world of the player.
+//
+// The map of the game knows where a pet may be born, and that is not where the
+// pet stands. The pet itself is a unit of the game, and the game knows its
+// rarity and where it stands. So the live pets are read from the units, and
+// the map only tells which of them are worth walking to.
+Walk ScanLivePets(const Runtime& runtime, Context& c) {
+    const auto& api = runtime.Functions();
+    if (c.liveScan_ && c.liveScanWorld_ != c.worldId_) {
+        api.il2cpp_gchandle_free(c.liveScan_);
+        c.liveScan_ = nullptr;
+    }
+    if (!c.liveScan_) {
+        auto* worldClass = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
+        if (!worldClass) { c.detail_ = "AzurWorld unavailable"; return Walk::Fatal; }
+        const auto* getGroups = runtime.FindMethodBySignature(worldClass, "get_EnemyGroupMgr", {});
+        Object* manager{};
+        if (!getGroups || !Invoke(runtime, getGroups, nullptr, nullptr, manager) || !manager)
+            return Walk::Retry;
+        const auto* getAll = Member(runtime, manager, "GetAllCreateEnemyGroupUnits", {});
+        Object* groups{};
+        if (!getAll || !Invoke(runtime, getAll, manager, nullptr, groups) || !groups)
+            return Walk::Retry;
+        Root groupsRoot(runtime, groups);
+        Object* walker{};
+        if (!Invoke(runtime, Member(runtime, groupsRoot.get(), "GetEnumerator", {}),
+            groupsRoot.get(), nullptr, walker) || !walker) return Walk::Retry;
+        c.liveScan_ = api.il2cpp_gchandle_new(walker, false);
+        if (!c.liveScan_) return Walk::Retry;
+        c.liveScanWorld_ = c.worldId_;
+        c.liveCount_ = c.liveRareCount_ = 0;
+        c.liveGroupIds_.clear();
+        c.liveTargets_.clear();
+    }
+    auto* walker = api.il2cpp_gchandle_get_target(c.liveScan_);
+    // The enumerator of a collection is a value, so its methods are called on
+    // the data behind the box and not on the box itself.
+    const auto* moveNext = Member(runtime, walker, "MoveNext", {}, "System.Boolean");
+    const auto* current = Member(runtime, walker, "get_Current", {});
+    if (!moveNext || !current) {
+        c.detail_ = "the enemy groups cannot be walked";
+        api.il2cpp_gchandle_free(c.liveScan_);
+        c.liveScan_ = nullptr;
+        return Walk::Fatal;
+    }
+    auto& groupCount = c.liveCount_;
+    auto& rareCount = c.liveRareCount_;
+    const auto deadline = Clock::now() + std::chrono::microseconds(1500);
+    std::uint32_t budget = 4;
+    bool complete = false;
+    while (budget-- && groupCount < 4096 && Clock::now() < deadline) {
+        ++groupCount;
+        std::int32_t hasNext{};
+        if (!StructValue(runtime, moveNext, walker, hasNext) || !hasNext) {
+            complete = true;
+            break;
+        }
+        Object* group{};
+        if (!StructInvoke(runtime, current, walker, group) || !group) continue;
+        auto* groupClass = api.il2cpp_object_get_class(group);
+        // The id of the group, which is the id the server knows it by. It is
+        // the same id the map of the objects of the world uses.
+        std::int32_t groupObjectId = 0;
+        {
+            const auto* objectIdMethod = runtime.FindMethodBySignature(groupClass, "get_ObjID", {});
+            if (objectIdMethod) Value(runtime, objectIdMethod, group, nullptr, groupObjectId);
+        }
+        // The place the group stands, so the distance to the player can be
+        // told. The game keeps the centre of the group.
+        Vector3 groupCenter{};
+        bool haveCenter = false;
+        {
+            auto* centerField = runtime.FindField(groupClass, "<GroupCenter>k__BackingField");
+            if (centerField) {
+                Vector3 center{};
+                api.il2cpp_field_get_value(group, centerField, &center);
+                if (std::isfinite(center.x) && std::isfinite(center.y) && std::isfinite(center.z)) {
+                    groupCenter = center;
+                    haveCenter = true;
+                }
+                if (std::isfinite(center.x) && std::isfinite(center.y) && std::isfinite(center.z) &&
+                        c.player) {
+                    CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
+                    if (Succeeded(c.player->snapshot(c.player->user, &snapshot))) {
+                        const double dx = center.x - snapshot.position[0];
+                        const double dy = center.y - snapshot.position[1];
+                        const double dz = center.z - snapshot.position[2];
+                        const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        ++c.groupDistances_;
+                        c.groupFarthest_ = std::max(c.groupFarthest_, distance);
+                        c.groupNearest_ = std::min(c.groupNearest_, distance);
+                        c.groupDistanceSum_ += distance;
+                            // The distance is put into a step of ten metres, so
+                            // the spread of the groups is visible.
+                        auto step = static_cast<std::int32_t>(distance / 10.0);
+                        if (step > 40) step = 40;
+                        ++c.groupDistanceSteps_[step];
+                    }
+                }
+            }
+        }
+        // The group says itself which of its members is the rare one, and
+        // how rare it is. That is what tells a rare pet that is still there
+        // from one that was caught: the group keeps the slot, and the unit
+        // of the slot is gone.
+        std::int32_t groupSpecialIndex{};
+        std::int32_t groupSpecialType{};
+        {
+            auto* indexField = runtime.FindField(groupClass, "m_SpecialIndex");
+            auto* typeField = runtime.FindField(groupClass, "m_SpecialTypeParam");
+            if (indexField) api.il2cpp_field_get_value(group, indexField, &groupSpecialIndex);
+            if (typeField) api.il2cpp_field_get_value(group, typeField, &groupSpecialType);
+        }
+        const auto* getUnits = runtime.FindMethodBySignature(groupClass, "GetEnemyUnitList", {});
+            Object* units{};
+            if (!getUnits || !Invoke(runtime, getUnits, group, nullptr, units) || !units) continue;
+            Root unitsRoot(runtime, units);
+        std::int32_t unitCount{};
+        if (!Value(runtime, Member(runtime, unitsRoot.get(), "get_Count", {}, "System.Int32"),
+                unitsRoot.get(), nullptr, unitCount)) continue;
+        const auto* item = Member(runtime, unitsRoot.get(), "get_Item", {"System.Int32"});
+        if (!item) continue;
+        // The rarities the units of the group have right now.
+        std::vector<std::int32_t> unitRarities;
+        unitRarities.reserve(static_cast<std::size_t>(unitCount > 0 ? unitCount : 0));
+        // The members of the group, with the places they stand at.
+        std::vector<GroupMember> members;
+        members.reserve(static_cast<std::size_t>(unitCount > 0 ? unitCount : 0));
+        for (std::int32_t index = 0; index < unitCount; ++index) {
+            const auto unitIndex = index;
+            void* indexArgs[]{&index};
+            // The item of the list is the enemy itself.
+            Object* unit{};
+            if (!Invoke(runtime, item, unitsRoot.get(), indexArgs, unit) || !unit) continue;
+            auto* unitClass = api.il2cpp_object_get_class(unit);
+            // The enemy itself holds the rarity, the place it stands and the
+            // id of its kind. The game puts all three into one record.
+            std::int32_t rarity{};
+            std::int32_t specialValue{};
+            std::int32_t colorfulId{};
+            Vector3 position{};
+            std::int32_t configId{};
+            // The rarity the enemy has NOW is asked of the enemy itself.
+            // The record below only holds the rarity the enemy was CREATED
+            // with, so the two can differ when the server changes the
+            // rarity of a living enemy.
+            const auto* getSpecial = runtime.FindMethodBySignature(unitClass,
+                "get_SpecialTypeParam", {});
+            bool haveRarity = false;
+            if (getSpecial) {
+                std::int32_t value{};
+                if (Value(runtime, getSpecial, unit, nullptr, value)) {
+                    rarity = value;
+                    haveRarity = true;
+                }
+            }
+            constexpr auto createType = "Lens.Gameplay.Modules.BigWorld.EntityManager.CreateMonsterData";
+            const auto* getData = Member(runtime, unit, "GetMonsterCreateData", {}, createType);
+            Object* boxed{};
+            bool read = getData && Invoke(runtime, getData, unit, nullptr, boxed) && boxed;
+            if (read) {
+                Root record(runtime, boxed);
+                std::int32_t created{};
+                read = ReadField(runtime, record.get(), "configID", "System.Int32", configId) &&
+                    ReadField(runtime, record.get(), "position", "UnityEngine.Vector3", position) &&
+                    ReadField(runtime, record.get(), "specialTypeParam", "System.Int32", created) &&
+                    ReadField(runtime, record.get(), "specialColorParam", "System.Int32", specialValue) &&
+                    ReadField(runtime, record.get(), "colorfulId", "System.Int32", colorfulId);
+                if (!haveRarity) rarity = created;
+                Vector3 currentPosition{};
+                if (Value(runtime, Member(runtime, unit, "GetPosition", {}, "UnityEngine.Vector3"),
+                        unit, nullptr, currentPosition) && std::isfinite(currentPosition.x) &&
+                        std::isfinite(currentPosition.y) && std::isfinite(currentPosition.z))
+                    position = currentPosition;
+            }
+            // The rarities of the units of the group, so the rare member can
+            // be looked for among them.
+            unitRarities.push_back(rarity);
+            // Every member of the group is remembered, the ordinary ones
+            // too. The group says where each of them stands, and that is
+            // the truth about the place of the pets.
+            if (read && std::isfinite(position.x) && std::isfinite(position.y) &&
+                std::isfinite(position.z)) {
+                // The list of a group holds the members of other groups now
+                // and then: the game keeps a reference to a member that is
+                // gone, and the place of it is where it stood. A member that
+                // stands far from the centre of the group is not one of it.
+                if (haveCenter) {
+                    const auto dx = position.x - groupCenter.x;
+                    const auto dy = position.y - groupCenter.y;
+                    const auto dz = position.z - groupCenter.z;
+                    if (dx * dx + dy * dy + dz * dz > 40.0 * 40.0) continue;
+                }
+                GroupMember member;
+                member.memberIndex = unitIndex;
+                Value(runtime, Member(runtime, unit, "get_ObjIndex", {}, "System.Int32"),
+                    unit, nullptr, member.memberIndex);
+                member.configId = configId;
+                member.rarity = rarity;
+                member.colorfulId = colorfulId;
+                member.position[0] = position.x;
+                member.position[1] = position.y;
+                member.position[2] = position.z;
+                members.push_back(member);
+            }
+            // Only the rare ones are told. The ordinary ones are read on
+            // every scan, and a line for each of them fills the log with
+            // hundreds of thousands of lines that say nothing.
+            if (c.core && c.core->log && rarity > 0 && unitIndex < 8) {
+                const std::string detail = "RarityScan: a live enemy has the rare type " +
+                    std::to_string(rarity) + (read ? " (read)" : " (not read)") +
+                    ", the enemy is " + std::to_string(configId) +
+                    " value=" + std::to_string(specialValue) +
+                    " colorful=" + std::to_string(colorfulId) +
+                    ", the group is " + std::to_string(groupObjectId) +
+                    " and says the rare one is the slot " + std::to_string(groupSpecialIndex) +
+                    " with the type " + std::to_string(groupSpecialType) +
+                    ", it has " + std::to_string(unitCount) + " units";
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            }
+            if (!read) continue;
+            if (rarity <= 0) continue;
+            ++rareCount;
+            if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
+                continue;
+            Target target;
+            target.mapId = static_cast<std::int32_t>(c.targets_.size() + 1);
+            // The object of the group, which is the id the server knows the
+            // group by. The kind of the pet is kept beside it, for the kind
+            // is not one pet.
+            target.objectId = groupObjectId;
+            target.enemyId = configId;
+            target.groupId = configId;
+            // The map this pet stands in. A row without it cannot be matched
+            // with the row of the same group of the map.
+            target.worldId = c.worldId_;
+            // The group of the pet is one the game has created: the pet of it
+            // is alive.
+            c.liveGroupIds_.insert(groupObjectId);
+            // The pet of the kind, for the name of the pet is what says that
+            // two rows are one pet.
+            {
+                const auto pet = c.enemyBasePet_.find(configId);
+                if (pet != c.enemyBasePet_.end()) target.petId = pet->second;
+            }
+            target.specialType = rarity;
+            target.specialValue = specialValue;
+            target.colorfulId = colorfulId;
+            // The pet of this group is alive: the game has the group among
+            // the ones it has created, and this row is its rare member.
+            //
+            // A rare pet is not in the list of the living creatures of the
+            // game, so this row is the only place where it is said that the
+            // pet is alive.
+            target.completion = c.text.Text("state.alive", "Alive");
+            target.rarity = RarityLabel(rarity);
+            target.category = target.rarity;
+            target.kind = "live";
+            // The name of the pet. A row that says only an id is of no use to
+            // the player: the name is what tells the pets apart.
+            {
+                std::string label;
+                const auto base = c.enemyBasePet_.find(configId);
+                if (base != c.enemyBasePet_.end()) {
+                    target.petId = base->second;
+                    const auto pet = c.petNames_.find(base->second);
+                    if (pet != c.petNames_.end()) label = pet->second;
+                }
+                if (label.empty()) {
+                    const auto enemy = c.enemyNames_.find(configId);
+                    if (enemy != c.enemyNames_.end()) label = enemy->second;
+                }
+                if (!label.empty()) {
+                    target.petName = label;
+                    target.name = label + "  ";
+                }
+            }
+            target.name += "live=" + std::to_string(configId);
+            target.position[0] = position.x;
+            target.position[1] = position.y;
+            target.position[2] = position.z;
+            c.liveTargets_.push_back(std::move(target));
+        }
+        // The group has been come to. What it holds is known now, even when
+        // it holds nothing.
+        if (groupObjectId) c.visitedGroups_.insert(std::make_pair(c.worldId_, groupObjectId));
+        // The members of the group are kept: they are the truth about the
+        // place of the pets of it. The walk reaches the groups that are far
+        // away one after the other, and what it has reached is kept.
+        //
+        // The game tells about the same group under different ids, so the
+        // group is held once: the mark of it says that it is the same one.
+        if (!members.empty()) {
+            // The mark of the group is the mark of the members it holds now.
+            //
+            // It does not carry the members that were caught: the group fills
+            // the place with a new one, and the mark of the group must not
+            // change because of it, for the group is still the same group.
+            const auto mark = std::make_pair(c.worldId_, GroupMark(members));
+            const auto key = std::make_pair(c.worldId_, groupObjectId);
+            // The group the game has told about before.
+            //
+            // The game tells about the same group under different ids, and
+            // the mark of it is what says that it is the same one.
+            auto keyOfGroup = key;
+            const auto held = c.groupMarks_.find(mark);
+            if (held != c.groupMarks_.end()) {
+                keyOfGroup = held->second;
+            } else {
+                // The exact mark of the group is new: a member of it has
+                // spawned or gone. The coarse mark says whether it is the
+                // same group as one that is held.
+                const auto coarse = std::make_pair(c.worldId_, CoarseMark(members));
+                const auto known = c.coarseMarks_.find(coarse);
+                if (known != c.coarseMarks_.end()) keyOfGroup = known->second;
+                // The id of the group is the same as the one it had before:
+                // the group is the same one, and the mark of it is new
+                // because one of its members was caught.
+                const auto same = c.groupMembers_.find(key);
+                if (same != c.groupMembers_.end()) keyOfGroup = key;
+            }
+            // The members the group held before and the ones it holds now.
+            //
+            // Preserve previously observed rare members until the server or
+            // a completed capture confirms their state.
+            const auto previous = c.groupMembers_.find(keyOfGroup);
+            if (previous != c.groupMembers_.end()) {
+                for (const auto& old : previous->second) {
+                    // A member that was caught already is kept as it is.
+                    if (old.caught) {
+                        members.push_back(old);
+                        continue;
+                    }
+                    if (old.rarity <= 0) continue;
+                    bool there = false;
+                    for (const auto& now : members) {
+                        if (now.configId != old.configId) continue;
+                        const auto dx = now.position[0] - old.position[0];
+                        const auto dy = now.position[1] - old.position[1];
+                        const auto dz = now.position[2] - old.position[2];
+                        if (dx * dx + dy * dy + dz * dz <= 9.0) { there = true; break; }
+                    }
+                    if (there) continue;
+                    GroupMember gone = old;
+                    members.push_back(gone);
+                }
+            }
+            // The mark of the group now points at the group it is.
+            c.groupMarks_[mark] = keyOfGroup;
+            c.coarseMarks_[std::make_pair(c.worldId_, CoarseMark(members))] = keyOfGroup;
+            c.groupMembers_[keyOfGroup] = members;
+        }
+        if (groupSpecialType > 0)
+            c.groupRares_.try_emplace(std::make_pair(c.worldId_, groupObjectId), GroupRare{groupSpecialIndex, groupSpecialType});
+    }
+    if (!complete && groupCount < 4096) return Walk::Progress;
+    api.il2cpp_gchandle_free(c.liveScan_);
+    c.liveScan_ = nullptr;
+    c.liveScanned_ = true;
+    {
+        Json steps = Json::array();
+        for (const auto& entry : c.groupDistanceSteps_) {
+            Json row = Json::object();
+            row["from"] = entry.first * 10;
+            row["to"] = entry.first * 10 + 10;
+            row["count"] = entry.second;
+            steps.push_back(std::move(row));
+        }
+    }
+    return Walk::Progress;
+}
+
+// ---------------------------------------------------------------------------
+// The rare pets of every enemy group of the map
+// ---------------------------------------------------------------------------
+
+// The rare pets of every enemy group of the map.
+//
+// The game spawns its enemies around the player and takes them away again
+// when the player walks off, so a list of the living pets only reaches as far
+// as the player can see. The enemy groups of the map are known the whole time,
+// and the game keeps the rare appearance of a group in its own tables, so the
+// rare pets of the whole map can be told from those tables.
+Walk ScanGroupRarePets(const Runtime& runtime, Context& c, Object* local) {
+    const auto& api = runtime.Functions();
+    // The enemy groups of the map, by the kind of enemies they hold.
+    for (const auto* kindName : {"FixedEnemies", "RandomEnemies", "ChestEnemies"}) {
+        std::int32_t kind{};
+        auto* kindClass = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "EWorldObjectType");
+        auto* kindField = kindClass ? runtime.FindField(kindClass, kindName) : nullptr;
+        if (!kindField) continue;
+        // The value of a static field lives in the class itself, so it is
+        // read with the static reader of the game.
+        api.il2cpp_field_static_get_value(kindField, &kind);
+        void* args[]{&kind};
+        Object* ids{};
+        const bool got = Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::Objects)], local, args, ids);
+        if (c.core && c.core->log) {
+            const std::string detail = "RarityScan: the " + std::string(kindName) + " of the map are " +
+                std::string(got ? "read" : "not read") + ", the kind is " + std::to_string(kind);
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        }
+        if (!got || !ids) continue;
+        Root idsRoot(runtime, ids);
+        std::int32_t count{};
+        if (!Value(runtime, Member(runtime, idsRoot.get(), "get_Count", {}, "System.Int32"),
+                idsRoot.get(), nullptr, count)) continue;
+        const auto* item = Member(runtime, idsRoot.get(), "get_Item", {"System.Int32"}, "System.Int32");
+        if (!item) {
+            if (c.core && c.core->log) {
+                const std::string detail = "RarityScan: the " + std::string(kindName) +
+                    " of the map have no item that can be read";
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            }
+            continue;
+        }
+        // The ids of the kind are told, so the search can be followed.
+        if (c.core && c.core->log) {
+            std::string idList;
+            for (std::int32_t index = 0; index < count && index < 8; ++index) {
+                std::int32_t id{};
+                void* indexArgs[]{&index};
+                if (!Value(runtime, item, idsRoot.get(), indexArgs, id)) continue;
+                idList += (idList.empty() ? "" : ", ") + std::to_string(id);
+            }
+            const std::string detail = "RarityScan: the " + std::string(kindName) + " of the map are " +
+                std::to_string(count) + " groups: " + idList;
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        }
+        for (std::int32_t index = 0; index < count; ++index) {
+            std::int32_t objectId{};
+            void* indexArgs[]{&index};
+            if (!Value(runtime, item, idsRoot.get(), indexArgs, objectId)) continue;
+            // The id of the group of the object. The map row of the object
+            // names the group it belongs to, and that is the id the tables of
+            // the game know the group by.
+            Object* row{};
+            std::int32_t rowId = objectId;
+            std::int32_t world = c.worldId_;
+            void* rowArgs[]{&rowId, &world};
+            if (!Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MapRow)], nullptr, rowArgs, row) || !row)
+                continue;
+            Root rowRoot(runtime, row);
+            std::int32_t groupId{};
+            if (!StructValue(runtime, c.methods_[static_cast<std::size_t>(Call::MapExpandId)], rowRoot.get(),
+                    groupId)) continue;
+            if (!groupId) continue;
+            // The rare appearance of the group. The game answers from its
+            // tables, so this also works for a group that is not in the world.
+            std::int32_t appearance[4]{};   // specialIndex, specialType, color, colorful
+            auto group = groupId;
+            void* appearanceArgs[]{&group, appearance};
+            std::int32_t found{};
+            const bool asked = Value(runtime, c.methods_[static_cast<std::size_t>(Call::GroupAppearance)],
+                nullptr, appearanceArgs, found);
+            if (c.core && c.core->log && index < 4) {
+                const std::string detail = "RarityScan: the object " + std::to_string(objectId) +
+                    " is in the group " + std::to_string(groupId) +
+                    (asked ? ", the answer is " : ", it could not be asked ") +
+                    std::to_string(found) + ", the rare type " + std::to_string(appearance[1]);
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            }
+            // The rarity of the kind of pet of the group. The game keeps the
+            // rare kinds in its own table, so a rare kind is rare wherever it
+            // stands. This says nothing about the individual: the kind may
+            // well be an ordinary one.
+            std::int32_t speciesRarity = 0;
+            std::int32_t rarePetId = 0;
+            {
+                const auto groupFound = c.groupEnemies_.find(groupId);
+                if (groupFound != c.groupEnemies_.end()) {
+                    for (const auto enemy : groupFound->second) {
+                        const auto pet = c.enemyBasePet_.find(enemy);
+                        if (pet == c.enemyBasePet_.end()) continue;
+                        const auto rare = c.petRare_.find(pet->second);
+                        if (rare == c.petRare_.end()) continue;
+                        if (rare->second > speciesRarity) {
+                            speciesRarity = rare->second;
+                            rarePetId = pet->second;
+                        }
+                    }
+                }
+            }
+            // The rarity of the individual, which only the server knows, and
+            // only for what is near the player.
+            const auto rarity = (asked && found) ? appearance[1] : 0;
+            // A pet of a rare kind is kept even when the individual is an
+            // ordinary one, for the name of it is what the search needs.
+            if (rarity <= 0 && speciesRarity <= 0) continue;
+            // The server says this group is resolved: the pet was caught, or
+            // the encounter is over. It is not on the map, and the table of
+            // the groups still holds it, so it is left out here.
+            // The place the group stands. The map answers it, and the answer
+            // is the place the big map draws its icon on.
+            const auto* positionMethod = c.methods_[static_cast<std::size_t>(Call::Position)];
+            if (!positionMethod) continue;
+            Vector3 position{};
+            bool foundPosition{};
+            void* positionArgs[]{&objectId, &position};
+            if (!Value(runtime, positionMethod, c.mapManager_, positionArgs, foundPosition) || !foundPosition)
+                continue;
+            if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
+                continue;
+            // The place of this group holds nothing, though the table says
+            // there is a rare pet there.
+            if (IsVoidPlace(c, position.x, position.y, position.z)) continue;
+            // The one place the game fills with a placeholder. Only the star
+            // colour of it is left out.
+            if ((rarity == 4 || rarity == 5 || speciesRarity == 4 || speciesRarity == 5) &&
+                IsBlockedPlace(position.x, position.y, position.z)) continue;
+            Target target;
+            target.mapId = static_cast<std::int32_t>(c.targets_.size() + 1);
+            target.objectId = objectId;
+            target.groupId = groupId;
+            target.specialType = rarity;
+            target.specialValue = appearance[2];
+            target.colorfulId = appearance[3];
+            // The name of the rarity is the name of the individual when the
+            // server has told about it, and the name of the kind otherwise.
+            target.rarity = RarityLabel(rarity);
+            target.category = target.rarity;
+            target.kind = "group";
+            // The map this pet stands in. A row without it cannot be matched
+            // with the row of the same group of the map.
+            target.worldId = c.worldId_;
+            target.petId = rarePetId;
+            target.name = "group=" + std::to_string(groupId) + " idx=" +
+                std::to_string(appearance[0]);
+            if (rarePetId) {
+                const auto pet = c.petNames_.find(rarePetId);
+                if (pet != c.petNames_.end()) target.name = pet->second + "  " + target.name;
+            }
+            target.position[0] = position.x;
+            target.position[1] = position.y;
+            target.position[2] = position.z;
+            c.groupTargets_.push_back(std::move(target));
+            ++c.groupRareCount_;
+        }
+    }
+    return Walk::Progress;
+}
+
+// ---------------------------------------------------------------------------
+// The places the player can be carried to
+// ---------------------------------------------------------------------------
+
+// The places the player can be carried to.
+//
+// The server tells the client about the objects of the map only when they
+// are near the player, so the rarity of a pet is only known where the player
+// has been. The places the game itself offers for travelling are the way
+// over the whole map: the player is carried to each of them in turn, and the
+// server tells about that piece of the map.
+//
+// The list is read from the table of the game, so it is the game's own list of
+// places and not one of the plugin's making.
 Walk ScanAreas(const Runtime& runtime, Context& c) {
     Object *world{}, *map{}, *local{}, *server{}, *manager{};
     if (!WorldState(runtime, c, world, map, local, server, manager)) {
@@ -3432,12 +4667,9 @@ Walk ScanAreas(const Runtime& runtime, Context& c) {
     Object* cache{};
     if (cacheField) api.il2cpp_field_get_value(map, cacheField, &cache);
     if (!cache) {
-        // This is the map UI's optional query cache. Coverage is built from
-        // the current world's object positions even when that cache is empty.
-        c.probeJson["mapAreaCacheAvailable"] = false;
-        return Walk::Progress;
+        c.detail_ = "MapService.m_SceneTypeAreaObjectCache unavailable";
+        return Walk::Fatal;
     }
-    c.probeJson["mapAreaCacheAvailable"] = true;
     // The names of the areas, so the map can be named.
     if (c.areaNames_.empty()) c.areaNames_ = BuildAreaNames(runtime, c);
 
@@ -3476,7 +4708,8 @@ Walk ScanAreas(const Runtime& runtime, Context& c) {
                     void* indexArgs[]{&index};
                     if (!Value(runtime, item, idsRoot.get(), indexArgs, id)) continue;
                     ++row.total;
-                    if (HasGroup(c, c.worldId_, id)) {
+                    const auto known = c.known_.find(std::make_pair(c.worldId_, id));
+                    if (known != c.known_.end()) {
                         ++row.known;
                         continue;
                     }
@@ -3524,7 +4757,10 @@ Walk ScanCoverage(const Runtime& runtime, Context& c) {
         c.detail_ = "map not prepared";
         return Walk::Retry;
     }
-    constexpr double kCell = 600.0;
+    // The side of a cell of the map. A cell is one piece of the map that the
+    // player is carried to, so it is about as wide as the piece the game
+    // shows around the player at once.
+    constexpr double kCell = 50.0;
     struct Cell {
         std::int32_t x{}, z{};
         std::uint32_t total{}, known{}, unknown{};
@@ -3532,7 +4768,20 @@ Walk ScanCoverage(const Runtime& runtime, Context& c) {
         std::int32_t unknownObject{};
         Vector3 unknownPosition{};
         bool hasUnknown{};
+        std::int32_t firstObject{};
+        Vector3 firstPosition{};
+        bool hasFirst{};
     };
+    // The pets of the map are counted first, for the count is the one that
+    // says how much of the map is still to be walked over. It does not depend
+    // on where the objects stand, so it is right even where the place of an
+    // object cannot be read.
+    c.petIds_.clear();
+    for (const auto objectId : c.wholeMapIds_) {
+        const auto kindIndex = c.kindIndexOf(objectId);
+        if (kindIndex < 0 || !c.IsPetKind(c.kinds_[kindIndex])) continue;
+        c.petIds_.insert(objectId);
+    }
     std::map<std::pair<std::int32_t, std::int32_t>, Cell> cells;
     for (const auto objectId : c.wholeMapIds_) {
         auto id = objectId;
@@ -3551,45 +4800,57 @@ Walk ScanCoverage(const Runtime& runtime, Context& c) {
                 c.positionCache_[objectId] = position;
             else
                 found = false;
-            if (!found) {
-                Object* row{};
-                std::int32_t worldId = c.worldId_;
-                void* rowArgs[]{&id, &worldId};
-                if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MapRow)], nullptr, rowArgs, row) && row) {
-                    Root rowRoot(runtime, row);
-                    Vector3 mapped{};
-                    if (StructValue(runtime, c.methods_[static_cast<std::size_t>(Call::MapPosition)],
-                            rowRoot.get(), mapped) && ValidPosition(mapped)) {
-                        position = mapped;
-                        c.positionCache_[objectId] = position;
-                        found = true;
-                    }
-                }
-            }
-            if (!found) {
-                const auto map = c.mapData_.find({c.worldId_, objectId});
-                if (map != c.mapData_.end() && !map->second.empty()) {
-                    position = map->second.front().position;
-                    c.positionCache_[objectId] = position;
+        }
+        if (!found) {
+            // The server only tells about the objects near the player, so most
+            // of the map has no place to read yet. The table of the map holds
+            // the place of every object of it, so the whole map can be laid
+            // out and the objects the server has not told about can be
+            // pointed at.
+            Object* row{};
+            std::int32_t rowId = objectId;
+            std::int32_t rowWorld = c.worldId_;
+            void* rowArgs[]{&rowId, &rowWorld};
+            if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MapRow)], nullptr, rowArgs, row) && row) {
+                Root rowRoot(runtime, row);
+                if (StructValue(runtime, c.methods_[static_cast<std::size_t>(Call::MapPosition)], rowRoot.get(),
+                        position) && std::isfinite(position.x)) {
                     found = true;
+                    c.positionCache_[objectId] = position;
+                    ++c.tablePositions_;
                 }
+            } else {
+                ++c.tableMisses_;
             }
         }
         if (!found) continue;
         const auto kindIndex = c.kindIndexOf(objectId);
         const bool pet = kindIndex >= 0 && c.IsPetKind(c.kinds_[kindIndex]);
-        if (!pet) continue;
-        c.petIds_.insert(objectId);
-        const auto cellX = static_cast<std::int32_t>(std::floor(position.x / kCell));
-        const auto cellZ = static_cast<std::int32_t>(std::floor(position.z / kCell));
+        // The piece of the map is as wide as the piece the game shows around
+        // the player, for the player is carried to one piece at a time and
+        // the whole of it has to be shown at once.
+        const auto cellWidth = c.cellSize_ > 1.0 ? c.cellSize_ : kCell;
+        const auto cellX = static_cast<std::int32_t>(std::floor(position.x / cellWidth));
+        const auto cellZ = static_cast<std::int32_t>(std::floor(position.z / cellWidth));
         auto& cell = cells[{cellX, cellZ}];
         cell.x = cellX;
         cell.z = cellZ;
         cell.sum.x += position.x;
         cell.sum.y += position.y;
         cell.sum.z += position.z;
+        // The first object of the cell is where the sweep goes when the
+        // server has told about all of them.
+        if (!cell.hasFirst) {
+            cell.hasFirst = true;
+            cell.firstObject = objectId;
+            cell.firstPosition = position;
+        }
+        // Only the pet groups are counted: the town's ordinary npcs are never
+        // known, and counting them would keep the coverage from ever being
+        // complete.
+        if (!pet) continue;
         ++cell.total;
-        if (HasGroup(c, c.worldId_, objectId)) {
+        if (c.known_.count(std::make_pair(c.worldId_, objectId))) {
             ++cell.known;
         } else {
             ++cell.unknown;
@@ -3618,20 +4879,53 @@ Walk ScanCoverage(const Runtime& runtime, Context& c) {
         row.unknownObject = cell.unknownObject;
         row.unknownPosition = cell.unknownPosition;
         row.hasUnknown = cell.hasUnknown;
+        row.firstObject = cell.firstObject;
+        row.firstPosition = cell.firstPosition;
+        row.hasFirst = cell.hasFirst;
         c.cells_.push_back(std::move(row));
     }
     std::sort(c.cells_.begin(), c.cells_.end(), [](const AreaRow& left, const AreaRow& right) {
         if (left.unknown != right.unknown) return left.unknown > right.unknown;
         return left.areaId < right.areaId;
     });
-    // The coverage of the map: the pets the server has told us about, against
-    // the pets the map holds. The map streams in, so the total grows while
-    // the player moves.
+    // The coverage of the map.
+    //
+    // The two numbers are kept apart. The first is the pets the map holds:
+    // every object of the map that may hold a pet is one of them, whether the
+    // server has told about it or not. The second is the pets the server has
+    // told about, which are the ones whose rarity is known. The coverage is
+    // the second against the first, so it says how much of the map is still
+    // to be walked over.
     c.petTotal_ = static_cast<std::uint32_t>(c.petIds_.size());
     c.petKnown_ = 0;
-    for (const auto id : c.petIds_) if (HasGroup(c, c.worldId_, id)) ++c.petKnown_;
-    c.probeJson["coverage"] = {{"petTotal", c.petTotal_}, {"petKnown", c.petKnown_},
-        {"petUnknown", c.petTotal_ > c.petKnown_ ? c.petTotal_ - c.petKnown_ : 0}};
+    for (const auto id : c.petIds_) if (c.known_.count(std::make_pair(c.worldId_, id))) ++c.petKnown_;
+    // The kinds the server tracks one by one are the ones that can ever
+    // become known, so they are counted apart: they are the ones the walk
+    // over the map can finish.
+    c.trackedTotal_ = 0;
+    c.trackedKnown_ = 0;
+    c.trackedEmpty_ = 0;
+    for (const auto objectId : c.wholeMapIds_) {
+        const auto kindIndex = c.kindIndexOf(objectId);
+        if (kindIndex < 0 || !c.IsTrackedKind(c.kinds_[kindIndex])) continue;
+        ++c.trackedTotal_;
+        // The group is known when the walk has read it: the members of it
+        // and the places they stand at are then known.
+        if (c.groupMembers_.count(std::make_pair(c.worldId_, objectId))) ++c.trackedKnown_;
+        // A group the walk has come to and found no member in holds no pet.
+        // It is read all the same, for the walk did come to it.
+        else if (c.visitedGroups_.count(std::make_pair(c.worldId_, objectId))) ++c.trackedEmpty_;
+    }
+    // How far the game shows the enemies around the player. The piece of the
+    // map is as wide as that, for the player is carried to one piece at a
+    // time and the whole of it has to be shown at once.
+    const AoiRanges ranges = AoiRangeOf(runtime);
+    c.aoiRange_ = ranges.enemyVisible;
+    c.aoiVisibleRange_ = ranges.visible;
+    c.aoiInvisibleDist_ = ranges.enemyHidden;
+    // The piece of the map the game shows around the player is as wide as
+    // the range of the AOI, for the whole of it has to be shown at once.
+    if (c.aoiVisibleRange_ > 0) c.cellSize_ = static_cast<double>(c.aoiVisibleRange_);
     return Walk::Progress;
 }
 
@@ -3648,7 +4942,7 @@ std::string LocalizedName(const Runtime& runtime, Context& c, Object* row, const
     return value ? *value : std::string{};
 }
 template <class Fn>
-bool WalkTable(const Runtime& runtime, Context& c, const char* tableName, const char* rowType,
+bool WalkTable(const Runtime& runtime, Context& , const char* tableName, const char* rowType,
     Fn&& visit, std::string* failure = nullptr) {
     const auto fail = [&](const char* reason) {
         if (failure) *failure = reason;
@@ -3701,15 +4995,740 @@ bool WalkTable(const Runtime& runtime, Context& c, const char* tableName, const 
     return rows > 0;
 }
 
+
+// ---------------------------------------------------------------------------
+// The places the player can be carried to
+// ---------------------------------------------------------------------------
+
+// The places the player can be carried to.
+//
+// The server tells the client about the objects of the map only when they
+// are near the player, so the rarity of a pet is only known where the player
+// has been. The places the game itself offers for travelling are the way
+// over the whole map: the player is carried to each of them in turn, and the
+// server tells about that piece of the map.
+//
+// The list is read from the table of the game, so it is the game's own list of
+// places and not one of the plugin's making. The places are better landing
+// spots than the middle of an area, because the game guarantees that a place
+// of travel can be reached.
+// ---------------------------------------------------------------------------
+// The places to walk to
+// ---------------------------------------------------------------------------
+
+// The places to walk to, and the groups of the map each of them wakes up.
+//
+// The server decides the rarity of a group only when the player stands near
+// it, so the whole map is known by walking over it. The groups are gathered
+// into places by their distance: one place stands close enough to every group
+// of it, so one walk wakes up several groups at once.
+//
+// The places are found greedily: the first group that is not covered yet is
+// the centre of a new place, and every group within the reach of that place
+// belongs to it.
+void BuildSweepPlaces(Context& c) {
+    c.sweepPoints_.clear();
+    if (c.sweepGroups_.empty()) return;
+    // How far the player reaches.
+    //
+    // The game loads the creatures that stand within about forty-five metres
+    // of the player, and no further: the range of the AOI itself is wider,
+    // but the creatures are not in it. A place that is further apart than
+    // twice that leaves a gap between the places, and a pet that stands in
+    // the gap is never seen.
+    //
+    // How far the player reaches.
+    //
+    // The game keeps the creatures within about forty-five metres of the
+    // player, and no further: the range of the AOI itself is wider, and so
+    // is the fine distance of the enemies, but the creatures are not in
+    // either. A place that is further apart than that leaves a gap between
+    // the places, and a pet that stands in the gap is never seen.
+    //
+    // The range is measured, not guessed: the creatures the game keeps
+    // around the player are all within thirty-five metres of it, and there
+    // are almost none between thirty-five and fifty. A group that stands
+    // further than that from the place the walk goes to is never woken up,
+    // so the place has to be near enough for every group it holds.
+    constexpr double kReach = 35.0;
+    const auto reach = kReach;
+    const auto reachSquared = reach * reach;
+
+    // The places the walk goes to.
+    //
+    // There are two kinds of them: the place of a group, and the place of a
+    // member of a group. The pets of a group stand around the place of the
+    // group, up to fifty metres away, and a pet that stands outside the
+    // reach of the game is not seen. The place of the member is the place of
+    // the pet itself, so the walk goes there too.
+    struct Place {
+        double position[3]{};
+        // The group the place belongs to, when the place is a member of one.
+        std::int32_t group{};
+    };
+    // The places of the members the walk has read. A group it has read has
+    // a member near the place of the group, for the members of a group stand
+    // around it.
+    //
+    // The id of a group cannot be used for this: the game tells about the
+    // same group under different ids, so the id of a group that has been
+    // read is often not the id it is told about by now.
+    std::vector<double> memberPlaces;
+    memberPlaces.reserve(c.groupMembers_.size() * 3);
+    for (const auto& entry : c.groupMembers_) {
+        // The groups of the map the player is in. The maps share one set of
+        // coordinates, so a group of another map can stand where a group of
+        // this map stands, and it would say that the group of this map has
+        // been read.
+        if (entry.first.first != c.worldId_) continue;
+        for (const auto& member : entry.second) {
+            memberPlaces.push_back(member.position[0]);
+            memberPlaces.push_back(member.position[1]);
+            memberPlaces.push_back(member.position[2]);
+        }
+    }
+    const auto isRead = [&](double x, double y, double z) {
+        for (std::size_t index = 0; index + 2 < memberPlaces.size(); index += 3) {
+            const auto dx = memberPlaces[index] - x;
+            const auto dy = memberPlaces[index + 1] - y;
+            const auto dz = memberPlaces[index + 2] - z;
+            if (dx * dx + dy * dy + dz * dz <= 40.0 * 40.0) return true;
+        }
+        return false;
+    };
+
+    std::vector<Place> places;
+    places.reserve(c.sweepGroups_.size() + 512);
+    for (const auto& group : c.sweepGroups_) {
+        // The walk is after the groups of enemies. The map holds many
+        // things that stand on it, and the server says nothing about them:
+        // they hold no pet, and walking to them is of no use.
+        {
+            const auto kindIndex = c.kindIndexOf(group.id);
+            if (kindIndex < 0 || !c.IsTrackedKind(c.kinds_[kindIndex])) continue;
+        }
+        // The walk can be after the groups the map has not been read at yet.
+        // The groups it has read are known, and the walk over them would
+        // only be the same walk again.
+        if (c.sweepMissing_ && isRead(group.position[0], group.position[1], group.position[2])) continue;
+        Place place;
+        place.position[0] = group.position[0];
+        place.position[1] = group.position[1];
+        place.position[2] = group.position[2];
+        place.group = group.id;
+        places.push_back(place);
+    }
+    // The places of the members that the walk has already found.
+    //
+    // The walk that is after the groups that are not read does not need
+    // them: the members are known, and their places would make the walk go
+    // over them again.
+    if (!c.sweepMissing_) {
+        for (const auto& entry : c.groupMembers_) {
+            // Only the groups of the map the player is in. The maps share one
+            // set of coordinates, so the place of a member of another map
+            // stands in this map at a height that is in the sky or under the
+            // ground, and the walk would step there.
+            if (entry.first.first != c.worldId_) continue;
+            for (const auto& member : entry.second) {
+                Place place;
+                place.position[0] = member.position[0];
+                place.position[1] = member.position[1];
+                place.position[2] = member.position[2];
+                place.group = entry.first.second;
+                places.push_back(place);
+            }
+        }
+    }
+
+    std::vector<bool> covered(places.size(), false);
+    for (std::size_t start = 0; start < places.size(); ++start) {
+        if (covered[start]) continue;
+        const auto& centre = places[start].position;
+        SweepPoint point;
+        point.cellId = -1;
+        point.position[0] = centre[0];
+        point.position[1] = centre[1];
+        point.position[2] = centre[2];
+        // Every group within the reach of the centre belongs to this place.
+        //
+        // A group the server has already rolled is walked to as well: the
+        // walk is after the members of the groups, and the members of a
+        // group that was rolled earlier are not known yet. A place whose
+        // groups are all rolled is a place the walk would step over, and the
+        // pets of it are never seen.
+        for (std::size_t index = 0; index < places.size(); ++index) {
+            if (covered[index]) continue;
+            const auto& other = places[index].position;
+            const auto dx = other[0] - centre[0];
+            const auto dy = other[1] - centre[1];
+            const auto dz = other[2] - centre[2];
+            if (dx * dx + dy * dy + dz * dz > reachSquared) continue;
+            covered[index] = true;
+            if (places[index].group) point.groups.push_back(places[index].group);
+        }
+        if (point.groups.empty()) continue;
+        c.sweepPoints_.push_back(std::move(point));
+    }
+}
+
+// The groups of the map, and where they stand.
+//
+// A group is a set of enemies that the game keeps together, and the server
+// tells the client about each of them as one. The place of a group is the
+// place the map holds for it, which is where the group is spawned.
+void GatherSweepGroups(const Runtime& runtime, Context& c, Object* manager) {
+    c.sweepGroups_.clear();
+    if (!manager) return;
+    const auto* positionMethod = c.methods_[static_cast<std::size_t>(Call::Position)];
+    if (!positionMethod) return;
+    for (const auto objectId : c.wholeMapIds_) {
+        auto id = objectId;
+        Vector3 position{};
+        bool found{};
+        void* positionArgs[]{&id, &position};
+        if (!Value(runtime, positionMethod, manager, positionArgs, found) || !found) continue;
+        if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
+            continue;
+        c.sweepGroups_.push_back({objectId, {position.x, position.y, position.z}});
+    }
+}
+
+
+CabbirdStatusV1 CABBIRD_CALL ReadGroupsCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    if (api == nullptr)
+        return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
+    try {
+        const Runtime runtime(*api);
+        Object *world{}, *map{}, *local{}, *server{}, *manager{};
+        if (WorldState(runtime, c, world, map, local, server, manager)) {
+            GatherSweepGroups(runtime, c, manager);
+        }
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+    return cabbird::sdk::Ok();
+}
+
+
+// The name of the class of an object.
+//
+// The read of the metadata is the one read that can fault on an object that
+// is not the one it was meant for, so it is done in a function of its own: a
+// function that needs no unwinding can be guarded.
+const char* RawClassName(const CabbirdIl2CppApiV1* api, Object* object) noexcept {
+    if (!api || !object) return nullptr;
+    Class* klass = nullptr;
+    __try {
+        klass = api->il2cpp_object_get_class(object);
+        if (!klass) return nullptr;
+        const auto* type = api->il2cpp_class_get_type(klass);
+        if (!type) return nullptr;
+        return api->il2cpp_type_get_name(type);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// The name of the class of an object.
+std::string ClassName(const Runtime& runtime, Object* object) {
+    const char* name = RawClassName(&runtime.Functions(), object);
+    return name ? std::string(name) : std::string();
+}
+
+// ---------------------------------------------------------------------------
+// The creatures that are alive right now
+// ---------------------------------------------------------------------------
+
+
+// The creatures that are alive around the player, with the rarity of each.
+//
+// The game keeps the creatures that are alive itself, so this list is its own:
+// every monster that has been spawned and is still in the world. The rarity
+// of the individual is on the creature itself, which is the one place where
+// the game says what this one creature is.
+//
+// How many of them there are depends on how far the game shows them, and the
+// game has that in its own settings.
+void ReadAliveCreatures(const Runtime& runtime, Context& c) {
+    const auto& api = runtime.Functions();
+    CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
+    if (!c.player || !c.player->snapshot ||
+        !Succeeded(c.player->snapshot(c.player->user, &player)) ||
+        (player.flags & CABBIRD_UNITY_PLAYER_V1_VALID) == 0) return;
+    std::copy_n(player.position, 3, c.playerPosition_);
+    c.playerKnown_ = true;
+    const auto reset = [&] {
+        if (c.aliveScan_) api.il2cpp_gchandle_free(c.aliveScan_);
+        c.aliveScan_ = nullptr;
+        c.aliveScanIndex_ = 0;
+        c.alivePending_.clear();
+    };
+    double travelled{};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const auto distance = player.position[axis] - c.aliveScanOrigin_[axis];
+        travelled += distance * distance;
+    }
+    if (c.aliveScanWorld_ != c.worldId_ || c.aliveScanPlayer_ != player.entity_id ||
+        travelled > 100.0 * 100.0) {
+        reset();
+        c.alive_.clear();
+        c.aliveTargets_.clear();
+        c.nearestByPet_.clear();
+    }
+    if (!c.aliveScan_) {
+        Object* list{};
+        if (!Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::AllAliveEntity)],
+            nullptr, nullptr, list) || !list) return;
+        c.aliveScan_ = api.il2cpp_gchandle_new(list, false);
+        if (!c.aliveScan_) return;
+        c.alivePending_.clear();
+        c.aliveScanIndex_ = 0;
+        c.aliveScanWorld_ = c.worldId_;
+        c.aliveScanPlayer_ = player.entity_id;
+        std::copy_n(player.position, 3, c.aliveScanOrigin_.begin());
+        if (!Value(runtime, Member(runtime, list, "get_Count", {}, "System.Int32"),
+            list, nullptr, c.aliveScanCount_) || c.aliveScanCount_ < 0 || c.aliveScanCount_ > 4096) {
+            reset();
+            return;
+        }
+    }
+    auto* list = api.il2cpp_gchandle_get_target(c.aliveScan_);
+    std::int32_t count{};
+    if (!list || !Value(runtime, Member(runtime, list, "get_Count", {}, "System.Int32"),
+        list, nullptr, count) || count != c.aliveScanCount_) {
+        reset();
+        return;
+    }
+    const auto* item = Member(runtime, list, "get_Item", {"System.Int32"});
+    if (!item) { reset(); return; }
+    std::uint32_t noList{}, noCount{}, noItem{}, noData{}, noPlace{};
+    // The classes the data of a creature can have. They are found once, for
+    // the walk is over many of them.
+    // The classes are found in the assembly the game keeps them in, for the
+    // same class in another assembly is another class, and the pointer of it
+    // is another one.
+    auto* monsterClass = runtime.FindClass(kAssembly, kBigWorld, "MonsterData");
+
+
+    // The id a creature has in the game. It tells one creature from another
+    // of the same kind, which the name does not. The method is asked for
+    // here and not in the table of the methods, for a build that has not it
+    // is still good without it.
+    const auto* entityIdMethod = monsterClass
+        ? runtime.FindMethodBySignature(monsterClass, "get_entityId", {}) : nullptr;
+
+    const auto deadline = Clock::now() + std::chrono::microseconds(1500);
+    std::uint32_t budget = 24;
+    while (budget-- && c.aliveScanIndex_ < count && Clock::now() < deadline) {
+        auto position = c.aliveScanIndex_++;
+        void* indexArgs[]{&position};
+        // The item of the list is a handle, and a handle is an object. The
+        // runtime gives the object itself for such a thing, and the box of a
+        // value is not the thing here.
+        Object* handle{};
+        if (!Invoke(runtime, item, list, indexArgs, handle) || !handle) continue;
+        // A handle that is not valid any more stands for a creature that is
+        // gone, and its data is not there any more.
+        {
+            bool valid{};
+            if (!Value(runtime, c.methods_[static_cast<std::size_t>(Call::HandleValid)], handle, nullptr,
+                    valid)) continue;
+            if (!valid) continue;
+        }
+        Object* entity{};
+        if (!Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::HandleEntity)], handle, nullptr,
+                entity) || !entity) continue;
+        Object* data{};
+        // The world data of a monster is the one that carries its rarity.
+        if (!ReadField(runtime, entity, "worldData", "Lens.Gameplay.Modules.BigWorld.WorldEntityData", data) || !data)
+            ReadField(runtime, entity, "data", "Lens.Gameplay.Modules.BigWorld.BaseData", data);
+        if (!data) { ++noData; continue; }
+
+        AliveCreature creature;
+        // The name of the class of the data of the creature, for the dump can
+        // say what it was.
+        creature.dataClass = ClassName(runtime, data);
+        // The place the creature stands. The data of a creature does not
+        // always know it, so the movement of it is asked as well.
+        Vector3 place{};
+        if (Value(runtime, c.methods_[static_cast<std::size_t>(Call::DataPosition)], data, nullptr, place) &&
+                std::isfinite(place.x) && std::isfinite(place.y) && std::isfinite(place.z)) {
+            creature.position[0] = place.x;
+            creature.position[1] = place.y;
+            creature.position[2] = place.z;
+            const double dx = place.x - player.position[0];
+            const double dy = place.y - player.position[1];
+            const double dz = place.z - player.position[2];
+            creature.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        } else {
+            ++noPlace;
+            creature.distance = -1.0;
+        }
+
+        // The rarity of this one creature. The game says it here, and this is
+        // the only place where it says it for a single creature.
+        //
+        // Only a monster has it. The others have no such word, and asking for
+        // it on them would read a place that is not there.
+        if (creature.dataClass == kMonsterDataName) {
+            Value(runtime, c.methods_[static_cast<std::size_t>(Call::SpecialType)], data, nullptr,
+                creature.specialType);
+            Value(runtime, c.methods_[static_cast<std::size_t>(Call::ColorfulId)], data, nullptr,
+                creature.colorfulId);
+            Value(runtime, c.methods_[static_cast<std::size_t>(Call::SpecialParam)], data, nullptr,
+                creature.specialParam);
+            bool notCatch{};
+            Value(runtime, c.methods_[static_cast<std::size_t>(Call::NotCanBeCatch)], data, nullptr,
+                notCatch);
+            creature.canCatch = !notCatch;
+            if (entityIdMethod) {
+                Value(runtime, entityIdMethod, data, nullptr, creature.entityId);
+            }
+
+            // The name of the creature, and the pet it is. The tables of the
+            // game know the names, and the row of the table is found through
+            // the unit the creature stands on.
+            Object* unit{};
+            if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::BelongUnit)], data, nullptr,
+                    unit) && unit) {
+                std::int32_t configId{};
+                if (Value(runtime, c.methods_[static_cast<std::size_t>(Call::UnitConfigId)], unit, nullptr,
+                        configId) && configId) {
+                    creature.enemyId = configId;
+                    const auto base = c.enemyBasePet_.find(configId);
+                    if (base != c.enemyBasePet_.end()) creature.petId = base->second;
+                    const auto enemy = c.enemyNames_.find(configId);
+                    if (enemy != c.enemyNames_.end()) creature.name = enemy->second;
+                }
+            }
+            // The pet of the creature, from the table of its own.
+            if (!creature.petId) {
+                Object* config{};
+                if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MonsterConfig)], data, nullptr,
+                        config) && config) {
+                    Value(runtime, c.methods_[static_cast<std::size_t>(Call::EnemyPetId)], config, nullptr,
+                        creature.petId);
+                }
+            }
+            if (creature.name.empty()) {
+                const auto pet = c.petNames_.find(creature.petId);
+                if (pet != c.petNames_.end()) creature.name = pet->second;
+            }
+        }
+
+        c.alivePending_.push_back(std::move(creature));
+    }
+    if (c.aliveScanIndex_ < count) return;
+    c.aliveCount_ = count;
+    c.alive_ = std::move(c.alivePending_);
+    reset();
+    // The nearest pet of every kind that is alive. The rows of the map show
+    // the place of the group, and the pets of a group stand around it: when
+    // the player stands near a group, the place of the pet is known, and the
+    // row is corrected with it.
+    c.nearestByPet_.clear();
+    for (const auto& creature : c.alive_) {
+        if (!creature.canCatch) continue;
+        if (!creature.petId) continue;
+        if (creature.distance < 0.0) continue;
+        const auto found = c.nearestByPet_.find(creature.petId);
+        if (found == c.nearestByPet_.end() || creature.distance < found->second.distance) {
+            c.nearestByPet_[creature.petId] = creature;
+        }
+    }
+    // The nearest ones come first, for the list is read by the eye.
+    std::sort(c.alive_.begin(), c.alive_.end(),
+        [](const AliveCreature& a, const AliveCreature& b) { return a.distance < b.distance; });
+    {
+        const std::string detail = "RarityScan: the alive creatures: " +
+            std::to_string(c.aliveCount_) + " in the list, " +
+            std::to_string(c.alive_.size()) + " read, " +
+            std::to_string(c.aliveCatchable_) + " pets, " +
+            std::to_string(c.aliveRare_) + " rare, " +
+            std::to_string(c.alivePetsNear20_) + "/" + std::to_string(c.alivePetsNear35_) + "/" +
+            std::to_string(c.alivePetsNear50_) + "/" + std::to_string(c.alivePetsUnder100_) +
+            " by distance, " +
+            std::to_string(noList) + " no list, " + std::to_string(noCount) + " no count, " +
+            std::to_string(noItem) + " no item, " + std::to_string(noData) + " no data, " +
+            std::to_string(noPlace) + " no place";
+        // The line is said when it says something new. The creatures are read
+        // on an interval, and the log is for the man, not for the machine.
+        if (detail != c.aliveSummary_) {
+            c.aliveSummary_ = detail;
+            if (c.core && c.core->log) {
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            }
+        }
+    }
+    // The rare ones that are alive. The game says of each of them what it
+    // is, and that is the truth about the one creature.
+    for (const auto& creature : c.alive_) {
+        if (creature.specialType <= 0) continue;
+        if (c.core && c.core->log) {
+            const std::string detail = "RarityScan: a rare creature is alive: " + creature.name +
+                " rarity " + std::to_string(creature.specialType) +
+                " at " + std::to_string(creature.position[0]) + ", " +
+                std::to_string(creature.position[1]) + ", " + std::to_string(creature.position[2]) +
+                " distance " + std::to_string(creature.distance);
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        }
+    }
+    // How many of them there are, and how many of them are of a rare form.
+    c.aliveTotal_ = 0;
+    c.aliveRare_ = 0;
+    c.aliveCatchable_ = 0;
+    c.aliveMaxDistance_ = 0.0;
+    c.alivePetsNear20_ = 0;
+    c.alivePetsNear35_ = 0;
+    c.alivePetsNear50_ = 0;
+    c.alivePetsUnder100_ = 0;
+    for (const auto& creature : c.alive_) {
+        ++c.aliveTotal_;
+        if (creature.specialType > 0) ++c.aliveRare_;
+        if (creature.canCatch) {
+            ++c.aliveCatchable_;
+            // How far the game keeps the pets. The one that is the farthest
+            // away says how wide the range is in truth.
+            if (creature.distance > c.alivePetDistance_) c.alivePetDistance_ = creature.distance;
+            // The pets are counted by how far they are, for the range the
+            // game keeps them in is what the walk has to be built around.
+            // A pet of another scene is far away and is not of this one.
+            if (creature.distance >= 0.0 && creature.distance < 20.0) ++c.alivePetsNear20_;
+            else if (creature.distance < 35.0) ++c.alivePetsNear35_;
+            else if (creature.distance < 50.0) ++c.alivePetsNear50_;
+            else if (creature.distance < 100.0) ++c.alivePetsUnder100_;
+            // The pets the walk has found. They are counted apart, for the
+            // same pet is seen again from the next place.
+            if (creature.entityId) c.sweepPets_.insert(creature.entityId);
+            // A rare one is what the walk is for.
+            if (creature.specialType > 0 && creature.entityId) c.sweepRareIds_.insert(creature.entityId);
+        }
+        // How far the game keeps them. The one that is the farthest away says
+        // how wide the range of the AOI is in truth.
+        if (creature.distance > c.aliveMaxDistance_) c.aliveMaxDistance_ = creature.distance;
+    }
+    // The rare pets that are alive are kept, for they are found while the
+    // player walks over the map and the walk goes on.
+    for (const auto& creature : c.alive_) {
+        if (!creature.canCatch) continue;
+        if (creature.specialType <= 0) continue;
+        if (creature.name.empty()) continue;
+        if (!creature.entityId) continue;
+        const auto key = std::make_tuple(c.worldId_, creature.petId, creature.specialType);
+        const auto found = c.liveFound_.find(key);
+        if (found != c.liveFound_.end()) {
+            // The place of the creature is kept up to date, for it walks about.
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                found->second.position[axis] = creature.position[axis];
+            // The id of the creature is the newest one, for the old one is
+            // of an area that is gone.
+            found->second.objectId = creature.entityId;
+            found->second.name = creature.name + "  entity=" + std::to_string(creature.entityId);
+            continue;
+        }
+        Target target;
+        target.enemyId = creature.enemyId;
+        target.name = creature.name + "  entity=" + std::to_string(creature.entityId);
+        target.petName = creature.name;
+        target.category = RarityLabel(creature.specialType);
+        target.rarity = target.category;
+        target.kind = "entity";
+        target.completion = c.text.Text("state.alive", "Alive");
+        target.specialType = creature.specialType;
+        target.colorfulId = creature.colorfulId;
+        target.specialValue = creature.specialParam;
+        target.petId = creature.petId;
+        target.worldId = c.worldId_;
+        target.objectId = creature.entityId;
+        for (std::size_t axis = 0; axis < 3; ++axis) target.position[axis] = creature.position[axis];
+        c.liveFound_.emplace(key, std::move(target));
+    }
+
+    // The pets that are alive become rows of the list. The game says of each
+    // of them what it is, and where it stands, so these rows need nothing
+    // from the tables of the map.
+    c.aliveTargets_.clear();
+    c.aliveRead_ = true;
+    for (const auto& creature : c.alive_) {
+        // Only the ones that can be caught are pets. The others are the
+        // player, the pets of the player, the men of the world and the
+        // things that lie on the ground.
+        if (!creature.canCatch) continue;
+        if (creature.name.empty()) continue;
+        Target target;
+        target.enemyId = creature.enemyId;
+        target.objectId = creature.entityId;
+        target.name = creature.name + "  enemy=" + std::to_string(creature.enemyId);
+        target.petName = creature.name;
+        target.category = RarityLabel(creature.specialType);
+        target.rarity = target.category;
+        target.kind = "entity";
+        target.completion = c.text.Text("state.alive", "Alive");
+        target.specialType = creature.specialType;
+        target.colorfulId = creature.colorfulId;
+        target.specialValue = creature.specialParam;
+        target.petId = creature.petId;
+        target.worldId = c.worldId_;
+        for (std::size_t axis = 0; axis < 3; ++axis) target.position[axis] = creature.position[axis];
+        c.aliveTargets_.push_back(std::move(target));
+    }
+}
+
+// The reading of the places of the map.
+bool ReadSweepPlaces(const Runtime& runtime, Context& c);
+
+// The groups of the map, and where they stand.
+void GatherSweepGroups(const Runtime& runtime, Context& c, Object* manager);
+
+// The reading of the groups of the map. It runs in the game's own thread.
+CabbirdStatusV1 CABBIRD_CALL ReadGroupsCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept;
+
+// The reading of the places of the map. It runs in the game's own thread, so
+// it is called through the game's own door.
+CabbirdStatusV1 CABBIRD_CALL ReadPlacesCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    if (api == nullptr)
+        return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
+    try {
+        const Runtime runtime(*api);
+        ReadSweepPlaces(runtime, c);
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+    return cabbird::sdk::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// How far the game shows the world around the player
+// ---------------------------------------------------------------------------
+
+// How far the game shows the enemies around the player.
+//
+// The game keeps the world in pieces and shows the ones near the player, so
+// an enemy stands only within a certain distance of the player. The distance
+// is kept by the game and depends on the quality that is set, so it is read
+// from the game rather than written down here.
+// The distances the game keeps for the area of interest.
+//
+// The area of interest is GRADED: an entity that is far away is still kept,
+// it is only drawn with less detail.  So the distance at which an enemy
+// stops being drawn in full is NOT the distance at which the game stops
+// knowing about it.
+//
+// Three distances are kept and all three are read here, because one of them
+// on its own says little:
+//   visible      -- the whole area of interest, how far the game keeps entities
+//   enemyVisible -- from where on an enemy is drawn in full
+//   enemyHidden  -- from where on an enemy is not drawn at all
+// The three distances, read from the one that holds them.
+//
+// The area of interest is GRADED: an entity that is far away is still kept,
+// it is only drawn with less detail.  So the distance at which an enemy
+// stops being drawn in full is NOT the distance at which the game stops
+// knowing about it.
+//
+// The three distances the game keeps, and all three are read here, because one
+// of them on its own says little:
+//   visible      -- the whole area of interest, how far the game keeps entities
+//   enemyVisible -- from where on an enemy is drawn in full
+//   enemyHidden  -- from where on an enemy is not drawn at all
+AoiRanges AoiRangeOf(const Runtime& runtime) {
+    AoiRanges ranges{};
+    const auto& api = runtime.Functions();
+    // The manager of the pieces of the world.
+    auto* worldClass = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
+    if (!worldClass) return ranges;
+    const auto* getAoi = runtime.FindMethodBySignature(worldClass, "get_AOI", {});
+    Object* manager{};
+    if (!getAoi || !Invoke(runtime, getAoi, nullptr, nullptr, manager) || !manager) return ranges;
+    // The one that holds the distances.
+    const auto* getGetter = runtime.FindMethodBySignature(api.il2cpp_object_get_class(manager),
+        "get_RangeGetter", {});
+    Object* getter{};
+    if (!getGetter || !Invoke(runtime, getGetter, manager, nullptr, getter) || !getter) {
+        return ranges;
+    }
+    auto* klass = api.il2cpp_object_get_class(getter);
+    const auto read = [&](const char* name, std::int32_t& out) {
+        const auto* method = runtime.FindMethodBySignature(klass, name, {});
+        std::int32_t value{};
+        if (method && Value(runtime, method, getter, nullptr, value) && value > 0) out = value;
+    };
+    read("GetAOIVisibleRange", ranges.visible);
+    read("GetEnemyVisibleRange", ranges.enemyVisible);
+    read("GetEnemyInvisibleDist", ranges.enemyHidden);
+    return ranges;
+}
+
+
+
+bool ReadSweepPlaces(const Runtime& runtime, Context& c) {
+    c.sweepPlaces_.clear();
+    auto* klass = runtime.FindClassAnyImage("Azur.Gameplay.Table", "TDWorldBorthposTable");
+    if (!klass) { c.detail_ = "TDWorldBorthposTable unavailable"; return false; }
+    const auto* byStars = runtime.FindMethodBySignature(klass, "GetStarVeinsByMapId", {"System.Int32"});
+    const auto* byMap = runtime.FindMethodBySignature(klass, "GetAllIdsByMapId",
+        {"System.Int32", "System.Int32"});
+    if (!byStars && !byMap) { c.detail_ = "the places of the map are unavailable"; return false; }
+
+    std::vector<std::int32_t> ids;
+    const auto readList = [&](Object* list) {
+        if (!list) return;
+        Root listRoot(runtime, list);
+        std::int32_t count{};
+        if (!Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"),
+                listRoot.get(), nullptr, count)) return;
+        const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"}, "System.Int32");
+        if (!item) return;
+        for (std::int32_t index = 0; index < count; ++index) {
+            std::int32_t id{};
+            void* indexArgs[]{&index};
+            if (Value(runtime, item, listRoot.get(), indexArgs, id)) ids.push_back(id);
+        }
+    };
+    // The map is named by the city the player is in.
+    auto world = c.worldId_;
+    if (byStars) {
+        void* args[]{&world};
+        Object* list{};
+        if (Invoke(runtime, byStars, nullptr, args, list)) readList(list);
+    }
+    if (ids.empty() && byMap) {
+        auto second = world;
+        void* args[]{&world, &second};
+        Object* list{};
+        if (Invoke(runtime, byMap, nullptr, args, list)) readList(list);
+    }
+    if (ids.empty()) { c.detail_ = "the map has no places to travel to"; return false; }
+
+    // The place of every one of them is in the table of the game.
+    WalkTable(runtime, c, "TDWorldBorthposTable", "Azur.Gameplay.Table.TDWorldBorthpos",
+        [&](std::int32_t id, Object* row) -> bool {
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) return true;
+            const auto* getter = runtime.FindMethodBySignature(
+                runtime.Functions().il2cpp_object_get_class(row), "get_birthPoint", {});
+            Vector3 position{};
+            if (!getter || !StructValue(runtime, getter, row, position)) return true;
+            if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
+                return true;
+            c.sweepPlaces_.push_back({position.x, position.y, position.z});
+            return true;
+        }, &c.sweepFailure);
+    if (c.sweepPlaces_.empty()) { c.detail_ = "the places of the map have no position"; return false; }
+    return true;
+}
+
 // The names of the big maps.
 //
 // The game keeps three of them apart, and each one has its own coordinates.
 // The names are the game's own, so the list says which map a pet stands in.
 const char* WorldName(std::int32_t worldId) {
     switch (worldId) {
-        case 100: return "\u65b0\u82bd\u5c71\u8c37";
-        case 101: return "\u5f17\u5229\u65af\u57ce\u90a6";
-        case 200: return "\u590f\u9732\u9732\u6751";
+        case 100: return "新芽山谷";  // i18n-data
+        case 101: return "弗利斯城邦";  // i18n-data
+        case 200: return "夏露露村";  // i18n-data
         default: return nullptr;
     }
 }
@@ -3723,7 +5742,7 @@ std::map<std::int32_t, std::string> BuildAreaNames(const Runtime& runtime, Conte
     std::map<std::int32_t, std::string> names;
     std::string failure;
     WalkTable(runtime, c, "TDWorldAreaTable", "Azur.Gameplay.Table.TDWorldArea",
-        [&](std::int32_t id, Object* row) -> bool {
+        [&](std::int32_t , Object* row) -> bool {
             const auto& api = runtime.Functions();
             auto* rowClass = api.il2cpp_object_get_class(row);
             const auto* sceneGetter = runtime.FindMethodBySignature(rowClass, "get_sceneId", {});
@@ -3752,15 +5771,65 @@ std::map<std::int32_t, std::string> BuildAreaNames(const Runtime& runtime, Conte
 
 // The tables that name the pets: the enemy table gives the name of an enemy,
 // the enemy group table gives the enemies of a group.
+// The table of the random appearance of the enemy groups.
+//
+// The roll of the server names a row of it. The row says what the member of
+// the group looks like, and the rarity is part of that.
+void ReadRandomAppearanceTable(const Runtime& runtime, Context& c) {
+    const auto& api = runtime.Functions();
+    std::string failure;
+    std::uint32_t rows = 0;
+    std::int32_t smallest = 0, largest = 0;
+    Json sample = Json::array();
+    WalkTable(runtime, c, "TDWorldEnemyGroupRandomTable",
+        "Azur.Gameplay.Table.TDWorldEnemyGroupRandom", [&](std::int32_t id, Object* row) -> bool {
+            ++rows;
+            if (!smallest || id < smallest) smallest = id;
+            if (id > largest) largest = id;
+            if (sample.size() >= 6) return true;
+            auto* rowClass = api.il2cpp_object_get_class(row);
+            Json detail = Json::object();
+            detail["id"] = id;
+            // The fields of the row, for the one that holds the rarity is not
+            // known and is looked for.
+            for (const char* name : {"type", "specialType", "specialTypeParam", "rarity", "quality",
+                     "level", "petId", "enemyId", "monsterId", "groupId", "enemyGroupId", "weight",
+                     "probability", "rate", "param", "value", "color", "colorfulId", "flash", "isFlash",
+                     "isColor", "isSpecial", "name", "petName", "configId", "id"}) {
+                auto* field = runtime.FindField(rowClass, name);
+                if (!field) continue;
+                const auto typeName = runtime.TypeName(api.il2cpp_field_get_type(field));
+                if (typeName == "System.Int32") {
+                    std::int32_t value{};
+                    api.il2cpp_field_get_value(row, field, &value);
+                    detail[name] = value;
+                } else if (typeName == "System.UInt32") {
+                    std::uint32_t value{};
+                    api.il2cpp_field_get_value(row, field, &value);
+                    detail[name] = value;
+                } else if (typeName == "System.Boolean") {
+                    bool value{};
+                    api.il2cpp_field_get_value(row, field, &value);
+                    detail[name] = value;
+                } else {
+                    detail[name] = std::string(typeName);
+                }
+            }
+            sample.push_back(std::move(detail));
+            return true;
+        }, &failure);
+}
+
 void BuildNameTables(const Runtime& runtime, Context& c) {
     if (c.tablesReady_) return;
     c.tablesReady_ = true;
     const auto& api = runtime.Functions();
-    std::string enemyFailure, groupFailure, petFailure;
+    std::string enemyFailure, groupFailure, petFailure, collectingFailure;
     if (c.core && c.core->log) {
         const std::string detail = "RarityScan: reading the enemy table";
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
     }
+    ReadRandomAppearanceTable(runtime, c);
     WalkTable(runtime, c, "TDEnemyTable", "Azur.Gameplay.Table.TDEnemy", [&](std::int32_t id, Object* row) -> bool {
         const auto* getter = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row), "get_name", {});
         const auto name = LocalizedName(runtime, c, row, getter);
@@ -3803,10 +5872,6 @@ void BuildNameTables(const Runtime& runtime, Context& c) {
             c.groupEnemies_[id] = std::move(enemies);
             return true;
         }, &groupFailure);
-    c.probeJson["enemyNames"] = c.enemyNames_.size();
-    c.probeJson["enemyGroups"] = c.groupEnemies_.size();
-    c.probeJson["enemyTable"] = enemyFailure;
-    c.probeJson["groupTable"] = groupFailure;
 
     // The group's enemy list holds ids of their own kind. The enemy pack
     // table links them to the enemy they stand for.
@@ -3818,35 +5883,80 @@ void BuildNameTables(const Runtime& runtime, Context& c) {
             std::int32_t enemyId{};
             if (getter && StructValue(runtime, getter, row, enemyId) && enemyId)
                 c.enemyPackEnemy_[id] = enemyId;
-            std::int32_t catchType{};
-            const auto* catchGetter = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row),
-                "get_uncatchableType", {});
-            if (catchGetter && StructValue(runtime, catchGetter, row, catchType))
-                c.enemyPackCatchType_[id] = catchType;
             return true;
         }, &packFailure);
-    c.probeJson["enemyPacks"] = c.enemyPackEnemy_.size();
-    c.probeJson["enemyPackTable"] = packFailure;
     Json packSample = Json::array();
     for (const auto& entry : c.enemyPackEnemy_) {
         if (packSample.size() >= 6) break;
         packSample.push_back({{"pack", entry.first}, {"enemy", entry.second}});
     }
-    c.probeJson["enemyPackSample"] = std::move(packSample);
 
     // The pet table: the pets by their own id, so a caught pet can be matched.
     if (c.core && c.core->log) {
         const std::string detail = "RarityScan: reading the pet table";
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
     }
+    // The categories the game keeps its collectibles in. Their names are the
+    // names the game itself gives the rarities, so the rare kinds of pet can
+    // be named the way the game names them.
+    WalkTable(runtime, c, "TDWorldCollectingTypeTable", "Azur.Gameplay.Table.TDWorldCollectingType",
+        [&](std::int32_t id, Object* row) -> bool {
+            const auto* getter = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row), "get_name", {});
+            const auto name = LocalizedName(runtime, c, row, getter);
+            if (!name.empty()) c.collectingTypes_[id] = name;
+            return true;
+        }, &collectingFailure);
+    {
+        Json sample = Json::array();
+        for (const auto& entry : c.collectingTypes_) {
+            Json row = Json::object();
+            row["id"] = entry.first;
+            row["name"] = entry.second;
+            sample.push_back(std::move(row));
+        }
+    }
+
     WalkTable(runtime, c, "TDPetTable", "Azur.Gameplay.Table.TDPet", [&](std::int32_t id, Object* row) -> bool {
         const auto* getter = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row), "get_name", {});
         const auto name = LocalizedName(runtime, c, row, getter);
         if (!name.empty()) c.petNames_[id] = name;
+        // The number of the pet in the codex of the game.
+        {
+            const auto* number = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row),
+                "get_iconographyNum", {});
+            std::int32_t value{};
+            if (number && StructValue(runtime, number, row, value)) c.petIconography_[id] = value;
+        }
+        // How many times a pet of this kind may be reported to the codex,
+        // and how many rewards that gives.
+        {
+            const auto* times = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row),
+                "get_iconographyreporttimes", {});
+            std::int32_t value{};
+            if (times && StructValue(runtime, times, row, value)) c.petReportTimes_[id] = value;
+        }
+        // The rarity of the kind of pet. A rare kind is rare wherever it
+        // stands, so this holds for the whole map and not only for what the
+        // server has told about.
+        const auto* rare = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row),
+            "get_petrare", {});
+        std::int32_t rarity{};
+        if (rare && StructValue(runtime, rare, row, rarity) && rarity > 0) c.petRare_[id] = rarity;
+        // The weights of the rare forms of this kind of pet. They say how
+        // likely each form is, so a place can be judged by it.
+        const auto* weights = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row),
+            "get_petSpecialWeight", {});
+        Object* table{};
+        // The method belongs to the row, which is a value, so it is called on
+        // the data behind the box.
+        if (weights && StructInvoke(runtime, weights, row, table) && table) {
+            ReadIntWeights(runtime, table, [&](std::int32_t key, std::int32_t weight) {
+                c.petSpecialWeight_[id][key] = weight;
+                return true;
+            });
+        }
         return true;
     }, &petFailure);
-    c.probeJson["petNames"] = c.petNames_.size();
-    c.probeJson["petTable"] = petFailure;
     // A sample of the pet ids, so the range can be compared with the enemy's.
     Json petSample = Json::array();
     for (const auto& entry : c.petNames_) {
@@ -3856,7 +5966,6 @@ void BuildNameTables(const Runtime& runtime, Context& c) {
         row["name"] = entry.second;
         petSample.push_back(std::move(row));
     }
-    c.probeJson["petSample"] = std::move(petSample);
     Json enemySample = Json::array();
     for (const auto& entry : c.enemyBasePet_) {
         if (enemySample.size() >= 8) break;
@@ -3867,8 +5976,6 @@ void BuildNameTables(const Runtime& runtime, Context& c) {
         if (name != c.enemyNames_.end()) row["name"] = name->second;
         enemySample.push_back(std::move(row));
     }
-    c.probeJson["enemyBasePetSample"] = std::move(enemySample);
-    ResolveKnownPets(c);
 }
 
 // The enemy of the rare member of a group, by the enemy's own id.
@@ -3897,7 +6004,6 @@ std::int32_t ResolveRareEnemy(const Runtime& runtime, Context& c, std::int32_t o
     if (!expandId) return fail("expand id is zero");
     const auto group = c.groupEnemies_.find(expandId);
     if (group == c.groupEnemies_.end()) return fail("group not in table");
-    UpdateGroupCatchability(c, c.worldId_, objectId, expandId);
     if (chain) (*chain)["groupEnemies"] = static_cast<std::int32_t>(group->second.size());
     if (group->second.empty()) return fail("group has no enemies");
     auto index = specialIndex;
@@ -3994,14 +6100,180 @@ bool ForEachObjectDictionary(const Runtime& runtime, Object* dictionary, Fn&& vi
 
 // The pet store: the player's caught pets. The pet data holds the rarity the
 // pet was caught with, which is what tells a caught pet from a free one.
+// The pets the player owns.
+//
+// The store is read again every time the map is read: the player catches
+// pets while the game runs, and the number of the pets of a kind is what
+// the player is after. The lists are built again from nothing, for a list
+// that is only added to would count the same pet again and again.
+// What the codex of the game says about every kind of pet.
+//
+// The store answers with the level the pet has reached in the codex and the
+// experience it has there. That level is the count of the catches, said by
+// the game itself, so it is what the row shows.
+//
+// This is read now and then, and not only when the map is walked over: the
+// player catches pets while the game runs, and the count must follow.
+bool ReadCatalog(const Runtime& runtime, Context& c) {
+    auto* petStore = c.petStore_;
+    if (!petStore) return false;
+    const auto& api = runtime.Functions();
+    const auto* getInfo = Member(runtime, petStore, "GetPetCatalogInfo", {"System.Int32"});
+    if (!getInfo) return false;
+    std::map<std::int32_t, std::pair<std::int32_t, std::int32_t>> fresh;
+    for (const auto& entry : c.petNames_) {
+        std::int32_t configId = entry.first;
+        void* args[]{&configId};
+        Object* tuple{};
+        if (!Invoke(runtime, getInfo, petStore, args, tuple) || !tuple) continue;
+        // The tuple is a value of two numbers of thirty-two bits. The two are
+        // read by the layout of that value: the first at its start and the
+        // second four bytes after it. This is the layout of the value type of
+        // the framework, not an offset of the game.
+        const auto* storage = api.il2cpp_object_unbox(tuple);
+        if (!storage) continue;
+        std::int32_t level{};
+        std::int32_t experience{};
+        std::memcpy(&level, storage, sizeof(level));
+        std::memcpy(&experience, static_cast<const char*>(storage) + 4, sizeof(experience));
+        fresh[configId] = {level, experience};
+    }
+    if (fresh.empty()) return false;
+    // The count of the catches is the level of the codex, and the experience
+    // moves with every catch: a record that changes only in the experience is
+    // the same record for the list, and the list is not rebuilt for it.
+    if (fresh.size() == c.catalogInfo_.size()) {
+        bool same = true;
+        for (const auto& entry : fresh) {
+            const auto known = c.catalogInfo_.find(entry.first);
+            if (known == c.catalogInfo_.end() || known->second.first != entry.second.first) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            // The levels are the same, so the counts are the same. The
+            // experience is kept fresh without a rebuild of the list.
+            c.catalogInfo_ = std::move(fresh);
+            return false;
+        }
+    }
+    c.catalogInfo_ = std::move(fresh);
+    return true;
+}
+
+void ReadCaughtPets(const Runtime& runtime, Context& c) {
+    auto* petStore = c.petStore_;
+    if (!petStore) return;
+    const auto& api = runtime.Functions();
+    auto* petStoreClass = api.il2cpp_object_get_class(petStore);
+
+    // What the codex of the game says about every kind of pet.
+    ReadCatalog(runtime, c);
+
+    Object* dict{};
+    const auto* getOwn = runtime.FindMethodBySignature(petStoreClass, "GetOwnPetDic", {});
+    if (!getOwn || !Invoke(runtime, getOwn, petStore, nullptr, dict) || !dict) return;
+    // The lists are built again.
+    c.caughtConfigIds_.clear();
+    c.caughtRarityFlags_.clear();
+    c.caughtFeatures_.clear();
+    c.caughtRareList_.clear();
+    c.specialCounts_.clear();
+    c.featureCounts_.clear();
+    std::uint32_t caught = 0, rare = 0;
+    Json sample = Json::array();
+    const auto* isSpecial = runtime.FindMethodBySignature(petStoreClass, "GetIsSpecial", {"System.UInt64"});
+    const auto* isFlash = runtime.FindMethodBySignature(petStoreClass, "GetIsFlash", {"System.UInt64"});
+    const auto* isColor = runtime.FindMethodBySignature(petStoreClass, "GetIsColor", {"System.UInt64"});
+    const auto ask = [&](const Method* method, std::uint64_t guid) -> int {
+        if (!method || !guid) return -1;
+        bool answer{};
+        void* args[]{&guid};
+        if (!Value(runtime, method, petStore, args, answer)) return -1;
+        return answer ? 1 : 0;
+    };
+    ForEachObjectDictionary(runtime, dict, [&](Object*, Object* pet) -> bool {
+        if (!pet) return true;
+        ++caught;
+        auto* petClass = api.il2cpp_object_get_class(pet);
+        std::int32_t configId{};
+        std::uint32_t feature{}, special{};
+        std::uint64_t guid{};
+        const auto readField = [&](const char* name, auto& out) {
+            auto* field = runtime.FindField(petClass, name);
+            if (!field) return;
+            api.il2cpp_field_get_value(pet, field, &out);
+        };
+        readField("configId", configId);
+        readField("feature", feature);
+        readField("special", special);
+        readField("guid", guid);
+        if (special || feature) ++rare;
+        if (sample.size() < 12) {
+            Json row = Json::object();
+            row["configId"] = configId;
+            row["feature"] = feature;
+            row["special"] = special;
+            row["guid"] = guid;
+            row["isSpecial"] = ask(isSpecial, guid);
+            row["isFlash"] = ask(isFlash, guid);
+            row["isColor"] = ask(isColor, guid);
+            sample.push_back(std::move(row));
+        }
+        c.caughtConfigIds_.insert(configId);
+        c.caughtFeatures_[configId] = feature;
+        ++c.featureCounts_[feature];
+        {
+            auto& slot = c.caughtRarityFlags_[configId];
+            slot.known = true;
+            slot.list.push_back({ask(isSpecial, guid) == 1, ask(isFlash, guid) == 1,
+                ask(isColor, guid) == 1});
+            if (special) slot.specials.push_back(static_cast<std::int32_t>(special));
+        }
+        if (special) {
+            ++c.specialCounts_[special];
+            if (c.caughtRareList_.size() < 40) {
+                Json row = Json::object();
+                row["configId"] = configId;
+                row["feature"] = feature;
+                row["special"] = special;
+                row["isSpecial"] = ask(isSpecial, guid);
+                row["isFlash"] = ask(isFlash, guid);
+                row["isColor"] = ask(isColor, guid);
+                c.caughtRareList_.push_back(std::move(row));
+            }
+        }
+        return true;
+    });
+    Json features = Json::object();
+    for (const auto& entry : c.featureCounts_) features[std::to_string(entry.first)] = entry.second;
+    Json specials = Json::object();
+    for (const auto& entry : c.specialCounts_) specials[std::to_string(entry.first)] = entry.second;
+    {
+        Json catalogSample = Json::array();
+        for (const auto& entry : c.catalogInfo_) {
+            const auto report = c.petReportTimes_.find(entry.first);
+            catalogSample.push_back({{"kind", entry.first}, {"level", entry.second.first},
+                {"exp", entry.second.second},
+                {"reportTimes", report == c.petReportTimes_.end() ? -1 : report->second}});
+        }
+    }
+}
+
 void ProbePetStores(const Runtime& runtime, Context& c) {
-    if (c.petStoreProbed_) return;
+    // The stores themselves do not change while the game runs, so they are
+    // looked for once. The pets in them change: the player catches pets
+    // while the game runs, and the number of them must follow.
+    if (c.petStoreProbed_) {
+        ReadCaughtPets(runtime, c);
+        return;
+    }
     c.petStoreProbed_ = true;
     const auto& api = runtime.Functions();
 
     // The store manager keeps the game's stores by type.
     auto* storeManagerClass = runtime.FindClassAnyImage("Lens.Gameplay.UI", "StoreManager");
-    c.probeJson["storeManagerClass"] = storeManagerClass != nullptr;
     Object* manager{};
     if (storeManagerClass) {
         for (const auto* name : {"get_Instance", "get_instance"}) {
@@ -4018,7 +6290,6 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
             }
         }
     }
-    c.probeJson["storeManagerFound"] = manager != nullptr;
 
     Object* petStore{};
     Object* mapStore{};
@@ -4026,7 +6297,6 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
         auto* dictField = runtime.FindField(api.il2cpp_object_get_class(manager), "m_typeDict");
         Object* dict{};
         if (dictField) api.il2cpp_field_get_value(manager, dictField, &dict);
-        c.probeJson["storeDictFound"] = dict != nullptr;
         Json storeNames = Json::array();
         ForEachObjectDictionary(runtime, dict, [&](Object*, Object* store) -> bool {
             if (!store) {
@@ -4039,18 +6309,16 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
             if (className == "Lens.Gameplay.UI.MapStore") mapStore = store;
             return true;
         });
-        c.probeJson["stores"] = std::move(storeNames);
     }
-    c.probeJson["petStoreFound"] = petStore != nullptr;
-    c.probeJson["mapStoreFound"] = mapStore != nullptr;
 
     // The caught pets.
+    c.petStore_ = petStore;
+    c.mapStore_ = mapStore;
     if (petStore) {
         auto* petStoreClass = api.il2cpp_object_get_class(petStore);
         Object* dict{};
         const auto* getOwn = runtime.FindMethodBySignature(petStoreClass, "GetOwnPetDic", {});
         if (getOwn) Invoke(runtime, getOwn, petStore, nullptr, dict);
-        c.probeJson["ownPetDic"] = dict != nullptr;
         if (dict) {
             // Every pet the player owns, with the rarity it was caught with.
             std::uint32_t caught = 0, rare = 0;
@@ -4060,10 +6328,7 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
             const auto* isSpecial = runtime.FindMethodBySignature(petStoreClass, "GetIsSpecial", {"System.UInt64"});
             const auto* isFlash = runtime.FindMethodBySignature(petStoreClass, "GetIsFlash", {"System.UInt64"});
             const auto* isColor = runtime.FindMethodBySignature(petStoreClass, "GetIsColor", {"System.UInt64"});
-            c.probeJson["hasIsSpecial"] = isSpecial != nullptr;
-            c.probeJson["hasIsFlash"] = isFlash != nullptr;
-            c.probeJson["hasIsColor"] = isColor != nullptr;
-            ForEachObjectDictionary(runtime, dict, [&](Object* key, Object* pet) -> bool {
+            ForEachObjectDictionary(runtime, dict, [&](Object* , Object* pet) -> bool {
                 if (!pet) return true;
                 ++caught;
                 auto* petClass = api.il2cpp_object_get_class(pet);
@@ -4126,6 +6391,9 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
                 // own answer about it.
                 if (special) {
                     ++c.specialCounts_[special];
+                    // The number of the rarity of this pet, for it is the one
+                    // that is compared with the number of the map.
+                    c.caughtRarityFlags_[configId].specials.push_back(special);
                     const auto ask = [&](const Method* method) -> int {
                         if (!method || !guid) return -1;
                         bool answer{};
@@ -4146,16 +6414,10 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
                 }
                 return true;
             });
-            c.probeJson["caughtPets"] = caught;
-            c.probeJson["caughtRare"] = rare;
-            c.probeJson["caughtSample"] = std::move(sample);
             Json features = Json::object();
             for (const auto& entry : c.featureCounts_) features[std::to_string(entry.first)] = entry.second;
-            c.probeJson["featureCounts"] = std::move(features);
             Json specials = Json::object();
             for (const auto& entry : c.specialCounts_) specials[std::to_string(entry.first)] = entry.second;
-            c.probeJson["specialCounts"] = std::move(specials);
-            c.probeJson["caughtRareList"] = c.caughtRareList_;
         }
     }
 
@@ -4171,7 +6433,6 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
                 Root listRoot(runtime, list);
                 Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"), listRoot.get(), nullptr, count);
             }
-            c.probeJson[std::string(name) + "Count"] = count;
         }
     }
 }
@@ -4198,6 +6459,24 @@ CaughtRarity RarityOf(const Context& c, std::int32_t petId) {
 //     flash and colour                3  both
 //     special                         4  the star coloured one
 //     special and flash               5  the star coloured flashing one
+// The state of a pet: whether it was caught.
+//
+// The player's own list is the authority. The same kind of pet can be caught
+// with different rarities, so the rarity has to match: a caught ordinary pet
+// says nothing about the star coloured one standing next to it.
+//
+// The server's own flag is about the group, not about one pet inside it, so
+// it is only used for the rare pets, where it means the rare one is gone.
+std::string CompletionOf(const Context& c, const Target& target, bool wasTaken) {
+    const auto caught = c.text.Text("state.caught", "Caught");
+    const auto unknown = c.text.Text("state.unknown", "Unknown");
+    // The list of the pets the player owns says nothing about this one: it
+    // is a history, and the same kind of pet can be caught again and again.
+    // The server knows whether the group was resolved.
+    if (wasTaken || c.takenIds_.count(target.objectId)) return caught;
+    return unknown;
+}
+
 RarityFlags FlagsOfMapRarity(std::int32_t rarity) {
     switch (rarity) {
         case 1: return {false, false, true};   // the other colour
@@ -4247,19 +6526,22 @@ Walk ScanStep(const Runtime& runtime, Context& c) {
         Object* serverData{};
         std::int32_t objectId = id;
         void* serverArgs[]{&objectId};
+        ++c.serverAsked_;
         if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::ServerData)], server, serverArgs, serverData) && serverData) {
+            ++c.serverHit_;
             const auto& api = runtime.Functions();
             Object* sync{};
             api.il2cpp_field_get_value(serverData, c.syncField_, &sync);
             if (sync) {
                 auto* syncClass = api.il2cpp_object_get_class(sync);
-                const auto* specialTypeMethod = Member(runtime, sync, "get_SpecialType", {}, "System.Int32");
+                const auto* specialTypeMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialType", {});
                 std::int32_t specialType{};
                 if (specialTypeMethod && Value(runtime, specialTypeMethod, sync, nullptr, specialType) && specialType != 0) {
+                    ++c.serverRare_;
                     std::int32_t specialIndex{}, specialValue{}, colorfulId{};
-                    const auto* indexMethod = Member(runtime, sync, "get_SpecialIndex", {}, "System.Int32");
-                    const auto* valueMethod = Member(runtime, sync, "get_SpecialValue", {}, "System.Int32");
-                    const auto* colorfulMethod = Member(runtime, sync, "get_ColorfulId", {}, "System.Int32");
+                    const auto* indexMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialIndex", {});
+                    const auto* valueMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialValue", {});
+                    const auto* colorfulMethod = runtime.FindMethodBySignature(syncClass, "get_ColorfulId", {});
                     if (indexMethod) Value(runtime, indexMethod, sync, nullptr, specialIndex);
                     if (valueMethod) Value(runtime, valueMethod, sync, nullptr, specialValue);
                     if (colorfulMethod) Value(runtime, colorfulMethod, sync, nullptr, colorfulId);
@@ -4367,7 +6649,7 @@ Walk ScanStep(const Runtime& runtime, Context& c) {
             }
         }
         if (completion == Completion::Complete) continue;
-        target.completion = completion == Completion::Incomplete ? "\u672a\u5b8c\u6210" : "\u672a\u77e5";
+        target.completion = c.text.Text("state.unknown", "Unknown");
 
         Vector3 position{};
         bool found{};
@@ -4385,9 +6667,9 @@ Walk ScanStep(const Runtime& runtime, Context& c) {
 // Model publishing
 // ---------------------------------------------------------------------------
 
-void WriteDump(const Runtime& runtime, Context& c);
 void LoadKnown(Context& c);
 void SaveKnown(Context& c);
+void LoadMapData(Context& c);
 
 void Publish(Context& c) {
     Model model;
@@ -4396,14 +6678,147 @@ void Publish(Context& c) {
     // The table is rebuilt from what the server has told us so far, so the
     // list of the whole map grows as the map is walked.
     c.targets_.clear();
-    std::uint32_t rareTotal = 0, rareTaken = 0;
+    // The list is built from many places, and the same pet is often in more
+    // than one of them: the game says of a pet that is alive, the table of
+    // the groups says which member of a group is the rare one, and the map
+    // says where the group stands. They are one pet, so they are one row.
+    //
+    // The key of a row is the enemy of it, for the enemy names the creature
+    // itself, and the object names the group it is in. The two kinds of key
+    // are kept apart, for their numbers can be the same.
+    // The key of a row has three parts: the map, the object, and which
+    // member of the group the row is. A group holds several members, and
+    // each of them is a row of its own.
+    using RowKey = std::tuple<std::int32_t, std::int32_t, std::int32_t>;
+    std::map<RowKey, std::size_t> rowsByKey;
+    // The rare pets that are near another one of the same kind.
+    struct RareNear {
+        // The pet of the kind. Two rows of the same pet are one pet.
+        std::int32_t petId{}, worldId{}, rarity{};
+        // Whether the row is of a pet that is alive. Two pets that are alive
+        // are two pets.
+        bool alive{};
+        double x{};
+        double y{};
+        double z{};
+        std::size_t row{};
+    };
+    std::vector<RareNear> rareNears;
+    // The rows of the members of the groups, keyed by the member itself: the
+    // kind of the pet and the place it stands at.
+    //
+    // The maps share one set of coordinates, and a group of one map and a
+    // group of the other can hold the same pet at the same place. The two
+    // are one pet, so they are one row.
+    using MemberKey = RowKey;
+    std::map<MemberKey, std::size_t> membersByKey;
+    // The reach of the nearness. The record of the map says where a pet
+    // stood when the walk came to it, and the pet walks about after that:
+    // the two places can be some metres apart.
+    constexpr double kRareReach = 30.0;
+    // How near a creature has to be to the recorded place of a pet to be the
+    // same pet. The recorded place is where the pet was when the map was
+    // walked over, and a pet wanders a little.
+    constexpr double kMemberReach = 25.0;
+    const auto addRow = [&](const Target& target) {
+        // The one place the game fills with a placeholder. It is left out
+        // wherever the row comes from, for the list holds rows that were
+        // remembered from the last time as well.
+        if ((target.specialType == 4 || target.specialType == 5) &&
+            IsBlockedPlace(target.position[0], target.position[1], target.position[2])) return;
+        // A row that comes from the table of the groups does not know whether
+        // the pet of it was caught. The server does, and the state of every
+        // object it told about is at hand.
+        Target row = target;
+        if (row.objectId && row.completion.empty()) {
+            const auto known = c.objectCompletion_.find(std::make_pair(row.worldId, row.objectId));
+            if (known != c.objectCompletion_.end()) row.completion = known->second;
+        }
+        // The pet of this object was taken, and that was read once: it is not
+        // read again, so the row must not come back on a later walk.
+        if (row.objectId && c.goneGroups_.count(std::make_pair(row.worldId, row.objectId)))
+            row.completion = c.text.Text("state.caught", "Caught");
+        if (row.completion == c.text.Text("state.caught", "Caught") && !c.settings.showTaken) return;
+        // The key of a row: the object of it. For a pet that is alive the
+        // object is the creature itself, and for a place of the map it is the
+        // group. The two kinds of id are kept apart, for their numbers can be
+        // the same.
+        RowKey key{0, 0, 0};
+        if (row.kind == "entity" && row.objectId) key = {row.worldId, -row.objectId, 0};
+        else if (row.objectId) key = {row.worldId, row.objectId, row.memberIndex};
+        // The row that says more of the two is the one that is kept: the one
+        // with the name of the pet, the one of a pet that is alive, and the
+        // one whose state is not unknown.
+        const auto betterOf = [&](const Target& existing, const Target& other) {
+            return (existing.petName.empty() && !other.petName.empty()) ||
+                (existing.kind != "entity" && other.kind == "entity") ||
+                (existing.completion == c.text.Text("state.unknown", "Unknown") &&
+                    other.completion != c.text.Text("state.unknown", "Unknown"));
+        };
+        const auto remember = [&](std::size_t index) {
+            const auto& entry = c.targets_[index];
+            if (entry.specialType <= 0 || !entry.petId) return;
+            rareNears.push_back({entry.petId, entry.worldId, entry.specialType, entry.kind == "entity", entry.position[0], entry.position[1],
+                entry.position[2], index});
+        };
+        // The key comes first: two rows of the same object are one row, and
+        // no nearness is needed for that.
+        const auto found = rowsByKey.find(key);
+        if (found != rowsByKey.end()) {
+            auto& existing = c.targets_[found->second];
+            if (betterOf(existing, row)) existing = row;
+            remember(found->second);
+            return;
+        }
+        // A rare pet that stands near another one of the same pet is one pet:
+        // the table of the groups says where the rare member of a group
+        // stands, and the game says where it stands now, and the two are a
+        // little apart. Only the rare ones are looked at, for they are few:
+        // the ordinary ones of a kind stand next to each other and are
+        // different pets.
+        if (row.specialType > 0 && row.petId && row.kind == "entity") {
+            // The nearest one of them. Two pets that are alive are two pets,
+            // so they are never merged with each other.
+            std::size_t best = rareNears.size();
+            double bestDistance = kRareReach * kRareReach;
+            for (std::size_t index = 0; index < rareNears.size(); ++index) {
+                const auto& other = rareNears[index];
+                if (other.petId != row.petId || other.worldId != row.worldId ||
+                    other.rarity != row.specialType) continue;
+                if (other.alive && row.kind == "entity") continue;
+                const auto dx = other.x - row.position[0];
+                const auto dy = other.y - row.position[1];
+                const auto dz = other.z - row.position[2];
+                const auto distance = dx * dx + dy * dy + dz * dz;
+                if (distance > bestDistance) continue;
+                bestDistance = distance;
+                best = index;
+            }
+            if (best < rareNears.size()) {
+                auto& other = rareNears[best];
+                auto& existing = c.targets_[other.row];
+                if (betterOf(existing, row)) {
+                    existing = row;
+                    other.x = row.position[0];
+                    other.y = row.position[1];
+                    other.z = row.position[2];
+                    other.alive = row.kind == "entity";
+                }
+                return;
+            }
+        }
+        // A row that is new.
+        rowsByKey.emplace(key, c.targets_.size());
+        c.targets_.push_back(row);
+        remember(c.targets_.size() - 1);
+    };
     for (const auto& entry : c.known_) {
         const auto& target = entry.second;
-        if (target.specialType) {
-            ++rareTotal;
-            if (target.completion == "\u5df2\u5b8c\u6210") ++rareTaken;
-        }
-        const bool taken = target.completion == "\u5df2\u5b8c\u6210";
+        if (target.kind != "entity" && c.groupMembers_.contains({target.worldId, target.objectId})) continue;
+        // The pets that are taken are hidden unless the player asks for them.
+        // Only a rare pet can be taken: an ordinary pet in a settled group is
+        // wild, whatever the server's flag says.
+        const auto taken = target.completion == c.text.Text("state.caught", "Caught");
         if (taken && !c.settings.showTaken) continue;
         // The game has several big maps, and they share one set of
         // coordinates: a pet of another map can be walked to, the game loads
@@ -4414,15 +6829,33 @@ void Publish(Context& c) {
             if (c.worldId_ && target.worldId != c.worldId_ &&
                 !c.settings.showOtherMaps) continue;
         }
-        c.targets_.push_back(target);
-        ReadPetProgress(c, c.targets_.back());
+        // The rows of the tables are only what a group would hold.
+        //
+        // The game makes a group when the player comes near it, and the
+        // walk of the map comes to every group of the map: the groups it
+        // came to have rows of their own, with the members of them and the
+        // places those members stand at. A group it did not come to is not
+        // a group of pets at all — the map holds many things that stand on
+        // it, and the table of the map gives them all a place and a name.
+        //
+        // The row of a group of the table is therefore left out in every
+        // case: the members take its place, and a group without members
+        // holds no pet.
+        if (target.kind == "FixedEnemies" || target.kind == "RandomEnemies" ||
+            target.kind == "ChestEnemies") continue;
+        // A group the walk has come to and found no member in holds no pet.
+        // A row of it sends the player to a place where nothing stands.
+        if (target.kind != "entity" && target.objectId &&
+            c.visitedGroups_.count(std::make_pair(target.worldId, target.objectId)) &&
+            !c.groupMembers_.count(std::make_pair(target.worldId, target.objectId))) continue;
+        addRow(target);
     }
-    model.rareTotal = rareTotal;
-    model.rareTaken = rareTaken;
-    model.mapDataGroups = c.mapDataGroups_;
-    model.mapDataWithPets = c.mapDataWithPets_;
-    model.mapDataEmpty = c.mapDataEmpty_;
-    model.mapDataDate = c.mapDataDate_;
+    for (const auto& target : c.legacyMembers_) {
+        if (c.groupMembers_.contains({target.worldId, target.objectId})) continue;
+        if (c.settings.currentMapOnly && !c.settings.showOtherMaps &&
+                c.worldId_ && target.worldId != c.worldId_) continue;
+        addRow(target);
+    }
     // The map the player is in, and every map the list holds pets of.
     model.worldId = c.worldId_;
     model.worldName = c.worldName_;
@@ -4435,10 +6868,178 @@ void Publish(Context& c) {
     }
     // The map's own nodes are listed too: they carry the names the game put
     // on the map.
-    for (const auto& target : c.nodeTargets_) {
-        if (target.kind == "map" || target.kind == "remote" || target.kind == "node") continue;
-        c.targets_.push_back(target);
+    for (const auto& target : c.nodeTargets_) addRow(target);
+    // The pets that are alive right now. They come first, because they are
+    // the ones the player can walk to at once.
+    // The rows of the members of the groups the walk has reached.
+    //
+    // A group that has been reached says what its members are and where they
+    // stand. That is the truth about the group, and the table of the map is
+    // only what the group would hold. The row of the table is left out when
+    // the group has been reached, for the members take its place.
+    for (const auto& entry : c.groupMembers_) {
+        const auto objectId = entry.first.second;
+        // The map the group stands in. It is not the map the player is in:
+        // the record holds the groups of every map, and a group of another
+        // map is still a group of that map.
+        const auto worldId = entry.first.first;
+        if (!objectId) continue;
+        // The player asks for the pets of the map they are in. A group of
+        // another map is left out, for the list is of the map.
+        if (c.settings.currentMapOnly && worldId && c.worldId_ && worldId != c.worldId_ &&
+            !c.settings.showOtherMaps) continue;
+        std::size_t index = 0;
+        for (const auto& member : entry.second) {
+            Target row;
+            row.mapId = static_cast<std::int32_t>(c.targets_.size() + 1);
+            row.objectId = objectId;
+            row.memberIndex = member.memberIndex >= 0 ? member.memberIndex : static_cast<std::int32_t>(index);
+            ++index;
+            row.worldId = worldId;
+            row.enemyId = member.configId;
+            row.groupId = member.configId;
+            row.specialType = member.rarity;
+            // The rarity of the rare member of the group, as the server has
+            // told it.
+            //
+            // The member itself does not know it: the server sets the rarity
+            // of a living enemy a moment after the group is created, and the
+            // walk of the map reads the groups the moment it comes to them.
+            // The server's own answer about the group is the truth, and the
+            // row of the group holds it.
+            //
+            // The rare member is the one the server named, and the pet of it
+            // says which member it is.
+            row.colorfulId = member.colorfulId;
+            const auto rare = c.groupRares_.find({worldId, objectId});
+            if (rare != c.groupRares_.end()) {
+                row.specialType = row.memberIndex == rare->second.index ? rare->second.rarity : 0;
+                const auto known = c.known_.find({worldId, objectId});
+                if (row.specialType && known != c.known_.end()) {
+                    row.specialValue = known->second.specialValue;
+                    row.colorfulId = known->second.colorfulId;
+                }
+            }
+            row.position[0] = member.position[0];
+            row.position[1] = member.position[1];
+            row.position[2] = member.position[2];
+            // The one place the game fills with a placeholder. It is left out
+            // here as well, for a member of a group that was read on an earlier
+            // walk comes from the record of the map, and the record keeps what
+            // the walk saw there. The rarity of the row is the one that counts
+            // here: a member that has no rarity of its own takes it from the
+            // group of it.
+            if ((row.specialType == 4 || row.specialType == 5) &&
+                IsBlockedPlace(row.position[0], row.position[1], row.position[2])) continue;
+            row.kind = "member";
+            row.rarity = RarityLabel(row.specialType);
+            row.category = row.rarity;
+            // The state of the group. The server says whether the rare pet of
+            // it was caught, and a row that says so is the better one: a pet
+            // that was caught is not alive any more.
+            row.completion = c.text.Text("state.unknown", "Unknown");
+            //
+            // The state of the group is only the state of the rare member of
+            // it. A group that is settled has a new pet in its place, and an
+            // ordinary pet of it is simply wild: the flag of the group says
+            // nothing about an ordinary pet of it.
+            {
+                const auto known = c.objectCompletion_.find(std::make_pair(row.worldId, objectId));
+                if (known != c.objectCompletion_.end()) row.completion = known->second;
+            }
+            // The group was read again and the rare member of it is not
+            // among the members any more: the group has a new one in its
+            // place.
+            if (member.caught) row.completion = c.text.Text("state.caught", "Caught");
+            const auto visible = c.visibleMembers_.find({worldId, objectId});
+            if (visible != c.visibleMembers_.end() && !visible->second.contains(row.memberIndex))
+                row.completion = c.text.Text("state.caught", "Caught");
+            // The name of the pet.
+            {
+                std::string label;
+                const auto base = c.enemyBasePet_.find(member.configId);
+                if (base != c.enemyBasePet_.end()) {
+                    row.petId = base->second;
+                    const auto pet = c.petNames_.find(base->second);
+                    if (pet != c.petNames_.end()) label = pet->second;
+                }
+                if (label.empty()) {
+                    const auto enemy = c.enemyNames_.find(member.configId);
+                    if (enemy != c.enemyNames_.end()) label = enemy->second;
+                }
+                if (!label.empty()) {
+                    row.petName = label;
+                    row.name = label + "  ";
+                }
+            }
+            row.name += "obj=" + std::to_string(objectId) + " m" + std::to_string(index);
+            // The key of a member row is the member itself: the kind of the
+            // pet and the place it stands at. The number of the map is not in
+            // it, for the maps share one set of coordinates and a group of
+            // one map can hold the same pet at the same place as a group of
+            // the other. The two are one pet, so they are one row.
+            const MemberKey memberKey{row.worldId, objectId, row.memberIndex};
+            // The pet of this row was taken, and that was read once: the row
+            // must not come back on a later walk or in a later session.
+            if (c.goneGroups_.count(std::make_pair(row.worldId, objectId)))
+                row.completion = c.text.Text("state.caught", "Caught");
+            // A pet that was taken is hidden unless the player asks for it.
+            if (row.completion == c.text.Text("state.caught", "Caught") && !c.settings.showTaken) {
+                continue;
+            }
+            const auto memberFound = membersByKey.find(memberKey);
+            if (memberFound != membersByKey.end()) {
+                auto& existing = c.targets_[memberFound->second];
+                if (existing.petName.empty() && !row.petName.empty()) existing = row;
+                continue;
+            }
+            const RowKey key{row.worldId, objectId, row.memberIndex};
+            const auto found = rowsByKey.find(key);
+            if (found != rowsByKey.end()) {
+                auto& existing = c.targets_[found->second];
+                if (existing.petName.empty() && !row.petName.empty()) existing = row;
+                continue;
+            }
+            rowsByKey.emplace(key, c.targets_.size());
+            membersByKey.emplace(memberKey, c.targets_.size());
+            c.targets_.push_back(row);
+            // The row is remembered as a rare one that stands somewhere, for
+            // the pet of it may be found alive later on: the two are one
+            // pet, and the row of the pet that is alive is the better one.
+            if (row.specialType > 0 && row.petId) {
+                rareNears.push_back({row.petId, row.worldId, row.specialType, false, row.position[0], row.position[1],
+                    row.position[2], c.targets_.size() - 1});
+            }
+        }
     }
+    for (const auto& target : c.liveTargets_) {
+        // A group that the walk has reached has rows of its own.
+        if (target.objectId &&
+            c.groupMembers_.count(std::make_pair(target.worldId, target.objectId))) continue;
+        addRow(target);
+    }
+    // The rare pets that were found while they were alive. They are kept,
+    // for the walk goes on and the ones that were found are still worth
+    // having.
+    for (const auto& entry : c.liveFound_) addRow(entry.second);
+    // The pets the game itself has in the world. The game says of each of
+    // them what it is, so these rows carry the rarity of the one creature
+    // and not the rarity of the group it belongs to.
+    for (const auto& target : c.aliveTargets_) addRow(target);
+    // The rare pets of the enemy groups of the map. They are known the whole
+    // time, and the game takes the enemies away when the player walks off.
+    for (const auto& target : c.groupTargets_) {
+        // A group that the walk has reached has rows of its own: the
+        // members of it, with the places they stand at.
+        if (target.objectId &&
+            c.groupMembers_.count(std::make_pair(target.worldId, target.objectId))) continue;
+        addRow(target);
+    }
+    // The rows are numbered again, for a row that was merged into another
+    // one leaves a hole in the numbers, and the player travels to a row by
+    // its number.
+    for (std::size_t index = 0; index < c.targets_.size(); ++index)
+        c.targets_[index].mapId = static_cast<std::int32_t>(index + 1);
     // The name search narrows the list. It runs over the pets' own names, so
     // a part of a name is enough.
     const auto& filter = c.settings.nameFilter;
@@ -4449,17 +7050,178 @@ void Publish(Context& c) {
             if (NameMatches(filter, target.petName) || NameMatches(filter, target.name)) kept.push_back(target);
         c.targets_ = std::move(kept);
     }
+    // Every value the columns hold, before any of them is cut down. The
+    // filter of a column has to say what the column can be cut down to, and a
+    // value that is filtered out must stay in that list.
+    std::vector<std::string> allStates;
+    std::vector<std::string> allSources;
+    {
+        std::set<std::string> states, sources;
+        for (const auto& target : c.targets_) {
+            states.insert(target.completion);
+            sources.insert(target.kind);
+        }
+        allStates.assign(states.begin(), states.end());
+        allSources.assign(sources.begin(), sources.end());
+    }
+
+    // The number of the codex of the game, for it is the number the player
+    // knows the pets by.
+    for (auto& target : c.targets_) {
+        if (!target.petId) continue;
+        const auto found = c.petIconography_.find(target.petId);
+        if (found != c.petIconography_.end()) target.iconography = found->second;
+    }
+    // The place of a row of the map is the place of the group, and the pets
+    // of a group stand around it. When the player stands near the group, the
+    // place of the pet is known, and the row is corrected with it.
+    //
+    // Only the groups that are near the player are corrected: a group of the
+    // same kind further away is a different one.
+    for (auto& target : c.targets_) {
+        if (target.kind != "FixedEnemies" && target.kind != "RandomEnemies" &&
+            target.kind != "group") continue;
+        if (!target.petId) continue;
+        const auto found = c.nearestByPet_.find(target.petId);
+        if (found == c.nearestByPet_.end()) continue;
+        const auto& creature = found->second;
+        const auto dx = creature.position[0] - target.position[0];
+        const auto dy = creature.position[1] - target.position[1];
+        const auto dz = creature.position[2] - target.position[2];
+        if (dx * dx + dy * dy + dz * dz > 100.0 * 100.0) continue;
+        target.position[0] = creature.position[0];
+        target.position[1] = creature.position[1];
+        target.position[2] = creature.position[2];
+    }
+    // How many times the player has caught every kind of pet.
+    //
+    // The times the game keeps are the count: the list of the pets the
+    // player owns holds one entry for every one of them, and a pet that was
+    // caught twice stands in it twice, so that list is a history and not a
+    // count.
+    for (auto& target : c.targets_) {
+        if (!target.petId) continue;
+        // The codex of the game says how many times the pet was caught: the
+        // level it has reached there is the count of the catches.
+        const auto limit = c.petReportTimes_.find(target.petId);
+        if (limit != c.petReportTimes_.end()) target.caughtLimit = limit->second;
+        const auto catalog = c.catalogInfo_.find(target.petId);
+        if (catalog != c.catalogInfo_.end()) {
+            // The codex answers a number below zero for a kind it has no
+            // record of: such a pet was never caught, so the count is zero and
+            // not the number the codex gave.
+            target.caught = std::max<std::int32_t>(0, catalog->second.first);
+            continue;
+        }
+        // The game does not say: the list of the pets the player owns is the
+        // best that can be said.
+        const auto found = c.caughtRarityFlags_.find(target.petId);
+        target.caught = found == c.caughtRarityFlags_.end()
+            ? 0 : static_cast<std::int32_t>(found->second.list.size());
+    }
+    // The rarity categories with their counts. They are counted before the
+    // columns are cut down, for the categories are the way to widen the list
+    // again: a filter that hides every row must not take the categories with
+    // it.
+    std::map<std::int32_t, std::uint32_t> counts;
+    for (const auto& target : c.targets_) ++counts[target.specialType];
+    // The columns the player has asked to cut the list by.
+    //
+    // A column whose list of values is empty shows every value of it, which is
+    // the same convention the categories use.
+    {
+        std::vector<Target> kept;
+        kept.reserve(c.targets_.size());
+        const auto allowed = [](const auto& list, const auto& value) {
+            return std::find(list.begin(), list.end(), value) != list.end();
+        };
+        for (const auto& target : c.targets_) {
+            if (!c.settings.states.empty() && !allowed(c.settings.states, target.completion)) continue;
+            if (!c.settings.sources.empty() && !allowed(c.settings.sources, target.kind)) continue;
+            if (!c.settings.maps.empty() && !allowed(c.settings.maps, target.worldId)) continue;
+            if (!c.settings.progress.empty()) {
+                // Nothing caught, something caught, or done.
+                std::int32_t step{};
+                if (target.petId && target.caught > 0) {
+                    step = target.caught >= target.caughtLimit ? 2 : 1;
+                }
+                if (!allowed(c.settings.progress, step)) continue;
+            }
+            kept.push_back(target);
+        }
+        c.targets_ = std::move(kept);
+    }
     // The rarest first: the rare pets are what the scan is for.
+    //
+    // The pets the player does not have yet come before the ones it has, and
+    // they are told by their number, so the ones that are missing can be
+    // looked for one after the other.
     std::stable_sort(c.targets_.begin(), c.targets_.end(),
-        [](const Target& left, const Target& right) {
+        [&](const Target& left, const Target& right) {
+            // The rare pets are always at the top: they are what the scan is
+            // for. The ones the player does not have yet come next, and they
+            // are told by their number.
             if (left.specialType != right.specialType) return left.specialType > right.specialType;
+            // A pet that still gives the experience of the codex is worth
+            // catching, and it comes before the ones that have given all of it.
+            // The player reads the list to find the next one to catch, so the
+            // ones that are not done yet are the ones to show first.
+            //
+            // The rule is the count of the catches and the limit of the kind:
+            // the same rule the number in the column is drawn from, so the
+            // rows that are not done are the ones the column calls not done.
+            if (c.settings.preferUnowned) {
+                const auto worth = [](const Target& target) {
+                    if (!target.petId) return false;
+                    // A row the game does not say the count of is not called
+                    // done and is not called worth: it goes with the ones that
+                    // are done, for the number in the column would be empty.
+                    if (target.caught < 0) return false;
+                    return target.caught < target.caughtLimit;
+                };
+                const auto leftWorth = worth(left);
+                const auto rightWorth = worth(right);
+                if (leftWorth != rightWorth) return leftWorth;
+            }
+            if (left.petId != right.petId) {
+                // A row that has no number goes last.
+                if (!left.petId) return false;
+                if (!right.petId) return true;
+                // The number of the codex of the game is the one the player
+                // knows. A pet the codex does not number is sorted by the id
+                // of it, for the order of the ids is the order of the codex
+                // most of the time.
+                const auto leftNumber = c.petIconography_.count(left.petId)
+                    ? c.petIconography_[left.petId] : 0;
+                const auto rightNumber = c.petIconography_.count(right.petId)
+                    ? c.petIconography_[right.petId] : 0;
+                if (leftNumber && rightNumber && leftNumber != rightNumber)
+                    return leftNumber < rightNumber;
+                if (leftNumber && !rightNumber) return true;
+                if (!leftNumber && rightNumber) return false;
+                return left.petId < right.petId;
+            }
             return left.objectId < right.objectId;
         });
+    // The name of a pet carries the number of the codex of the game, for
+    // that is the number the player knows it by.
+    for (auto& target : c.targets_) {
+        if (!target.iconography) continue;
+        const auto mark = "#" + std::to_string(target.iconography);
+        if (target.name.find(mark) != std::string::npos) continue;
+        const auto gap = target.name.find("  ");
+        if (gap == std::string::npos) {
+            target.name = mark + "  " + target.name;
+        } else {
+            target.name = target.name.substr(0, gap) + "  " + mark + target.name.substr(gap);
+        }
+    }
     std::uint32_t index = 0;
     for (auto& target : c.targets_) target.mapId = static_cast<std::int32_t>(++index);
-    model.targets = c.targets_;
-    model.entities = static_cast<std::uint32_t>(model.targets.size());
-    for (const auto& target : model.targets) if (target.specialType) ++model.matched;
+    model.states = std::move(allStates);
+    model.sources = std::move(allSources);
+    model.entities = static_cast<std::uint32_t>(c.targets_.size());
+    for (const auto& target : c.targets_) if (target.specialType) ++model.matched;
     model.entities = c.entities_;
     model.matched = static_cast<std::uint32_t>(c.targets_.size());
     model.types = static_cast<std::uint32_t>(c.catalog.TypeCount());
@@ -4467,10 +7229,22 @@ void Publish(Context& c) {
     model.typeRows = c.catalog.TypeRows();
     model.collectionRows = c.catalog.CollectionRows();
     model.missingNames = c.catalog.MissingNames();
-    // The rarity categories with their counts, the way the collectible plugin
-    // shows its categories.
-    std::map<std::int32_t, std::uint32_t> counts;
-    for (const auto& target : c.targets_) ++counts[target.specialType];
+    // The rare pets of the map, counted from the rows of the list itself.
+    //
+    // The count is taken from the rows and not from the record of the map, for
+    // a row can be left out of the list: the table rows are left out, a group
+    // without a member is left out, a pet that is taken is left out unless the
+    // player asks for it, and the place the game fills with a placeholder is
+    // left out. A number that does not match the list tells the player
+    // nothing.
+    std::uint32_t rareTotal = 0, rareTaken = 0;
+    for (const auto& target : c.targets_) {
+        if (target.specialType <= 0) continue;
+        ++rareTotal;
+        if (target.completion == c.text.Text("state.caught", "Caught")) ++rareTaken;
+    }
+    model.rareTotal = rareTotal;
+    model.rareTaken = rareTaken;
     for (std::int32_t rarity = 0; rarity < kRarityCount; ++rarity) {
         const auto found = counts.find(rarity);
         if (found == counts.end()) continue;
@@ -4511,24 +7285,32 @@ void Publish(Context& c) {
     model.mapIdCount = c.mapIdCount_;
     model.mapObjects = c.wholeMapIdCount_;
     model.mapKnown = c.wholeMapWithServer_;
+    // The rare groups of the whole map. The number belongs to the walk of the
+    // map, for it is the walk that says of a group that it holds a rare one.
     model.mapRare = c.wholeMapRare_;
-    // The rare pets of the map, counted over everything the scans have found,
-    // so the two numbers in the summary cannot disagree.
-    std::uint32_t mapRareTotal = 0;
-    for (const auto& entry : c.known_) if (entry.second.specialType) ++mapRareTotal;
-    model.mapRare = mapRareTotal;
+    model.trackedTotal = c.trackedTotal_;
+    model.trackedKnown = c.trackedKnown_;
+    model.trackedEmpty = c.trackedEmpty_;
     model.petTotal = c.petTotal_;
+    model.sweepFound = static_cast<std::uint32_t>(c.sweepPets_.size());
     model.petKnown = c.petKnown_;
-    // The UI cache is keyed by query filters. Teleport coverage uses spatial
-    // cells of this world's pet groups, independent of which map UI was opened.
-    model.areas = c.cells_;
+    model.areas = c.areas_.empty() ? c.cells_ : c.areas_;
     // The object-type breakdown: which kinds are on this map and how many.
-    for (std::size_t index = 0; index < c.kinds_.size(); ++index) {
-        const auto value = c.kinds_[index];
+    for (std::size_t kindIndex = 0; kindIndex < c.kinds_.size(); ++kindIndex) {
+        const auto value = c.kinds_[kindIndex];
         const auto found = c.kindCounts_.find(value);
         if (found == c.kindCounts_.end() || found->second == 0) continue;
-        const auto name = index < c.kindNames_.size() ? c.kindNames_[index] : std::string("kind");
+        const auto name = kindIndex < c.kindNames_.size() ? c.kindNames_[kindIndex] : std::string("kind");
         model.kindRows.push_back(name + "=" + std::to_string(found->second));
+    }
+    model.targets = std::move(c.targets_);
+    // The model is only replaced when it says something else. A rebuild that
+    // ends in the same rows would make the window start again on the next
+    // frame, and the page and the filters of the player would be lost under
+    // it.
+    {
+        const auto previous = c.model.load();
+        if (previous && *previous == model) return;
     }
     c.model.store(std::make_shared<Model>(std::move(model)));
 }
@@ -4552,7 +7334,6 @@ void Fail(Context& c, const std::string& reason) {
 struct StepFrame {
     Context* c;
     const Runtime* runtime;
-    void* faultAddress{};
 };
 
 void ScanStepBody(void* raw) {
@@ -4607,13 +7388,38 @@ void ScanStepBody(void* raw) {
             // The whole-map list: every pet object of the scene, with the rarity
             // the server rolled for it.
             // The walk is long, so it reports itself now and then.
-            if (c.core && c.core->log && (c.wholeMapIndex_ % 200 == 0)) {
+            if (c.core && c.core->log && c.wholeMapIndex_ > 0 && (c.wholeMapIndex_ % 1000 == 0)) {
                 const std::string detail = "RarityScan: scanning, whole map step " +
                     std::to_string(c.wholeMapIndex_) + " of " + std::to_string(c.wholeMapIds_.size());
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
             }
             const auto whole = ScanWholeMapPets(runtime, c);
             if (whole == Walk::Fatal) { Fail(c, c.detail_); return; }
+            if (whole == Walk::Retry) {
+                // The map is not ready.  The player may be travelling to
+                // another part of it, and the scan waits for that.  It does
+                // not wait forever, for a scan that never ends tells nothing.
+                ++c.mapStalls_;
+                if (c.mapStalls_ == 30) {
+                    if (c.core && c.core->log) {
+                        const std::string detail = "RarityScan: the map is not ready yet: " + c.detail_;
+                        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+                    }
+                    Publish(c);
+                }
+                if (c.mapStalls_ > 600) { Fail(c, "the map never became ready: " + c.detail_); return; }
+                break;
+            }
+            c.mapStalls_ = 0;
+            // The server's cache of the objects it has told about. It is read
+            // again after every walk, for the server sends the objects of a
+            // new piece of the map when the player arrives there, and that is
+            // where the new rolls are.
+            if (c.remoteWanted_) {
+                c.remoteWanted_ = false;
+                const auto remote = ScanRemoteOnly(runtime, c);
+                if (remote == Walk::Fatal) { Fail(c, c.detail_); return; }
+            }
             // The game's own map UI list, when the client has it. It runs once:
             // a scan appends to the target list, so a second run would double
             // every row.
@@ -4626,16 +7432,54 @@ void ScanStepBody(void* raw) {
                 if (specials == Walk::Fatal) { Fail(c, c.detail_); return; }
                 c.specialScanned_ = true;
             }
-            if (!c.wholeMapDone_) {
+            // The rare pets of the enemy groups of the map, and the pets that
+            // are alive right now.
+            //
+            // The game spawns its enemies around the player and takes them
+            // away again when the player walks off, so the living pets only
+            // reach as far as the player can see. The enemy groups of the map
+            // are known the whole time, and the game keeps the rare
+            // appearance of a group in its own tables, so the rare pets of the
+            // whole map are told from those tables.
+            if (!c.liveScanned_) {
+                if (!c.liveScan_ && c.core && c.core->log) {
+                    const std::string detail = "RarityScan: reading the live pets and the enemy groups";
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+                }
+                if (!c.liveScan_) {
+                    Object *world{}, *map{}, *local{}, *server{}, *manager{};
+                    if (WorldState(runtime, c, world, map, local, server, manager)) {
+                        c.groupTargets_.clear();
+                        c.groupRareCount_ = 0;
+                        ScanGroupRarePets(runtime, c, local);
+                    }
+                }
+                const auto live = ScanLivePets(runtime, c);
+                if (live == Walk::Fatal) { c.liveScanned_ = true; c.detail_ = "the live pets cannot be read"; }
+            }
+            // The creatures that are alive around the player. The game holds
+            // the rarity of each of them on the creature itself.
+            //
+            // They come and go: the game spawns them around the player and
+            // takes them away again. They are read on an interval and not on
+            // every frame of the scan, for the game holds a few hundred of
+            // them and every one of them costs a few reads. A frame that reads
+            // them all is a slow frame, and the scan is a long row of frames.
+            {
+                const auto now = Clock::now();
+                if (c.aliveScan_ || now - c.lastAliveRead_ >= std::chrono::milliseconds(250)) {
+                    if (!c.aliveScan_) c.lastAliveRead_ = now;
+                    ReadAliveCreatures(runtime, c);
+                }
+            }
+            if (!c.wholeMapDone_ || c.aliveScan_ || !c.liveScanned_) {
                 if (++c.tick_ % 10 == 0) Publish(c);
                 break;
             }
             // The area coverage, once the map walk is done.
             if (!c.areasDone_) {
-                c.scanStage_ = "map area cache";
                 const auto areas = ScanAreas(runtime, c);
                 if (areas == Walk::Fatal) { c.detail_ = "map areas unavailable"; }
-                c.scanStage_ = "map coverage";
                 const auto cells = ScanCoverage(runtime, c);
                 if (cells == Walk::Fatal) { Fail(c, c.detail_); return; }
                 c.areasDone_ = true;
@@ -4659,10 +7503,75 @@ void ScanStepBody(void* raw) {
                 }
             }
             c.phase_ = Phase::Ready;
+            // The state of every object the server has told about. It is
+            // built here, for the scan is the only thing that changes it.
+            //
+            // The state of a pet is worked out for every record, and not only
+            // for the ones of this scan: a pet that was caught is taken off
+            // the map, so the record of it is never read again, and the state
+            // of the cache would stay the one it had.
+            c.objectCompletion_.clear();
+            for (auto& entry : c.known_) {
+                auto& target = entry.second;
+                const auto wasTaken = target.completion == c.text.Text("state.caught", "Caught");
+                target.completion = CompletionOf(c, target, wasTaken);
+                if (!target.objectId) continue;
+                c.objectCompletion_[std::make_pair(target.worldId, target.objectId)] = target.completion;
+            }
             Publish(c);
-            // The dump is written automatically: it is the fastest way to see
-            // what the game actually returned.
-            c.exportPending_ = true;
+            // The numbers of the scan are written to the log as well, for the
+            // log is where the details of a run belong. The window shows the
+            // ones the player reads while the game runs.
+            if (c.core && c.core->log) {
+                const auto model = c.model.load();
+                if (model) {
+                std::uint32_t areaObjects{}, areaUnknown{};
+                for (const auto& area : model->areas) {
+                    if (area.kind != "grid") continue;
+                    areaObjects += area.total;
+                    areaUnknown += area.unknown;
+                }
+                // How many rows still give the experience of the codex, so the
+                // number of the rows to catch can be read from the log.
+                std::uint32_t worthRows = 0, noneCaught = 0, partlyCaught = 0, doneCaught = 0;
+                for (const auto& target : model->targets) {
+                    if (!target.petId) continue;
+                    if (target.caught <= 0) {
+                        ++noneCaught;
+                    } else if (target.caught < target.caughtLimit) {
+                        ++partlyCaught;
+                    } else {
+                        ++doneCaught;
+                    }
+                    if (target.caught >= 0 && target.caught < target.caughtLimit) ++worthRows;
+                }
+                const std::string detail =
+                    "RarityScan: the scan is done: " + std::to_string(model->entities) +
+                    " map objects, " + std::to_string(model->matched) + " rows in the list, " +
+                    std::to_string(worthRows) + " of them still give experience" +
+                    " (caught 0: " + std::to_string(noneCaught) +
+                    ", caught 1-4: " + std::to_string(partlyCaught) +
+                    ", caught up: " + std::to_string(doneCaught) + "), " +
+                    std::to_string(model->types) + " categories, " + std::to_string(model->entries) +
+                    " catalogue entries; server map cache " + std::to_string(model->remoteGroups) +
+                    " objects and " + std::to_string(model->remoteRareGroups) + " rare groups; map list " +
+                    std::to_string(model->storePets) + "; whole map " + std::to_string(model->mapObjects) +
+                    " objects, " + std::to_string(model->mapKnown) + " with server state, " +
+                    std::to_string(model->mapRare) + " rare; rare pets " + std::to_string(model->rareTotal) +
+                    " in total, " + std::to_string(model->rareTaken) + " taken; areas " +
+                    std::to_string(model->areas.size()) + ", " + std::to_string(areaObjects) +
+                    " objects, " + std::to_string(areaUnknown) + " not covered; the record of the map holds " +
+                    std::to_string(model->trackedTotal) + " groups, " + std::to_string(model->trackedKnown) +
+                    " of them with a pet and " + std::to_string(model->trackedEmpty) +
+                    " without one; the game shows the enemies within " + std::to_string(c.aoiRange_) +
+                    " metres and keeps them within " + std::to_string(c.aoiVisibleRange_) + " metres";
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+                }
+            }
+            // The record of the map is written after the scan, for the server
+            // sends the objects of an area only once: the record is what the
+            // next session reads, and without it the walk starts from nothing.
+            SaveKnown(c);
             // A pet that was caught a moment ago is still in the client's copy
             // of the server state, so the scan is repeated once after a short
             // wait to let that state arrive. It happens once per scan the
@@ -4685,13 +7594,11 @@ bool GuardedStep(void* raw) noexcept {
     __try {
         ScanStepBody(raw);
         return true;
-    } __except ((frame.faultAddress = GetExceptionInformation()->ExceptionRecord->ExceptionAddress),
-            EXCEPTION_EXECUTE_HANDLER) {
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         // The message is built in a plain buffer: a fault must not allocate.
         char message[192]{};
-        std::snprintf(message, sizeof(message),
-            "RarityScan: scan fault, phase %d, step %s, code %08lx, address %p",
-            static_cast<int>(c.phase_), c.scanStage_, GetExceptionCode(), frame.faultAddress);
+        std::snprintf(message, sizeof(message), "RarityScan: a fault in the scan, phase %d, it stops here",
+            static_cast<int>(c.phase_));
         if (c.core && c.core->log)
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_ERROR, StringView(message));
         c.faulted_ = true;
@@ -4699,6 +7606,13 @@ bool GuardedStep(void* raw) noexcept {
     }
 }
 
+// The game's callback. It runs the scan under the guard, so that a fault in
+// the game's memory does not take the game down.
+
+// The catch itself, in the thread of the game.
+//
+// The player has been sent to the place of a pet of the list, and the pet
+// that stands there is caught by the protocol of the game.
 void PublishCapture(Context& c, CaptureUiState state, std::string reason = {}) {
     auto view = std::make_shared<CaptureView>();
     view->state = state;
@@ -4752,6 +7666,20 @@ void TickAoiDiagnostics(const Runtime& runtime, Context& c) noexcept {
 }
 
 void FinishCapture(Context& c, bool success, std::string reason = {}) {
+    if (success) {
+        const auto found = c.groupMembers_.find({c.captureCandidate_.worldId, c.captureCandidate_.objectId});
+        if (found != c.groupMembers_.end()) {
+            for (auto& member : found->second) {
+                if (member.memberIndex != c.captureCandidate_.memberIndex ||
+                    member.rarity != c.captureCandidate_.specialType) continue;
+                const auto pet = c.enemyBasePet_.find(member.configId);
+                if (pet != c.enemyBasePet_.end() && pet->second == c.captureCandidate_.petId)
+                    member.caught = true;
+            }
+            Publish(c);
+            SaveKnown(c);
+        }
+    }
     c.captureActive_ = false;
     c.captureTravelPending_ = false;
     c.captureStarted_ = false;
@@ -5188,19 +8116,46 @@ CabbirdStatusV1 CABBIRD_CALL CaptureRuntimeWork(void* user, const CabbirdIl2CppA
 CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* user, const CabbirdIl2CppApiV1* api) noexcept {
     auto& c = *static_cast<Context*>(user);
     const Runtime runtime(*api);
-    if (c.clearMapRequested.exchange(false)) {
-        c.known_.clear();
-        c.knownLoaded_ = true;
-        c.petIds_.clear();
-        c.petTotal_ = c.petKnown_ = 0;
-        SaveKnown(c);
+    // The record of the map was read while the plugin loaded.  It is not read
+    // here: that is a pause of the game, and this runs on the thread of the
+    // game.
+    // Whether the game is loading a new area.
+    //
+    // The transfer of the player takes seconds when the area is far away,
+    // and the groups of the new area are not there while it runs. The game
+    // says so itself: the flow of the transfer is running.
+    {
+        auto* flowClass = runtime.FindClassAnyImage("Azur.Gameplay.Flows", "GameFlow");
+        const auto* loadingMethod = flowClass
+            ? runtime.FindMethodBySignature(flowClass, "get_inLoading", {}) : nullptr;
+        bool loading{};
+        if (loadingMethod) Value(runtime, loadingMethod, nullptr, nullptr, loading);
+        c.loading_ = loading;
     }
-    LoadKnown(c);
-    RefreshPetProgress(runtime, c);
-    if (c.exportPending_) {
-        c.exportPending_ = false;
-        WriteDump(runtime, c);
-        SaveKnown(c);
+    // The codex of the game is read now and then, so the count of the
+    // catches follows the game while it runs. A second is enough: the game
+    // itself is not quicker than that.
+    {
+        const auto now = Clock::now();
+        if (now - c.lastCatalogRead_ > std::chrono::seconds(1)) {
+            const bool first = c.lastCatalogRead_ == Clock::time_point{};
+            c.lastCatalogRead_ = now;
+            const auto started = Clock::now();
+            const bool changed = ReadCatalog(runtime, c);
+            const auto spent = std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - started).count();
+            if (changed) Publish(c);
+            // The time the read took is said once, so the cost of it is
+            // known.
+            if (first || changed) {
+                if (c.core && c.core->log) {
+                    const std::string detail = "RarityScan: the codex was read in " +
+                        std::to_string(spent / 1000) + " ms for " +
+                        std::to_string(c.catalogInfo_.size()) + " kinds";
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+                }
+            }
+        }
     }
     StepFrame frame{&c, &runtime};
     if (!GuardedStep(&frame)) {
@@ -5216,248 +8171,371 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* user, const CabbirdIl2CppApiV1* a
 // Catalogue export
 // ---------------------------------------------------------------------------
 
-// The state directory of the plugin, as the host manages it.
+// The directory the host keeps for this plugin.
 //
-// Cabbird 1.1 maps the plugin image into the process by hand instead of
-// letting the Windows loader do it, so the image is not in the loader's module
-// list and the address of a function in it cannot be turned into a module
-// handle. The host knows where the package and the plugin's state live, so it
-// is asked instead. The module handle path is kept as a fallback for hosts
-// that do not answer.
-// A wide path as text, for the log.
-std::string Narrow(const std::wstring& path) {
-    if (path.empty()) return {};
-    const auto size = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
-        nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return {};
-    std::string text(static_cast<std::size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
-        text.data(), size, nullptr, nullptr);
-    return text;
-}
-
-std::wstring HostDirectory(const CabbirdCoreServiceV1* core, const CabbirdPluginStateServiceV1* state,
-    bool stateDirectory) {
-    // The two services answer in the same shape: a UTF-8 path and its size.
-    const auto widen = [](const std::string& path) -> std::wstring {
-        if (path.empty()) return {};
-        // The host counts the terminating null in the size it reports, and a
-        // multi-byte character is three bytes in UTF-8 but one in UTF-16. So
-        // the nulls are dropped first and the width is asked for separately.
-        std::string text = path;
-        while (!text.empty() && text.back() == '\0') text.pop_back();
-        if (text.empty()) return {};
-        const auto characters = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-            nullptr, 0);
-        if (characters <= 0) return {};
-        std::wstring wide(static_cast<std::size_t>(characters), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-            wide.data(), characters);
-        while (!wide.empty() && wide.back() == L'\0') wide.pop_back();
-        while (wide.size() > 1 && (wide.back() == L'\\' || wide.back() == L'/')) wide.pop_back();
-        if (wide.empty()) return {};
-        wide.push_back(L'\\');
-        return wide;
-    };
-    if (stateDirectory) {
-        if (state && state->directory) {
-            std::vector<char> buffer(4096);
-            size_t size = buffer.size();
-            const auto status = state->directory(state->user, buffer.data(), &size);
-            if (status.code == CABBIRD_STATUS_V1_OK && size > 0 && size < buffer.size())
-                return widen(std::string(buffer.data(), size));
-        }
-    } else if (core && core->plugin_directory) {
-        std::vector<char> buffer(4096);
-        size_t size = buffer.size();
-        const auto status = core->plugin_directory(core->user, buffer.data(), &size);
-        if (status.code == CABBIRD_STATUS_V1_OK && size > 0 && size < buffer.size())
-            return widen(std::string(buffer.data(), size));
-    }
-    // The older path: the plugin's own module tells where it sits.
-    HMODULE module{};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&HostDirectory), &module)) return {};
-    std::vector<wchar_t> buffer(MAX_PATH * 4);
-    const auto length = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
-    if (length == 0 || length >= buffer.size()) return {};
-    std::wstring path(buffer.data(), length);
-    const auto slash = path.find_last_of(L'\\');
-    if (slash == std::wstring::npos) return {};
-    path.resize(slash + 1);
-    return path;
-}
-
-// The accessors of one class. The IL2CPP surface has no field enumeration,
-// but the method list is readable, and a table row's getters ARE its fields.
-Json ClassMethods(const Runtime& runtime, const char* namespaze, const char* name) {
-    Json out = Json::array();
-    auto* klass = runtime.FindClassAnyImage(namespaze, name);
-    if (!klass) return out;
-    const auto& api = runtime.Functions();
-    void* iterator{};
-    while (const auto* method = api.il2cpp_class_get_methods(klass, &iterator)) {
-        const auto* methodName = api.il2cpp_method_get_name(method);
-        if (!methodName) continue;
-        std::string signature = methodName;
-        signature += "(";
-        for (std::uint32_t index{}; index < api.il2cpp_method_get_param_count(method); ++index) {
-            if (index) signature += ",";
-            signature += runtime.TypeName(api.il2cpp_method_get_param(method, index));
-        }
-        signature += ") -> ";
-        signature += runtime.TypeName(api.il2cpp_method_get_return_type(method));
-        out.push_back(std::move(signature));
-    }
-    return out;
-}
-
-// The host loads plugins from a per-session cache directory, so the dump and
-// the accumulated list are written to the host's own state directory, which
-// survives a session and is not watched as a plugin package.
-//
-// The host keeps a state directory per plugin, so the list is kept there. The
-// older location, next to the host's own files, is used when the host does not
-// provide one.
+// The host hands it over while the plugin loads, and it is the only place the
+// plugin writes: the plugin's own package directory is watched by the host,
+// and the directory next to the host's own files belongs to the host. A host
+// that gives no directory is a host the plugin does not write to.
 std::wstring RuntimeRoot(Context& c) {
-    // The directory the host handed over while the plugin loaded.
-    if (!c.stateDirectory_.empty()) return c.stateDirectory_;
-    const auto own = HostDirectory(c.core, c.state, true);
-    if (!own.empty()) {
-        c.stateDirectory_ = own;
-        return own;
-    }
-    // Without that service the directory next to the host's own files is used.
-    // The plugin's own package directory is never used: the host watches it.
-    auto path = HostDirectory(c.core, c.state, false);
-    if (path.empty()) return {};
-    // The directory ends with a separator; drop it so the last component can
-    // be removed while walking up.
-    while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
-    for (int level = 0; level < 12; ++level) {
-        const auto candidate = path + L"\\Cabbird.Core.dll";
-        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            const auto stateDirectory = path + L"\\state\\RarityScan\\";
-            CreateDirectoryW(stateDirectory.c_str(), nullptr);
-            return stateDirectory;
-        }
-        const auto slash = path.find_last_of(L'\\');
-        if (slash == std::wstring::npos || slash < 3) break;
-        path.resize(slash);
-    }
-    return {};
+    return c.stateDirectory_;
 }
 
-void ReadMapData(Context& c, std::istream& file);
-
-void LoadMapData(Context& c) {
-    c.pluginDirectory_ = HostDirectory(c.core, c.state, false);
-    if (c.pluginDirectory_.empty()) {
-        if (c.core && c.core->log)
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                StringView("RarityScan: the plugin directory is unavailable"));
-        return;
-    }
-
-    const auto directory = Narrow(c.pluginDirectory_);
-    if (c.core && c.core->log) {
-        const std::string detail = "RarityScan: the plugin is in " + directory;
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-    }
-    const auto path = c.pluginDirectory_ + L"assets\\map-data.txt";
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        const std::string detail = "RarityScan: the path of the map of the plugin is not read: " +
-            Narrow(path);
-        if (c.core && c.core->log) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        return;
-    }
-
-    ReadMapData(c, file);
-}
-
+// The map that came with the plugin.
+//
+// The places of the pets do not change from one day to the next: the group
+// holds its pets in the same places, and the rarity of them is what the
+// server rolls every day. So the map of the places can be shipped with the
+// plugin, and the player has the map of the pets without walking it over.
+//
+// The rarity of a pet is not in that map: the server rolls it again every
+// day, and the plugin reads it from the server, which is the only place it
+// is true.
 void LoadCaptureScript(Context& c) {
     if (c.pluginDirectory_.empty()) return;
-    const auto path = c.pluginDirectory_ + L"assets\\capture.lua";
+    const auto path = std::filesystem::u8path(c.pluginDirectory_) / "assets" / "capture.lua";
     std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        if (c.core && c.core->log) {
-            const std::string detail = "RarityScan: capture script is missing: " + Narrow(path);
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
-        return;
-    }
-
-    constexpr std::size_t kMaxCaptureScriptBytes = 64 * 1024;
+    if (!file) return;
     std::string source(std::istreambuf_iterator<char>(file), {});
-    if (source.empty() || source.size() > kMaxCaptureScriptBytes) {
-        if (c.core && c.core->log)
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                StringView("RarityScan: capture script has an invalid size"));
-        return;
-    }
-    c.captureScript_ = std::move(source);
+    if (!source.empty() && source.size() <= 128U * 1024U) c.captureScript_ = std::move(source);
 }
 
-void ReadMapData(Context& c, std::istream& file) {
-    std::string line;
-    while (std::getline(file, line)) {
-        std::istringstream row(line);
-        std::int32_t worldId{}, objectId{};
-        if (!(row >> worldId >> objectId) || worldId <= 0 || objectId <= 0) continue;
-        ++c.mapDataGroups_;
-        auto& points = c.mapData_[{worldId, objectId}];
-        std::string token;
-        while (row >> token) {
-            MapMemberPoint point;
-            if (sscanf_s(token.c_str(), "%d:%f,%f,%f", &point.enemyId,
-                    &point.position.x, &point.position.y, &point.position.z) != 4 || point.enemyId <= 0 ||
-                !std::isfinite(point.position.x) || !std::isfinite(point.position.y) ||
-                !std::isfinite(point.position.z)) continue;
-            points.push_back(point);
+void LoadMapData(Context& c) {
+    if (c.mapDataLoaded_) return;
+    c.mapDataLoaded_ = true;
+    const auto say = [&](const std::string& text) {
+        if (c.core && c.core->log) {
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(text));
         }
-        if (points.empty()) ++c.mapDataEmpty_;
-        else ++c.mapDataWithPets_;
+    };
+    std::string directory = c.pluginDirectory_;
+    if (directory.empty()) {
+        say("RarityScan: the map of the plugin cannot be read, the host does not say where the plugin is");
+        return;
     }
-
-    SYSTEMTIME local{};
-    GetLocalTime(&local);
-    char date[32]{};
-    std::snprintf(date, sizeof(date), "%04u-%02u-%02u %02u:%02u",
-        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute);
-    c.mapDataDate_ = date;
+    say("RarityScan: the plugin is in " + directory);
+    while (!directory.empty() && (directory.back() == '\\' || directory.back() == '/'))
+        directory.pop_back();
+    if (directory.empty()) return;
+    directory += "\\assets\\map-data.txt";
+    // The host says where the plugin is in utf-8, and the path holds the
+    // Chinese name of the place the game is in. A narrow path is read as the
+    // codepage of the system, and the file is not found: the path is wide.
+    std::wstring widePath;
+    {
+        const auto characters = MultiByteToWideChar(CP_UTF8, 0, directory.c_str(),
+            static_cast<int>(directory.size()), nullptr, 0);
+        if (characters > 0) {
+            widePath.assign(static_cast<std::size_t>(characters), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, directory.c_str(), static_cast<int>(directory.size()),
+                widePath.data(), characters);
+        }
+    }
+    if (widePath.empty()) {
+        say("RarityScan: the path of the map of the plugin is not read: " + directory);
+        return;
+    }
+    std::ifstream file(widePath, std::ios::binary);
+    if (!file) {
+        say("RarityScan: the map of the plugin is not there: " + directory);
+        return;
+    }
+    std::uint32_t groups = 0;
+    try {
+        std::string line;
+        while (std::getline(file, line)) {
+            if (line.empty()) continue;
+            std::istringstream stream(line);
+            std::int32_t worldId{};
+            std::int32_t objectId{};
+            if (!(stream >> worldId >> objectId)) continue;
+            const auto key = std::make_pair(worldId, objectId);
+            if (c.groupMembers_.count(key)) continue;
+            std::vector<GroupMember> members;
+            std::string member;
+            while (stream >> member) {
+                // The kind of the pet and the place it stands at.
+                const auto colon = member.find(':');
+                if (colon == std::string::npos) continue;
+                GroupMember entry;
+                entry.memberIndex = static_cast<std::int32_t>(members.size());
+                try {
+                    entry.configId = std::stoi(member.substr(0, colon));
+                } catch (...) { continue; }
+                const auto rest = member.substr(colon + 1);
+                const auto first = rest.find(',');
+                if (first == std::string::npos) continue;
+                const auto second = rest.find(',', first + 1);
+                if (second == std::string::npos) continue;
+                try {
+                    entry.position[0] = std::stod(rest.substr(0, first));
+                    entry.position[1] = std::stod(rest.substr(first + 1, second - first - 1));
+                    entry.position[2] = std::stod(rest.substr(second + 1));
+                } catch (...) { continue; }
+                if (!std::isfinite(entry.position[0]) || !std::isfinite(entry.position[1]) ||
+                        !std::isfinite(entry.position[2])) continue;
+                members.push_back(entry);
+            }
+            if (members.empty()) continue;
+            c.groupMembers_[key] = std::move(members);
+            c.mapDataGroups_ += 1;
+            ++groups;
+        }
+    } catch (...) {}
+    if (c.core && c.core->log) {
+        const std::string detail = "RarityScan: the map of the plugin holds " +
+            std::to_string(groups) + " groups";
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+    }
 }
 
 // The accumulated list survives a restart: the server sends an area's objects
 // only once, so the map's list is built over many sessions.
+//
+// It is read through the storage of the host, from the directory the host
+// keeps for this plugin. The reading happens while the plugin loads, which is
+// not the game domain.
 void LoadKnown(Context& c) {
     if (c.knownLoaded_) return;
     c.knownLoaded_ = true;
-    const auto directory = RuntimeRoot(c);
-    if (directory.empty()) return;
-    const auto path = directory + L"rarity-scan-cache.json";
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return;
+    if (!c.storage || !c.storage->read) return;
+    // The record is a large document, so the size is asked for first.
+    std::size_t size{};
+    const auto sizing = c.storage->read(c.storage->user, StringView("rarity-scan-cache.json"), {}, &size);
+    if ((!Succeeded(sizing) && sizing.code != CABBIRD_STATUS_V1_BUFFER_TOO_SMALL) || !size ||
+        size > 4U * 1024U * 1024U) {
+        return;
+    }
+    std::vector<std::uint8_t> bytes(size);
+    size_t read = bytes.size();
+    const auto status = c.storage->read(c.storage->user, StringView("rarity-scan-cache.json"),
+        {bytes.data(), bytes.size()}, &read);
+    if (!Succeeded(status) || !read) return;
     try {
-        Json cache = Json::parse(file);
-        if (!cache.is_object() || !cache.contains("pets") || !cache["pets"].is_object()) return;
+        Json cache = Json::parse(bytes.begin(), bytes.begin() + read);
+        if (!cache.is_object()) return;
+        // The day of the record.
+        if (cache.contains("day") && cache["day"].is_string()) c.cacheDay_ = cache["day"].get<std::string>();
+        // A record without a day is a record of today: it was written before
+        // the day was written into it.
+        if (c.cacheDay_.empty()) c.cacheDay_ = Today();
+        // The members of the groups the walk has reached.
+        //
+        // The key of a group carries the map. A record that was written
+        // before the map was in the key is read the old way: the map of such
+        // a group is found by where its members stand, for the groups of the
+        // different maps stand in their own places.
+        std::vector<std::pair<std::int32_t, std::vector<GroupMember>>> legacy;
+        if (cache.contains("groups") && cache["groups"].is_object()) {
+            for (const auto& entry : cache["groups"].items()) {
+                if (!entry.value().is_array()) continue;
+                std::int32_t objectId{};
+                std::int32_t worldId{};
+                bool withMap = false;
+                const auto colon = entry.key().find(':');
+                if (colon != std::string::npos) {
+                    try {
+                        worldId = std::stoi(entry.key().substr(0, colon));
+                        objectId = std::stoi(entry.key().substr(colon + 1));
+                        withMap = true;
+                    } catch (...) { continue; }
+                } else {
+                    try { objectId = std::stoi(entry.key()); } catch (...) { continue; }
+                }
+                std::vector<GroupMember> members;
+                const auto& list = entry.value();
+                for (std::size_t number = 0; number < list.size(); ++number) {
+                    const auto& value = list[number];
+                    if (!value.is_object()) continue;
+                    GroupMember member;
+                    member.memberIndex = value.value("member", static_cast<std::int32_t>(number));
+                    if (member.memberIndex < 0) member.memberIndex = static_cast<std::int32_t>(number);
+                    member.configId = value.value("configId", 0);
+                    member.rarity = value.value("rarity", 0);
+                    member.colorfulId = value.value("colorfulId", 0);
+                    member.caught = value.value("caught", false);
+                    if (c.cacheDay_ != Today()) {
+                        member.rarity = 0;
+                        member.colorfulId = 0;
+                        member.caught = false;
+                    }
+                    if (value.contains("position") && value["position"].is_array()) {
+                        const auto& numbers = value["position"];
+                        for (std::size_t index = 0; index < numbers.size() && index < 3; ++index)
+                            member.position[index] = numbers[index].get<double>();
+                    }
+                    members.push_back(member);
+                }
+                // The one place the game fills with a placeholder is left out
+                // of the record as well. The record was written before the
+                // place was known, or the walk of the map did not pass it, and
+                // a member of it that comes back would be a row the player
+                // cannot act on.
+                members.erase(std::remove_if(members.begin(), members.end(),
+                    [](const GroupMember& member) {
+                        return (member.rarity == 4 || member.rarity == 5) &&
+                            IsBlockedPlace(member.position[0], member.position[1], member.position[2]);
+                    }), members.end());
+                if (members.empty()) continue;
+                if (withMap) {
+                    c.groupMembers_[std::make_pair(worldId, objectId)] = std::move(members);
+                } else {
+                    legacy.emplace_back(objectId, std::move(members));
+                }
+            }
+        }
+        // The mark of every group.
+        if (cache.contains("marks") && cache["marks"].is_object()) {
+            for (const auto& entry : cache["marks"].items()) {
+                if (!entry.value().is_string()) continue;
+                const auto text = entry.value().get<std::string>();
+                const auto bar = entry.key().find('|');
+                if (bar == std::string::npos) continue;
+                std::int32_t worldId{};
+                std::int32_t objectId{};
+                try {
+                    worldId = std::stoi(entry.key().substr(0, bar));
+                    const auto colon = text.find(':');
+                    if (colon == std::string::npos) continue;
+                    objectId = std::stoi(text.substr(colon + 1));
+                } catch (...) { continue; }
+                c.groupMarks_[std::make_pair(worldId, entry.key().substr(bar + 1))] =
+                    std::make_pair(worldId, objectId);
+            }
+        }
+        // The groups of a record that was written before the map was in the
+        // key find their map.
+        //
+        // The mark of a group is what says which group it is: the members of
+        // it and the places they stand at. The list of the pets the server
+        // has told about holds the mark of every group of every map, for
+        // that list says what each group of each map holds.
+        //
+        // A group whose mark is not in that list is left out: the map of
+        // it is not known, and a row that says the wrong map sends the
+        // player to a place where nothing stands.
+        const auto migrateLegacy = [&]() {
+            if (legacy.empty()) return;
+            // The mark of every group of every map.
+            std::map<std::string, std::int32_t> marksOfMaps;
+            for (const auto& entry : c.known_) {
+                const auto& target = entry.second;
+                if (!target.worldId || !target.objectId) continue;
+                const auto known = c.groupMembers_.find(std::make_pair(target.worldId,
+                    target.objectId));
+                if (known == c.groupMembers_.end() || known->second.empty()) continue;
+                marksOfMaps[GroupMark(known->second)] = target.worldId;
+            }
+            std::uint32_t placed = 0, left = 0;
+            for (const auto& entry : legacy) {
+                const auto mark = GroupMark(entry.second);
+                const auto found = marksOfMaps.find(mark);
+                if (found == marksOfMaps.end()) {
+                    ++left;
+                    continue;
+                }
+                c.groupMembers_[std::make_pair(found->second, entry.first)] = entry.second;
+                ++placed;
+            }
+            if (c.core && c.core->log) {
+                const std::string detail = std::string("RarityScan: the record of the map was made ") +
+                    "before the map was in its key; " + std::to_string(placed) +
+                    " groups found their map, " + std::to_string(left) + " did not";
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            }
+        };
+        // The groups the walk has come to. The answer is about the day the
+        // walk was made: the rare pets are new every day, so a group that
+        // held nothing then may hold one now.
+        if (c.cacheDay_ == Today() && cache.contains("visited") && cache["visited"].is_array()) {
+            const auto& list = cache["visited"];
+            for (std::size_t number = 0; number < list.size(); ++number) {
+                if (list[number].is_number_integer()) {
+                    // A record that was written before the map was in the key.
+                    c.visitedGroups_.insert(std::make_pair(c.worldId_,
+                        list[number].get<std::int32_t>()));
+                    continue;
+                }
+                if (!list[number].is_string()) continue;
+                const auto text = list[number].get<std::string>();
+                const auto colon = text.find(':');
+                if (colon == std::string::npos) continue;
+                std::int32_t worldId{};
+                std::int32_t objectId{};
+                try {
+                    worldId = std::stoi(text.substr(0, colon));
+                    objectId = std::stoi(text.substr(colon + 1));
+                } catch (...) { continue; }
+                c.visitedGroups_.insert(std::make_pair(worldId, objectId));
+            }
+        }
+        // What every group says about its rare member.
+        if (c.cacheDay_ == Today() && cache.contains("rares") && cache["rares"].is_object()) {
+            for (const auto& entry : cache["rares"].items()) {
+                if (!entry.value().is_object()) continue;
+                std::int32_t worldId{};
+                std::int32_t objectId{};
+                const auto colon = entry.key().find(':');
+                if (colon == std::string::npos) {
+                    // A record that was written before the map was in the key.
+                    try { objectId = std::stoi(entry.key()); } catch (...) { continue; }
+                    worldId = c.worldId_;
+                } else {
+                    try {
+                        worldId = std::stoi(entry.key().substr(0, colon));
+                        objectId = std::stoi(entry.key().substr(colon + 1));
+                    } catch (...) { continue; }
+                }
+                c.groupRares_[std::make_pair(worldId, objectId)] = {entry.value().value("index", 0),
+                    entry.value().value("rarity", 0)};
+            }
+        }
+        // The objects whose pet was taken. They are the places a walk must not
+        // show again, and the record is where they are kept.
+        if (c.cacheDay_ == Today() && cache.contains("taken") && cache["taken"].is_array()) {
+            for (const auto& entry : cache["taken"]) {
+                if (!entry.is_string()) continue;
+                const auto text = entry.get<std::string>();
+                const auto colon = text.find(':');
+                if (colon == std::string::npos) continue;
+                try {
+                    const auto worldId = std::stoi(text.substr(0, colon));
+                    const auto objectId = std::stoi(text.substr(colon + 1));
+                    if (worldId && objectId) c.goneGroups_.insert(std::make_pair(worldId, objectId));
+                } catch (...) { continue; }
+            }
+        }
+        if (!cache.contains("pets") || !cache["pets"].is_object()) {
+            migrateLegacy();
+            return;
+        }
+        // The pets are read into a list of their own first, and the groups
+        // of the old record find their map before the list is filled: a
+        // group that has not found its map is left out, and the list must
+        // not lose the pets of it because of that.
+        std::vector<std::pair<std::string, Json>> pets;
         for (const auto& entry : cache["pets"].items()) {
-            if (!entry.value().is_object()) continue;
+            pets.emplace_back(entry.key(), entry.value());
+        }
+        for (const auto& pet : pets) {
+            const auto& value = pet.second;
+            if (!value.is_object()) continue;
             Target target;
-            target.objectId = entry.value().value("objectId", 0);
-            target.specialType = entry.value().value("specialType", 0);
-            target.specialValue = entry.value().value("specialValue", 0);
-            target.colorfulId = entry.value().value("colorfulId", 0);
-            target.groupId = entry.value().value("groupId", 0);
-            target.memberIndex = entry.value().value("member", -1);
-            target.petId = entry.value().value("petId", 0);
+            target.objectId = value.value("objectId", 0);
+            target.specialType = value.value("specialType", 0);
+            target.specialValue = value.value("specialValue", 0);
+            target.colorfulId = value.value("colorfulId", 0);
+            target.groupId = value.value("groupId", 0);
+            target.memberIndex = value.value("member", -1);
+            target.petId = value.value("petId", 0);
+            target.enemyId = value.value("enemyId", 0);
             target.rarity = RarityLabel(target.specialType);
             target.category = target.rarity;
-            target.kind = entry.value().value("kind", std::string("map"));
-            target.name = entry.value().value("name", std::string());
+            target.kind = value.value("kind", std::string("map"));
+            target.name = value.value("name", std::string());
             // The bare name is kept beside the shown one: the search runs over
             // it, and it is what a live entity is matched with.
-            target.petName = entry.value().value("petName", std::string());
+            target.petName = value.value("petName", std::string());
             // A record from an older version carries the ids in the name, and
             // sometimes in the name field of its own. A name that starts with
             // the id of an object is not a name.
@@ -5478,199 +8556,269 @@ void LoadKnown(Context& c) {
                     target.petName = target.name;
                 }
             }
-            target.completion = entry.value().value("completion", std::string("\u672a\u5b8c\u6210"));
-            target.worldId = entry.value().value("worldId", 0);
-            target.pointId = entry.value().value("pointId", 0);
-            // A saved destination needs a new observation before it is live.
-            if (target.completion != "\u5df2\u5b8c\u6210") target.completion = "\u672a\u77e5";
-            if (entry.value().contains("position") && entry.value()["position"].is_array()) {
-                const auto& values = entry.value()["position"];
+            // The state of the pet: whether it was caught. The text of the
+            // state is the one of the language of this session, for the text
+            // of the cache was written in the language of the session that
+            // wrote it. The flag beside it says the same thing without a
+            // language, so a record written in one language is read in
+            // another.
+            const auto caughtText = c.text.Text("state.caught", "Caught");
+            const auto stored = value.value("completion", std::string());
+            const auto wasCaught = value.value("caught", false) || stored == caughtText ||
+                stored == "\u5df2\u5b8c\u6210";
+            target.completion = wasCaught ? caughtText : c.text.Text("state.unknown", "Unknown");
+            if (c.cacheDay_ != Today()) {
+                target.specialType = target.specialValue = target.colorfulId = 0;
+                target.completion = c.text.Text("state.unknown", "Unknown");
+                target.rarity = target.category = RarityLabel(0);
+            }
+            target.worldId = value.value("worldId", 0);
+            target.pointId = value.value("pointId", 0);
+            if (value.contains("position") && value["position"].is_array()) {
+                const auto& values = value["position"];
                 for (std::size_t index = 0; index < values.size() && index < 3; ++index)
                     target.position[index] = values[index].get<double>();
             }
             if (target.objectId > 0) {
-                c.known_[{target.worldId, target.objectId, target.memberIndex}] = std::move(target);
+                // The rows of the tables are only what a group would hold.
+                // The walk of the map gives every group it reaches rows of
+                // its own, with the places the members of it stand at, and a
+                // group the walk has not reached is not a group of enemies
+                // at all: the table of the map holds more than the groups,
+                // and a row of the rest sends the player to an empty place.
+                if (target.memberIndex >= 0) {
+                    c.legacyMembers_.push_back(std::move(target));
+                } else {
+                    c.known_[std::make_pair(target.worldId, target.objectId)] = std::move(target);
+                }
             }
         }
-        ResolveKnownPets(c);
+        // The coarse mark of every group.
+        if (cache.contains("coarse") && cache["coarse"].is_object()) {
+            for (const auto& entry : cache["coarse"].items()) {
+                if (!entry.value().is_string()) continue;
+                const auto text = entry.value().get<std::string>();
+                const auto bar = entry.key().find('|');
+                if (bar == std::string::npos) continue;
+                std::int32_t worldId{};
+                std::int32_t objectId{};
+                try {
+                    worldId = std::stoi(entry.key().substr(0, bar));
+                    const auto colon = text.find(':');
+                    if (colon == std::string::npos) continue;
+                    objectId = std::stoi(text.substr(colon + 1));
+                } catch (...) { continue; }
+                c.coarseMarks_[std::make_pair(worldId, entry.key().substr(bar + 1))] =
+                    std::make_pair(worldId, objectId);
+            }
+        }
+        // The groups of the old record find their map after the list of the
+        // pets is read, for that list says what each group of each map
+        // holds, and the mark of a group is what says which group it is.
+        migrateLegacy();
     } catch (...) {}
 }
 
-void SaveKnown(Context& c) {
-    const auto directory = RuntimeRoot(c);
-    if (directory.empty()) return;
-    const auto path = directory + L"rarity-scan-cache.json";
+// The record of the map, as a document.
+//
+// The document is made in the game domain, for it is made of what the game
+// has told the plugin, and the way the settings are saved is the same: the
+// document is made where the state is, and the writing of it is given to the
+// worker domain, for the game domain must not do file I/O.
+std::string BuildCache(Context& c) {
     try {
     Json cache = Json::object();
+    // The day of the record. The places of the pets do not change from one
+    // day to the next, but which pets are there does.
+    cache["day"] = Today();
     Json pets = Json::object();
+    const auto caughtText = c.text.Text("state.caught", "Caught");
     for (const auto& entry : c.known_) {
         const auto& target = entry.second;
         // The key carries the map as well: the same object id stands for a
         // different pet on another map.
-        pets[std::to_string(target.worldId) + ":" + std::to_string(target.objectId) +
-            ":" + std::to_string(target.memberIndex)] =
+        pets[std::to_string(target.worldId) + ":" + std::to_string(target.objectId)] =
             {{"objectId", target.objectId}, {"specialType", target.specialType},
             {"specialValue", target.specialValue}, {"colorfulId", target.colorfulId}, {"groupId", target.groupId},
-            {"member", target.memberIndex},
-            {"petId", target.petId}, {"kind", target.kind}, {"name", target.name},
+            {"petId", target.petId}, {"enemyId", target.enemyId},
+            {"kind", target.kind}, {"name", target.name},
             {"petName", target.petName},
             {"completion", target.completion},
+            // Whether the pet was caught, without a language: the text of the
+            // state is the one of the session that wrote the record, and the
+            // record is read in a session of another language sometimes.
+            {"caught", target.completion == caughtText},
             {"worldId", target.worldId}, {"pointId", target.pointId},
             {"position", {target.position[0], target.position[1], target.position[2]}}};
     }
+    for (const auto& target : c.legacyMembers_) {
+        if (c.groupMembers_.contains({target.worldId, target.objectId})) continue;
+        pets[std::to_string(target.worldId) + ":" + std::to_string(target.objectId) + ":" +
+            std::to_string(target.memberIndex)] = {
+                {"objectId", target.objectId}, {"member", target.memberIndex},
+                {"worldId", target.worldId}, {"petId", target.petId}, {"kind", target.kind},
+                {"name", target.name}, {"petName", target.petName}, {"completion", target.completion},
+                {"specialType", target.specialType}, {"specialValue", target.specialValue},
+                {"colorfulId", target.colorfulId},
+                {"position", {target.position[0], target.position[1], target.position[2]}}};
+    }
     cache["pets"] = std::move(pets);
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file) return;
-    file << cache.dump(2);
+    // The members of the groups the walk has reached.
+    Json groups = Json::object();
+    for (const auto& entry : c.groupMembers_) {
+        // A group whose map is not known is left out: a row that says the
+        // wrong map sends the player to a place where nothing stands.
+        if (!entry.first.first) continue;
+        Json list = Json::array();
+        for (const auto& member : entry.second) {
+            const auto visible = c.visibleMembers_.find(entry.first);
+            const bool resolved = member.caught || c.goneGroups_.contains(entry.first) ||
+                (visible != c.visibleMembers_.end() && !visible->second.contains(member.memberIndex));
+            list.push_back({{"member", member.memberIndex}, {"configId", member.configId}, {"rarity", member.rarity},
+                {"colorfulId", member.colorfulId}, {"caught", resolved},
+                {"position", {member.position[0], member.position[1], member.position[2]}}});
+        }
+        // The key carries the map: the same number stands for a different
+        // group on another map.
+        groups[std::to_string(entry.first.first) + ":" + std::to_string(entry.first.second)] =
+            std::move(list);
+    }
+    cache["groups"] = std::move(groups);
+    // The mark of every group, so the groups the game tells about under
+    // different ids are held once when the record is read again.
+    Json marks = Json::object();
+    for (const auto& entry : c.groupMarks_) {
+        marks[std::to_string(entry.first.first) + "|" + entry.first.second] =
+            std::to_string(entry.second.first) + ":" + std::to_string(entry.second.second);
+    }
+    cache["marks"] = std::move(marks);
+    // The coarse mark of every group.
+    Json coarse = Json::object();
+    for (const auto& entry : c.coarseMarks_) {
+        coarse[std::to_string(entry.first.first) + "|" + entry.first.second] =
+            std::to_string(entry.second.first) + ":" + std::to_string(entry.second.second);
+    }
+    cache["coarse"] = std::move(coarse);
+    // The groups the walk has come to.
+    Json visited = Json::array();
+    for (const auto& entry : c.visitedGroups_) {
+        // A group whose map is not known is left out: a group of the map
+        // of the player is said to have been read, and it has not.
+        if (!entry.first) continue;
+        visited.push_back(std::to_string(entry.first) + ":" + std::to_string(entry.second));
+    }
+    cache["visited"] = std::move(visited);
+    // What every group says about its rare member.
+    Json rares = Json::object();
+    for (const auto& entry : c.groupRares_) {
+        // A group whose map is not known is left out, for the same reason.
+        if (!entry.first.first) continue;
+        rares[std::to_string(entry.first.first) + ":" + std::to_string(entry.first.second)] =
+            {{"index", entry.second.index}, {"rarity", entry.second.rarity}};
+    }
+    cache["rares"] = std::move(rares);
+    // The objects whose pet was taken. The record of the map is what the next
+    // session reads, so the places that were read as taken are kept with it:
+    // a pet that is gone is not read again.
+    Json taken = Json::array();
+    for (const auto& entry : c.goneGroups_) {
+        if (!entry.first) continue;
+        taken.push_back(std::to_string(entry.first) + ":" + std::to_string(entry.second));
+    }
+    cache["taken"] = std::move(taken);
+    return cache.dump(2);
     } catch (...) {
-        // A cache that cannot be written is not worth stopping for.
+        // A record that cannot be built is not worth stopping for.
+        return {};
     }
 }
 
-void WriteDump(const Runtime& runtime, Context& c) {
+// The write of the record of the map, in the worker domain.
+//
+// The document is made in the game domain, for it is made of what the game
+// has told the plugin, and the writing of it is given to the worker domain of
+// the host, for the game domain must not do file I/O.
+void CABBIRD_CALL WriteCacheTask(void* raw, CabbirdGenerationHandleV1) noexcept {
+    auto& c = *static_cast<Context*>(raw);
     try {
-    Json dump;
-    dump["keywords"] = c.keywords_;
-    // The name search, and what it found. This is the quickest way to see
-    // whether the search itself works.
-    dump["nameFilter"] = c.settings.nameFilter;
-    {
-        std::uint32_t matching = 0, named = 0, withName = 0;
-        for (const auto& entry : c.known_) {
-            const auto& target = entry.second;
-            if (!target.petName.empty()) ++withName;
-            if (!c.settings.nameFilter.empty() &&
-                (NameMatches(c.settings.nameFilter, target.petName) ||
-                 NameMatches(c.settings.nameFilter, target.name))) ++matching;
-            if (target.completion == "\u5df2\u5b8c\u6210") ++named;
-        }
-        dump["filterMatches"] = matching;
-        dump["knownWithName"] = withName;
-        dump["knownTaken"] = named;
-    }
-    dump["failure"] = c.detail_;
-    dump["entities"] = c.entities_;
-    Json types = Json::array();
-    for (const auto& [id, row] : c.catalog.Types()) {
-        types.push_back({{"id", id}, {"show", row.show}, {"name", row.name}});
-    }
-    dump["types"] = std::move(types);
-    // Every object-type enum member, its value and how many map objects carry
-    // it. The pet kinds are not known ahead of time, so the enum is the ground
-    // truth for "what else is on this map".
-    Json kinds = Json::array();
-    for (std::size_t index = 0; index < c.kinds_.size(); ++index) {
-        const auto value = c.kinds_[index];
-        const auto name = index < c.kindNames_.size() ? c.kindNames_[index] : std::string{};
-        const auto count = c.kindCounts_.find(value) == c.kindCounts_.end() ? 0u : c.kindCounts_.at(value);
-        Json ids = Json::array();
-        const auto found = c.kindIds_.find(value);
-        if (found != c.kindIds_.end()) for (const auto id : found->second) ids.push_back(id);
-        kinds.push_back({{"name", name}, {"value", value}, {"count", count}, {"ids", std::move(ids)}});
-    }
-    dump["kinds"] = std::move(kinds);
-    // The accessors of the classes that decide how a rarity is read. A table
-    // row's getters ARE its fields, so this is the table schema.
-    Json classes = Json::object();
-    for (const auto& probe : kClassProbes) {
-        const auto key = std::string(probe.namespaze) + "." + probe.name;
-        classes[key] = ClassMethods(runtime, probe.namespaze, probe.name);
-    }
-    dump["classes"] = std::move(classes);
-    Json entries = Json::array();
-    for (const auto& [spawner, rows] : c.catalog.Entries()) {
-        for (const auto& row : rows) {
-            entries.push_back({{"spawner", spawner}, {"collectionId", row.collectionId},
-                {"typeId", row.typeId}, {"name", row.name}});
-        }
-    }
-    dump["entries"] = std::move(entries);
-    Json targets = Json::array();
-    for (const auto& target : c.targets_) {
-        targets.push_back({{"mapId", target.mapId}, {"objectId", target.objectId}, {"petId", target.petId},
-            {"groupId", target.groupId}, {"specialType", target.specialType}, {"rarity", target.rarity},
-            {"kind", target.kind}, {"category", target.category}, {"name", target.name},
-            {"completion", target.completion}, {"colorfulId", target.colorfulId},
-            {"member", target.memberIndex},
-            {"evidence", target.evidence == TargetEvidence::Live ? "live" :
-                target.evidence == TargetEvidence::Server ? "server" : "cache"},
-            {"worldId", target.worldId}, {"pointId", target.pointId},
-            {"position", {target.position[0], target.position[1], target.position[2]}}});
-    }
-    dump["targets"] = std::move(targets);
-    // The map the player is in, and how the list is spread over the maps. The
-    // range of the coordinates of every map shows whether the maps share one
-    // coordinate system or not.
-    {
-        Json maps = Json::object();
-        for (const auto& entry : c.known_) {
-            const auto& target = entry.second;
-            const auto key = std::to_string(target.worldId);
-            if (!maps.contains(key)) {
-                maps[key] = {{"count", 0}, {"min", {1e30, 1e30, 1e30}}, {"max", {-1e30, -1e30, -1e30}}};
+        for (;;) {
+            std::string document;
+            {
+                std::scoped_lock lock(c.cacheLock_);
+                if (c.cachePending_.empty()) { c.cacheTaskQueued_ = false; return; }
+                document = std::move(c.cachePending_);
+                c.cachePending_.clear();
             }
-            auto& row = maps[key];
-            row["count"] = row["count"].get<std::uint32_t>() + 1;
-            for (std::size_t axis = 0; axis < 3; ++axis) {
-                if (target.position[axis] < row["min"][axis]) row["min"][axis] = target.position[axis];
-                if (target.position[axis] > row["max"][axis]) row["max"][axis] = target.position[axis];
-            }
+            if (!c.storage || !c.storage->write_atomic) return;
+            const auto status = c.storage->write_atomic(c.storage->user,
+                StringView("rarity-scan-cache.json"),
+                {reinterpret_cast<const std::uint8_t*>(document.data()), document.size()});
+            if (!Succeeded(status) && c.core && c.core->log)
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                    StringView("RarityScan: map cache write failed"));
         }
-        dump["currentWorldId"] = c.worldId_;
-        dump["worldName"] = c.worldName_;
-        dump["maps"] = std::move(maps);
-        // The names of the areas, so the map of every world can be checked.
-        {
-            Json areas = Json::object();
-            for (const auto& [scene, name] : c.areaNames_) areas[std::to_string(scene)] = name;
-            dump["areaNames"] = std::move(areas);
-        }
-    }
-    dump["diagnostics"] = {{"storePets", c.storePets_}, {"remoteGroups", c.remoteGroups_},
-        {"remoteRareGroups", c.remoteRareGroups_}, {"entities", c.entities_},
-        {"mapIdCount", c.mapIdCount_}, {"probeMaps", c.probeMaps_}, {"probe", c.probe_},
-        {"catalogTypes", c.catalog.TypeCount()}, {"catalogEntries", c.catalog.EntryCount()},
-        {"typeRows", c.catalog.TypeRows()}, {"collectionRows", c.catalog.CollectionRows()},
-        {"missingNames", c.catalog.MissingNames()}};
-    dump["probe"] = c.probeJson;
-    dump["rareDetail"] = c.rareDetail_;
-    dump["noNameDetail"] = c.noNameDetail_;
+    } catch (...) {}
+}
 
-    const auto text = dump.dump(2);
-    // Only the host's own state directory is written to. The plugin package
-    // directory is watched by the host, so a file written there would make it
-    // reload the plugin again and again.
-    std::vector<std::wstring> directories;
-    const auto root = RuntimeRoot(c);
-    if (!root.empty()) directories.push_back(root);
-    if (directories.empty()) { Fail(c, "plugin directory unknown"); return; }
-    bool written = false;
-    for (const auto& directory : directories) {
-        const auto path = directory + L"rarity-scan-dump.json";
-        std::ofstream file(path, std::ios::binary | std::ios::trunc);
-        if (!file) {
-            if (c.core && c.core->log) {
-                const auto detail = "RarityScan: cannot write " + Narrow(path);
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+// The record of the map is written, in the worker domain.
+//
+// The document is made in the game domain, for it is made of what the game
+// has told the plugin, and the writing of it is given to the worker domain of
+// the host, for the game domain must not do file I/O.
+void SaveKnown(Context& c) {
+    if (!c.storage || !c.storage->write_atomic || !c.scheduler || !c.scheduler->schedule) return;
+    auto document = BuildCache(c);
+    if (document.empty()) return;
+    {
+        std::scoped_lock lock(c.cacheLock_);
+        c.cachePending_ = std::move(document);
+        if (c.cacheTaskQueued_) return;
+        c.cacheTaskQueued_ = true;
+    }
+    CabbirdGenerationHandleV1 task{};
+    const auto status = c.scheduler->schedule(c.scheduler->user, 0, WriteCacheTask, &c, &task);
+    if (!Succeeded(status)) {
+        std::scoped_lock lock(c.cacheLock_);
+        c.cacheTaskQueued_ = false;
+    }
+}
+
+
+// The filter of a column of the table.
+//
+// It works the way the filter of a column of a spreadsheet works: the values
+// the column holds are listed, each with a box, and the list is cut down to
+// the ones whose box is on. A column whose list of chosen values is empty
+// shows every value of it.
+template <class T, class Label>
+void FilterPopup(Context& c, const char* id, std::string_view title,
+    const std::vector<T>& values, std::vector<T>& chosen, Label label) {
+    int open = 1;
+    if (!c.ui->begin_popup_modal(c.ui->user, StringView(id), &open, 0)) return;
+    c.ui->text(c.ui->user, StringView(title));
+    for (const auto& value : values) {
+        int state = chosen.empty() ||
+            std::find(chosen.begin(), chosen.end(), value) != chosen.end() ? 1 : 0;
+        const std::string text = label(value);
+        if (c.ui->checkbox(c.ui->user, StringView(text), &state)) {
+            if (chosen.empty()) {
+                // Every value is on, so turning one off leaves the rest.
+                chosen = values;
+                chosen.erase(std::remove(chosen.begin(), chosen.end(), value), chosen.end());
+            } else {
+                const auto found = std::find(chosen.begin(), chosen.end(), value);
+                if (found != chosen.end()) chosen.erase(found);
+                else chosen.push_back(value);
+                // Every value chosen is the same as none of them chosen.
+                if (chosen.size() == values.size()) chosen.clear();
             }
-            continue;
-        }
-        file << text;
-        file.close();
-        written = true;
-    }
-    if (!written) { Fail(c, "dump file could not be opened"); return; }
-    if (c.core && c.core->log) {
-        std::string detail = "RarityScan: dump written to rarity-scan-dump.json";
-        for (const auto& directory : directories) detail += " | " + Narrow(directory);
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-    }
-    } catch (...) {
-        if (c.core && c.core->log) {
-            const std::string detail = "RarityScan: the dump could not be written";
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
         }
     }
+    if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("filter.all", "All")), 0, 0, true))
+        chosen.clear();
+    if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("filter.close", "Close")), 0, 0, true))
+        c.ui->close_current_popup(c.ui->user);
+    c.ui->end_popup(c.ui->user);
 }
 
 // ---------------------------------------------------------------------------
@@ -5689,17 +8837,21 @@ std::string PositionText(const Vector3& position) {
     return buffer;
 }
 
-bool KeyDown(const CabbirdInputSnapshotV1& snapshot, std::uint32_t key) noexcept {
-    return key < 256U && (snapshot.keys[key / 8U] & (1U << (key % 8U))) != 0;
+// ---------------------------------------------------------------------------
+// The key that starts a scan
+// ---------------------------------------------------------------------------
+
+bool KeyDown(const CabbirdInputSnapshotV1& snap, unsigned vk) noexcept {
+    return vk < 256U && (snap.keys[vk / 8U] & (1U << (vk % 8U))) != 0;
 }
 
-std::string KeyName(const Context& c, std::uint32_t key) {
-    if (!key) return c.text.Text("hotkey.none", "Unassigned");
+// The name of a key as the player knows it.
+std::string FormatVirtualKey(const Context& c, std::uint32_t key) {
+    if (key == 0) return c.text.Text("hotkey.none", "Unassigned");
     const auto scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX);
-    const auto lparam = static_cast<LONG>(((scan & 0xFFU) << 16U) |
-        ((scan & 0xFF00U) ? (1U << 24U) : 0U));
+    const auto parameter = static_cast<LONG>(((scan & 0xFFU) << 16U) | ((scan & 0xFF00U) ? (1U << 24U) : 0U));
     wchar_t name[64]{};
-    if (GetKeyNameTextW(lparam, name, static_cast<int>(std::size(name))) > 0) {
+    if (GetKeyNameTextW(parameter, name, static_cast<int>(std::size(name))) > 0) {
         const int size = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
         if (size > 1) {
             std::string result(static_cast<std::size_t>(size), '\0');
@@ -5708,120 +8860,135 @@ std::string KeyName(const Context& c, std::uint32_t key) {
             return result;
         }
     }
-    const std::string number = std::to_string(key);
-    const std::string_view args[]{number};
+    const std::string keyText = std::to_string(key);
+    const std::array<std::string_view, 1> args{keyText};
     return c.text.Format("hotkey.key", "Key {0}", args);
 }
 
+// The key does what the scan button does.
 void CABBIRD_CALL OnScanHotkey(void* raw, CabbirdGenerationHandleV1 handle,
                                const CabbirdInputSnapshotV1*) noexcept {
+    auto& c = *static_cast<Context*>(raw);
     try {
-        auto& c = *static_cast<Context*>(raw);
-        if (handle.id != c.scanHotkey.id || c.captureTarget != 0) return;
+        if (handle.id == 0 || handle.id != c.scanHotkey.id) return;
+        // A scan that is running is not started again: the button is greyed
+        // out while it runs, and the key behaves the same way.
+        const auto model = c.model.load();
+        const auto captureView = c.captureView.load();
+        const auto captureInventory = c.captureInventory.load();
+        const bool captureQueued = static_cast<bool>(c.captureRequest.load());
+        const bool captureBusy = captureQueued || (captureView &&
+            (captureView->state == CaptureUiState::Traveling || captureView->state == CaptureUiState::Running ||
+                captureView->state == CaptureUiState::Pending));
+        const bool busy = model && (model->phase == Phase::Binding || model->phase == Phase::Catalogue ||
+            model->phase == Phase::Scanning) || captureBusy || c.sweep_ != Sweep::Idle;
+
+
+        if (c.core && c.core->log) {
+            const std::string detail = std::string("RarityScan: the scan key fired") +
+                (busy ? ", a scan is running" : "");
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        }
+        if (busy) return;
         c.command.store(Command::Scan);
-        if (c.core && c.core->log)
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                StringView("RarityScan: the scan key fired"));
     } catch (...) {}
 }
 
-CabbirdStatusV1 BindScanHotkey(Context& c, std::uint32_t key) {
+// Bind the key that starts a scan. Zero releases the key.
+CabbirdStatusV1 BindScanHotkey(Context& c, std::uint32_t vk) {
     CabbirdGenerationHandleV1 next{};
-    if (key && c.input && c.input->register_hotkey) {
-        const std::string id = std::string("rarity-scan.scan.") + std::to_string(key);
+    if (vk != 0) {
+        const std::string id = "rarity-scan.scan." + std::to_string(vk);
         CabbirdHotkeySpecV1 spec{sizeof(spec)};
         spec.id = StringView(id);
-        spec.virtual_key = key;
-        spec.flags = CABBIRD_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS;
+        spec.virtual_key = vk;
+        // The key must work while the window is open: the keyword box of the
+        // window holds the keyboard, and a scan that only works with the
+        // window closed is no shortcut.
+        spec.flags = CABBIRD_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS | CABBIRD_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED;
         const auto status = c.input->register_hotkey(c.input->user, &spec, OnScanHotkey, &c, &next);
         if (!Succeeded(status)) return status;
     }
-    if (c.scanHotkey.id && c.input && c.input->release_hotkey) {
+    if (c.scanHotkey.id != 0) {
         const auto status = c.input->release_hotkey(c.input->user, c.scanHotkey);
         if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) {
-            if (next.id) static_cast<void>(c.input->release_hotkey(c.input->user, next));
+            if (next.id != 0) static_cast<void>(c.input->release_hotkey(c.input->user, next));
             return status;
         }
     }
     c.scanHotkey = next;
-    return Status(CABBIRD_STATUS_V1_OK);
+    return Ok();
 }
 
-void PollScanHotkeyCapture(Context& c) {
-    if (!c.captureTarget || !c.input || !c.input->snapshot) return;
-    if (HAS_UI_FIELD(c.ui, frame_state) &&
-        !(c.ui->frame_state(c.ui->user) & CABBIRD_UI_FRAME_V1_WINDOW_FOCUSED)) {
-        c.captureTarget = 0;
-        if (c.core && c.core->log) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-            StringView("RarityScan: the scan key capture was cancelled, the window is not focused"));
+// The window waits for the key that starts a scan.
+//
+// The keys that were already down when the capture began are remembered, so
+// the key the player held down to click the button is not taken for it.
+void PollScanKeyCapture(Context& c) {
+    if (!c.capturingScanKey || !c.input) return;
+    const auto frame = c.ui->frame_state ? c.ui->frame_state(c.ui->user) : 0U;
+    if (c.ui->frame_state && !(frame & CABBIRD_UI_FRAME_V1_WINDOW_FOCUSED)) {
+        c.capturingScanKey = false;
+        if (!c.captureNoticeLogged && c.core && c.core->log) {
+            c.captureNoticeLogged = true;
+            const std::string detail = "RarityScan: the scan key capture was cancelled, the window is not focused";
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        }
         return;
     }
-    CabbirdInputSnapshotV1 snapshot{sizeof(snapshot)};
-    if (!Succeeded(c.input->snapshot(c.input->user, &snapshot))) {
-        if (c.core && c.core->log) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-            StringView("RarityScan: the input of the game could not be read, the scan key is not set"));
-        return;
-    }
-    for (std::uint32_t key = 8; key < 256; ++key) {
-        if (!KeyDown(snapshot, key) || KeyDown(c.captureInput, key)) continue;
-        c.captureTarget = 0;
-        if (key == VK_ESCAPE) break;
-        const auto next = key == VK_BACK ? 0U : key;
-        const auto status = BindScanHotkey(c, next);
-        c.hotkeyError = !Succeeded(status);
-        if (!c.hotkeyError) c.settings.scanKey = next;
+    CabbirdInputSnapshotV1 snap{sizeof(snap)};
+    if (!Succeeded(c.input->snapshot(c.input->user, &snap))) return;
+
+    for (std::uint32_t vk = VK_BACK; vk <= 255U; ++vk) {
+        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU ||
+            !KeyDown(snap, vk) || KeyDown(c.captureInput, vk)) {
+            continue;
+        }
+        c.capturingScanKey = false;
+        if (vk == VK_ESCAPE) break;
+        // Backspace clears the key, any other key takes its place.
+        const std::uint32_t nextKey = (vk == VK_BACK) ? 0U : vk;
+        c.hotkeyError = !Succeeded(BindScanHotkey(c, nextKey));
+        if (!c.hotkeyError) c.settings.scanKey = nextKey;
         if (c.core && c.core->log) {
-            const std::string detail = c.hotkeyError ? std::string("RarityScan: the scan key could not be bound") :
-                std::string("RarityScan: the scan key is now ") + KeyName(c, next);
-            c.core->log(c.core->user, c.hotkeyError ? CABBIRD_CORE_LOG_LEVEL_V1_WARNING : CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                StringView(detail));
+            const std::string detail = "RarityScan: the scan key is now " +
+                std::string(c.hotkeyError ? "not bound" : FormatVirtualKey(c, c.settings.scanKey));
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
         }
         break;
     }
-    c.captureInput = snapshot;
+    c.captureInput = snap;
 }
 
-bool HasStringFilter(const std::vector<std::string>& values, std::string_view value) {
-    return values.empty() || std::find(values.begin(), values.end(), value) != values.end();
-}
-
-bool HasIntFilter(const std::vector<std::int32_t>& values, std::int32_t value) {
-    return values.empty() || std::find(values.begin(), values.end(), value) != values.end();
-}
-
-bool FilterButton(Context& c, const std::string& label, bool selected) {
-    if (HAS_UI_FIELD(c.ui, button_selected))
-        return c.ui->button_selected(c.ui->user, StringView(label), 0, 0, selected ? 1 : 0, 1) != 0;
-    const std::string fallback = std::string(selected ? "[x] " : "[ ] ") + label;
-    return c.ui->button_enabled(c.ui->user, StringView(fallback), 0, 0, 1) != 0;
-}
-
-template <typename T>
-void ToggleFilter(std::vector<T>& selected, const std::vector<T>& all, const T& value) {
-    const bool active = selected.empty() || std::find(selected.begin(), selected.end(), value) != selected.end();
-    if (active) {
-        if (selected.empty()) selected = all;
-        selected.erase(std::remove(selected.begin(), selected.end(), value), selected.end());
+// The button next to the scan button that takes the key.
+void DrawScanKeyButton(Context& c) {
+    const bool capturing = c.capturingScanKey;
+    std::string label;
+    if (capturing) {
+        label = c.text.Text("hotkey.capture", "Press a key...");
     } else {
-        selected.push_back(value);
-        if (selected.size() == all.size()) selected.clear();
+        const std::string keyName = FormatVirtualKey(c, c.settings.scanKey);
+        const std::string_view args[]{keyName};
+        label = c.text.Format("hotkey.scan", "Scan key: {0}", args);
     }
-}
-
-int ProgressOf(const Target& target) {
-    if (target.caughtCount == 0) return 0;
-    if (target.caughtLimit && target.caughtCount >= target.caughtLimit) return 2;
-    return 1;
-}
-
-bool TargetVisible(const Settings& settings, const Target& target) {
-    const auto state = target.completion == "\u5df2\u5b8c\u6210" ? "done" :
-        target.completion == "\u672a\u5b8c\u6210" ? "pending" :
-        target.completion == "\u91ce\u751f" ? "wild" : "unknown";
-    return HasStringFilter(settings.states, state) &&
-        HasStringFilter(settings.sources, target.kind) &&
-        HasIntFilter(settings.maps, target.worldId) &&
-        HasIntFilter(settings.progress, ProgressOf(target));
+    label += "###rarity-scan.scan-key";
+    if (c.ui->button(c.ui->user, StringView(label), 0.f, 0.f)) {
+        if (capturing) {
+            c.capturingScanKey = false;
+            return;
+        }
+        CabbirdInputSnapshotV1 snap{sizeof(snap)};
+        const auto status = c.input->snapshot(c.input->user, &snap);
+        if (Succeeded(status)) {
+            c.captureInput = snap;
+            c.capturingScanKey = true;
+            c.hotkeyError = false;
+            c.captureNoticeLogged = false;
+        } else if (c.core && c.core->log) {
+            const std::string detail = "RarityScan: the input of the game could not be read, the scan key is not set";
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+        }
+    }
 }
 
 std::string CaptureReasonText(Context& c, std::string_view reason) {
@@ -5850,17 +9017,28 @@ std::string CaptureReasonText(Context& c, std::string_view reason) {
     return c.text.Text("capture.error.unknown", "Capture failed");
 }
 
+#define HAS_UI_FIELD(uiPtr, fieldName) \
+    ((uiPtr) != nullptr && \
+     (uiPtr)->struct_size >= offsetof(CabbirdUiServiceV1, fieldName) + sizeof((uiPtr)->fieldName) && \
+     (uiPtr)->fieldName != nullptr)
+
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         CabbirdWindowStateV1 state{sizeof(state)};
-        if (!c.window.id || !Succeeded(c.windows->state(c.windows->user, c.window, &state)) || !state.open) return;
+        if (!c.window.id || !Succeeded(c.windows->state(c.windows->user, c.window, &state)) || !state.open) {
+            c.capturingScanKey = false;
+            return;
+        }
         int visible{};
         if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0, &visible))) return;
         struct End { Context& c; ~End() { c.windows->end(c.windows->user, c.window); } } end{c};
-        if (!visible) return;
+        if (!visible) {
+            c.capturingScanKey = false;
+            return;
+        }
 
-        PollScanHotkeyCapture(c);
+        PollScanKeyCapture(c);
 
         const auto model = c.model.load();
         const auto captureView = c.captureView.load();
@@ -5872,6 +9050,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         const bool busy = model && (model->phase == Phase::Binding || model->phase == Phase::Catalogue ||
             model->phase == Phase::Scanning) || captureBusy || c.sweep_ != Sweep::Idle;
 
+
+
         c.ui->text(c.ui->user, StringView(c.text.Text("settings.keywords_label",
             "Rarity keywords (comma separated, matched against the localized category and item name)")));
         c.ui->input_text(c.ui->user, StringView(c.text.Text("settings.keywords", "Keywords")),
@@ -5880,40 +9060,34 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             "Also scan the collectible catalogue (slow, off by default)")), &c.settings.collectibles);
 
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.show_taken",
-            "Show resolved encounters")), &c.settings.showTaken);
+            "Also show the pets that were already taken")), &c.settings.showTaken);
+        // The game has several big maps. They share one set of coordinates,
+        // so a pet of another map can be walked to as well.
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.current_map",
-            "Only show targets with a known map")), &c.settings.currentMapOnly);
-        if (c.settings.currentMapOnly)
-            c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.other_maps",
-                "Include targets from other maps")), &c.settings.showOtherMaps);
+            "Only the pets of this map")), &c.settings.currentMapOnly);
+        c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.other_maps",
+            "Also show the pets of the other maps")), &c.settings.showOtherMaps);
+        // The pets the player does not have yet are the ones to look for.
+        c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.prefer_unowned",
+            "Show the pets that are not in the collection first")), &c.settings.preferUnowned);
+
         if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.scan", "Scan")), 0, 0, !busy))
             c.command.store(Command::Scan);
-        if (HAS_UI_FIELD(c.ui, same_line)) c.ui->same_line(c.ui->user, 0, 6);
-        if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.export", "Export catalogue")), 0, 0, !busy))
-            c.exportRequested.store(true);
-        if (HAS_UI_FIELD(c.ui, same_line)) c.ui->same_line(c.ui->user, 0, 6);
-        if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.save", "Save settings")), 0, 0, 1))
+        // The key that starts a scan sits right next to the scan button. A host
+        // without the input service has no hotkeys, so the button is not drawn.
+        if (c.input) {
+            if (c.ui->same_line) c.ui->same_line(c.ui->user, 0.f, 8.f);
+            DrawScanKeyButton(c);
+        }
+        if (c.ui->same_line) c.ui->same_line(c.ui->user, 0.f, 8.f);
+        // The settings are given to the host on their own, so the player can
+        // be sure they are kept.
+        if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.save_settings",
+            "Save settings")), 0, 0, true)) {
             c.saveRequested.store(true);
-
-        if (c.input && c.input->snapshot && c.input->register_hotkey) {
-            const std::string keyLabel = c.captureTarget
-                ? c.text.Text("hotkey.capture", "Press a key...")
-                : c.text.Format("hotkey.scan", "Scan key: {0}",
-                    std::array<std::string_view, 1>{KeyName(c, c.settings.scanKey)});
-            const std::string buttonLabel = keyLabel + "###rarity-scan.scan-key";
-            if (HAS_UI_FIELD(c.ui, same_line)) c.ui->same_line(c.ui->user, 0, 6);
-            if (c.ui->button_enabled(c.ui->user, StringView(buttonLabel), 0, 0, 1)) {
-                if (c.captureTarget) {
-                    c.captureTarget = 0;
-                } else if (Succeeded(c.input->snapshot(c.input->user, &c.captureInput))) {
-                    c.captureTarget = 1;
-                    c.hotkeyError = false;
-                }
-            }
-            if (c.captureTarget) c.ui->text(c.ui->user,
-                StringView(c.text.Text("hotkey.hint", "Backspace clears; Esc cancels.")));
-            if (c.hotkeyError) c.ui->text(c.ui->user,
-                StringView(c.text.Text("hotkey.error", "Could not bind the scan key.")));
+        }
+        if (c.capturingScanKey) {
+            c.ui->text(c.ui->user, StringView(c.text.Text("hotkey.hint", "Backspace clears; Esc cancels.")));
         }
 
         const CaptureCard* selectedCard{};
@@ -5983,193 +9157,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         }
 
         if (model) {
-            // The coverage of the map: the areas the server has not told us
-            // about yet are the ones still to be walked. Only the pet groups
-            // are counted: the town's ordinary npcs never become known.
-            std::uint32_t missing = 0, total = 0;
-            for (const auto& area : model->areas) {
-                if (area.kind != "grid") continue;
-                missing += area.unknown;
-                total += area.total;
-            }
-            const std::string missingText = std::to_string(missing), totalText = std::to_string(total),
-                areaText = std::to_string(model->areas.size());
-            const std::string_view areaArgs[]{areaText, totalText, missingText};
-            c.ui->text(c.ui->user, StringView(c.text.Format("state.areas",
-                "areas: {0}, {1} objects, {2} still unknown", areaArgs)));
-            // The automatic sweep walks the map on its own.
-            const bool sweeping = c.sweep_ != Sweep::Idle;
-            const auto startSweep = [&](bool missingOnly) {
-                c.sweepOriginValid_ = false;
-                c.sweepWorldId_ = model->worldId;
-                if (c.player) {
-                    CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-                    if (Succeeded(c.player->snapshot(c.player->user, &player)) && player.entity_id != 0) {
-                        c.sweepOriginValid_ = true;
-                        c.sweepOriginGeneration_ = player.generation;
-                        std::copy(std::begin(player.position), std::end(player.position), c.sweepOrigin_);
-                    }
-                }
-                c.sweepReturnPending_ = false;
-                c.sweepMissingOnly_ = missingOnly;
-                c.sweepPoints_.clear();
-                c.sweepVisits_.clear();
-                c.sweepLastKnown_ = c.petKnown_;
-                c.sweepIdle_ = 0;
-                for (const auto& area : model->areas) {
-                    if (missingOnly && !area.unknown) continue;
-                    const auto visits = c.sweepVisits_[area.areaId];
-                    if (visits >= 2 || (visits > 0 && !area.unknown)) continue;
-                    SweepPoint point;
-                    point.cellId = area.areaId;
-                    if (area.hasUnknown) {
-                        point.position[0] = area.unknownPosition.x;
-                        point.position[1] = area.unknownPosition.y;
-                        point.position[2] = area.unknownPosition.z;
-                    } else if (area.hasCenter) {
-                        point.position[0] = area.center.x;
-                        point.position[1] = area.center.y;
-                        point.position[2] = area.center.z;
-                    } else {
-                        continue;
-                    }
-                    c.sweepPoints_.push_back(point);
-                }
-                c.sweepIndex_ = 0;
-                c.sweep_ = c.sweepPoints_.empty() ? Sweep::Idle : Sweep::Teleport;
-            };
-            const auto sweepLabel = sweeping
-                ? c.text.Text("action.sweep_stop", "Stop the sweep")
-                : c.text.Text("action.sweep_start", "Teleport and scan all map blocks");
-            const bool sweepAvailable = sweeping || (!busy && !model->areas.empty());
-            if (c.ui->button_enabled(c.ui->user,
-                    StringView(sweepLabel), 0, 0, sweepAvailable)) {
-                if (sweeping) {
-                    c.sweep_ = Sweep::Idle;
-                    c.sweepReturnPending_ = c.sweepOriginValid_;
-                    c.sweepPoints_.clear();
-                    c.sweepVisits_.clear();
-                    c.sweepIndex_ = 0;
-                    c.sweepLastKnown_ = c.petKnown_;
-                    c.sweepIdle_ = 0;
-                } else {
-                    startSweep(false);
-                }
-            }
-            if (!sweeping && c.ui->button_enabled(c.ui->user,
-                    StringView(c.text.Text("action.sweep_missing", "Scan only unread groups")), 0, 0, sweepAvailable))
-                startSweep(true);
-            if (c.ui->button_enabled(c.ui->user,
-                    StringView(c.text.Text("action.clear_map", "Clear map record and rescan")), 0, 0, 1))
-                c.command.store(Command::ClearMap);
-            if (sweeping) {
-                const std::string done = std::to_string(c.sweepIndex_),
-                    count = std::to_string(c.sweepPoints_.size());
-                const std::string_view sweepArgs[]{done, count};
-                c.ui->text(c.ui->user, StringView(c.text.Format("state.sweep",
-                    "sweeping: {0}/{1} areas", sweepArgs)));
-            }
-        }
-
-        const auto filterButton = c.filtersOpen
-            ? c.text.Text("filter.close", "Close")
-            : c.text.Text("filter.open", "Filters");
-        if (c.ui->button_enabled(c.ui->user, StringView(filterButton), 0, 0, 1))
-            c.filtersOpen = !c.filtersOpen;
-
-        if (c.filtersOpen) {
-        // Empty selections mean all values. Clicking one of the selected
-        // options first materializes the complete set, then removes it.
-        const std::vector<std::string> allStates{"done", "pending", "wild", "unknown"};
-        const std::vector<std::int32_t> allProgress{0, 1, 2};
-        const auto toggleString = [&](std::vector<std::string>& selected, const std::vector<std::string>& all,
-                                      const std::string& value, std::string label, std::string_view id) {
-            const bool active = selected.empty() || std::find(selected.begin(), selected.end(), value) != selected.end();
-            label += "##rs-filter-";
-            label.append(id);
-            if (FilterButton(c, label, active)) ToggleFilter(selected, all, value);
-        };
-        c.ui->text(c.ui->user, StringView(c.text.Text("filter.state", "State")));
-        if (c.ui->begin_table(c.ui->user, StringView("rarity-scan-filter-state"), 4,
-                CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
-            const std::pair<std::string, std::string> labels[]{
-                {"done", c.text.Text("state.caught", "Caught")},
-                {"pending", c.text.Text("filter.progress_open", "Still gives experience")},
-                {"wild", c.text.Text("filter.progress_none", "Never caught")},
-                {"unknown", c.text.Text("state.unknown", "Unknown")}};
-            c.ui->table_next_row(c.ui->user);
-            for (const auto& [value, label] : labels) {
-                c.ui->table_next_column(c.ui->user);
-                toggleString(c.settings.states, allStates, value, label, "state-" + value);
-            }
-            c.ui->end_table(c.ui->user);
-        }
-
-        std::vector<std::string> allSources;
-        if (model) for (const auto& target : model->targets)
-            if (std::find(allSources.begin(), allSources.end(), target.kind) == allSources.end())
-                allSources.push_back(target.kind);
-        c.ui->text(c.ui->user, StringView(c.text.Text("filter.source", "Source")));
-        if (!allSources.empty() && c.ui->begin_table(c.ui->user, StringView("rarity-scan-filter-source"), 4,
-                CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
-            for (std::size_t index = 0; index < allSources.size(); ++index) {
-                if (index % 4 == 0) c.ui->table_next_row(c.ui->user);
-                c.ui->table_next_column(c.ui->user);
-                const auto& source = allSources[index];
-                const auto label = source == "entity" ? c.text.Text("source.live", "Nearby") : source;
-                toggleString(c.settings.sources, allSources, source, label, source);
-            }
-            c.ui->end_table(c.ui->user);
-        }
-
-        std::vector<std::int32_t> allMaps = model ? model->worldIds : std::vector<std::int32_t>{};
-        if (model && model->worldId && std::find(allMaps.begin(), allMaps.end(), model->worldId) == allMaps.end())
-            allMaps.push_back(model->worldId);
-        c.ui->text(c.ui->user, StringView(c.text.Text("filter.map", "Map")));
-        if (!allMaps.empty() && c.ui->begin_table(c.ui->user, StringView("rarity-scan-filter-map"), 4,
-                CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
-            for (std::size_t index = 0; index < allMaps.size(); ++index) {
-                if (index % 4 == 0) c.ui->table_next_row(c.ui->user);
-                c.ui->table_next_column(c.ui->user);
-                const auto mapId = allMaps[index];
-                const auto* mapName = WorldName(mapId);
-                const std::string label = (mapName ? std::string(mapName) : std::to_string(mapId)) +
-                    "##rs-filter-map-" + std::to_string(mapId);
-                const bool active = HasIntFilter(c.settings.maps, mapId);
-                if (FilterButton(c, label, active)) ToggleFilter(c.settings.maps, allMaps, mapId);
-            }
-            c.ui->end_table(c.ui->user);
-        }
-
-        c.ui->text(c.ui->user, StringView(c.text.Text("filter.progress", "Progress")));
-        const std::pair<std::int32_t, std::string> progressLabels[]{
-            {0, c.text.Text("filter.progress_none", "Never caught")},
-            {1, c.text.Text("filter.progress_open", "Still gives experience")},
-            {2, c.text.Text("filter.progress_done", "Already full")}};
-        if (c.ui->begin_table(c.ui->user, StringView("rarity-scan-filter-progress"), 3,
-                CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
-            c.ui->table_next_row(c.ui->user);
-            for (const auto& [progress, labelText] : progressLabels) {
-                c.ui->table_next_column(c.ui->user);
-                const bool active = HasIntFilter(c.settings.progress, progress);
-                const std::string label = labelText + "##rs-filter-progress-" + std::to_string(progress);
-                if (FilterButton(c, label, active)) ToggleFilter(c.settings.progress, allProgress, progress);
-            }
-            c.ui->end_table(c.ui->user);
-        }
-        if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("filter.all", "All")), 0, 0, 1)) {
-            c.settings.states.clear();
-            c.settings.sources.clear();
-            c.settings.maps.clear();
-            c.settings.progress.clear();
-        }
-        }
-        if (c.ui->checkbox) c.ui->checkbox(c.ui->user,
-            StringView(c.text.Text("settings.prefer_unowned", "Prefer pets that are not caught full")), &c.settings.preferUnowned);
-        if (c.ui->checkbox) c.ui->checkbox(c.ui->user,
-            StringView(c.text.Text("settings.net_log", "Write received game messages to its log (debug)")), &c.settings.netLog);
-
-        if (model) {
             switch (model->phase) {
                 case Phase::Binding: c.ui->text(c.ui->user, StringView(c.text.Text("state.binding", "Binding to the game..."))); break;
                 case Phase::Catalogue: c.ui->text(c.ui->user, StringView(c.text.Text("state.catalogue", "Reading the collectible catalogue..."))); break;
@@ -6185,119 +9172,89 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 default: break;
             }
             if (model->phase == Phase::Ready) {
-                const std::string entities = std::to_string(model->entities),
-                    matched = std::to_string(model->matched),
-                    types = std::to_string(model->types),
-                    entries = std::to_string(model->entries);
+                const std::string entities = std::to_string(model->entities), matched = std::to_string(model->matched),
+                    types = std::to_string(model->types), entries = std::to_string(model->entries);
                 const std::string_view args[]{entities, matched, types, entries};
                 c.ui->text(c.ui->user, StringView(c.text.Format("state.summary",
-                    "Scanned {0} map objects, found {1} rarity matches; {2} categories, {3} entries total", args)));
-            } else if (model->phase == Phase::Catalogue || model->phase == Phase::Scanning) {
-                const std::string types = std::to_string(model->typeRows),
-                    entries = std::to_string(model->collectionRows),
-                    entities = std::to_string(model->entities),
-                    matched = std::to_string(model->matched);
-                const std::string_view args[]{types, entries, entities, matched};
+                    "{0} map objects scanned; {1} rows in the list; {2} categories, {3} catalogue entries", args)));
+            }            if (model->phase == Phase::Catalogue || model->phase == Phase::Scanning || model->phase == Phase::Ready) {
+                const std::string typeRows = std::to_string(model->typeRows), collectionRows = std::to_string(model->collectionRows),
+                    objects = std::to_string(model->entities), hits = std::to_string(model->matched);
+                const std::string_view args[]{typeRows, collectionRows, objects, hits};
                 c.ui->text(c.ui->user, StringView(c.text.Format("state.progress",
-                    "Catalogue: {0} types / {1} entries; map: {2} objects / {3} matches", args)));
-            }
-            if (model->phase == Phase::Catalogue || model->phase == Phase::Scanning) {
-                if (!model->failure.empty()) {
+                    "catalogue: {0} types / {1} entries; map: {2} objects / {3} rows in the list", args)));
+                if (!model->failure.empty() && model->phase != Phase::Ready) {
                     if (c.ui->text_wrapped) c.ui->text_wrapped(c.ui->user, StringView(model->failure));
                     else c.ui->text(c.ui->user, StringView(model->failure));
                 }
+                // The diagnostic line comes first: it says which data source
+                // answered, and it must not be pushed out of the window.
+                if (model->remoteGroups || model->storePets || model->phase == Phase::Ready ||
+                    model->phase == Phase::Catalogue || model->phase == Phase::Scanning) {
+                    const std::string cacheObjects = std::to_string(model->remoteGroups),
+                        rare = std::to_string(model->remoteRareGroups), store = std::to_string(model->storePets);
+                    const std::string_view mapArgs[]{cacheObjects, rare, store};
+                    c.ui->text(c.ui->user, StringView(c.text.Format("state.mapdata",
+                        "server map cache: {0} objects, {1} rare groups; map list: {2}", mapArgs)));
+                }
+                // The whole-map walk: how many objects the map holds, how many
+                // the server has state for, and how many of those are rare.
+                if (model->mapObjects) {
+                    const std::string mapObjects = std::to_string(model->mapObjects),
+                        known = std::to_string(model->mapKnown), rare = std::to_string(model->mapRare),
+                        unknown = std::to_string(model->mapObjects > model->mapKnown
+                            ? model->mapObjects - model->mapKnown : 0);
+                    const std::string_view walkArgs[]{mapObjects, known, rare, unknown};
+                    c.ui->text(c.ui->user, StringView(c.text.Format("state.wholemap",
+                        "whole map: {0} objects, {1} with server state, {2} rare groups, {3} unknown", walkArgs)));
+                }
+                // The rare pets of the map, and how many of them are taken. The
+                // line is always there, for a number that appears and
+                // disappears says more than one that is always the same.
+                {
+                    const std::string total = std::to_string(model->rareTotal),
+                        taken = std::to_string(model->rareTaken),
+                        left = std::to_string(model->rareTotal - model->rareTaken);
+                    const std::string_view rareArgs[]{total, left, taken};
+                    c.ui->text(c.ui->user, StringView(c.text.Format("state.rare",
+                        "rare pets: {0} in total, {1} still there, {2} taken", rareArgs)));
+                }
+                // The object-type breakdown tells which kinds this map holds --
+                // including the pet kinds, which are not known ahead of time.
+                if (!model->kindRows.empty()) {
+                    std::string line;
+                    for (std::size_t index = 0; index < model->kindRows.size() && index < 24; ++index) {
+                        if (index) line += "  ";
+                        line += model->kindRows[index];
+                    }
+                    if (c.ui->text_wrapped) c.ui->text_wrapped(c.ui->user, StringView(line));
+                    else c.ui->text(c.ui->user, StringView(line));
+                }
             }
         }
 
-        if (model) {
-            const std::string remoteGroups = std::to_string(model->remoteGroups),
-                remoteRareGroups = std::to_string(model->remoteRareGroups),
-                mapStorePets = std::to_string(model->storePets);
-            const std::string_view mapDataArgs[]{remoteGroups, remoteRareGroups, mapStorePets};
-            c.ui->text(c.ui->user, StringView(c.text.Format("state.mapdata",
-                "Server map cache: {0} objects, {1} rare groups; map UI list: {2}", mapDataArgs)));
-
-            const std::string mapObjects = std::to_string(model->mapObjects),
-                mapKnown = std::to_string(model->mapKnown),
-                mapRare = std::to_string(model->mapRare),
-                mapUnknown = std::to_string(model->mapObjects > model->mapKnown
-                    ? model->mapObjects - model->mapKnown : 0);
-            const std::string_view wholeMapArgs[]{mapObjects, mapKnown, mapRare, mapUnknown};
-            c.ui->text(c.ui->user, StringView(c.text.Format("state.wholemap",
-                "Whole map: {0} objects, {1} with server state, {2} rare, {3} unknown", wholeMapArgs)));
-
-            const std::string rareTotal = std::to_string(model->rareTotal),
-                rareTaken = std::to_string(model->rareTaken),
-                rareAlive = std::to_string(model->rareTotal > model->rareTaken
-                    ? model->rareTotal - model->rareTaken : 0);
-            const std::string_view rareArgs[]{rareTotal, rareAlive, rareTaken};
-            c.ui->text(c.ui->user, StringView(c.text.Format("state.rare",
-                "Rare records: {0} total, {1} unresolved, {2} resolved", rareArgs)));
-
-            if (model->mapDataGroups) {
-                const std::string groups = std::to_string(model->mapDataGroups),
-                    groupsWithPets = std::to_string(model->mapDataWithPets),
-                    emptyGroups = std::to_string(model->mapDataEmpty);
-                const std::string_view mapRecordArgs[]{groupsWithPets, groups, emptyGroups, model->mapDataDate};
-                c.ui->text(c.ui->user, StringView(c.text.Format("state.map_data",
-                    "Map records: {0} groups with pets, {1} groups, {2} empty; recorded {3}", mapRecordArgs)));
-            }
-
-            if (model->petTotal) {
-                const std::string known = std::to_string(model->petKnown),
-                    pets = std::to_string(model->petTotal),
-                    walked = std::to_string(model->matched);
-                const std::string_view petArgs[]{known, pets, walked};
-                c.ui->text(c.ui->user, StringView(c.text.Format("state.pets",
-                    "Map objects: {0}/{1} known; pets found by map walk: {2}", petArgs)));
-            }
-
-            if (const auto aoi = c.aoiDiagnostics.load()) {
-                const auto meters = [](float value) {
-                    char buffer[32]{};
-                    std::snprintf(buffer, sizeof(buffer), "%.0f", static_cast<double>(value));
-                    return std::string(buffer);
-                };
-                const auto visible = meters(aoi->visibleRange), retained = meters(aoi->retainedRange),
-                    hidden = meters(aoi->invisibleDistance);
-                c.ui->text(c.ui->user, StringView(c.text.Format("state.aoi_range",
-                    "The game shows enemies within {0} meters", std::array<std::string_view, 1>{visible})));
-                c.ui->text(c.ui->user, StringView(c.text.Format("state.aoi_total",
-                    "The game keeps entities within {0} meters", std::array<std::string_view, 1>{retained})));
-                c.ui->text(c.ui->user, StringView(c.text.Format("state.aoi_hidden",
-                    "Enemies stop rendering beyond {0} meters", std::array<std::string_view, 1>{hidden})));
-            }
-        }
-
-        if (c.filtersOpen) {
         if (model && !model->categories.empty()) {
             // The rarity categories, the way the collectible plugin shows its
             // own: a checkbox per category with its count.
-            c.ui->text(c.ui->user, StringView(c.text.Text("filter.kind", "Rarity")));
-            if (c.ui->begin_table(c.ui->user, StringView("rarity-scan-categories"), 3,
-                    CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
-                for (std::size_t index = 0; index < model->categories.size(); ++index) {
-                    if (index % 3 == 0) c.ui->table_next_row(c.ui->user);
-                    c.ui->table_next_column(c.ui->user);
-                    const auto& row = model->categories[index];
-                    const bool all = c.settings.categories.empty();
-                    const bool on = all || std::find(c.settings.categories.begin(), c.settings.categories.end(), row.id) !=
-                        c.settings.categories.end();
-                    int checked = on ? 1 : 0;
-                    const std::string label = row.label + " (" + std::to_string(row.count) + ")";
-                    c.ui->checkbox(c.ui->user, StringView(label), &checked);
-                    if ((checked != 0) == on) continue;
-                    // Leaving "all" makes the set explicit, so one category can be switched off.
-                    if (all)
-                        for (const auto& other : model->categories) c.settings.categories.push_back(other.id);
-                    auto& ids = c.settings.categories;
-                    if (checked != 0) {
-                        if (std::find(ids.begin(), ids.end(), row.id) == ids.end()) ids.push_back(row.id);
-                    } else {
-                        ids.erase(std::remove(ids.begin(), ids.end(), row.id), ids.end());
-                    }
+            c.ui->text(c.ui->user, StringView(c.text.Text("settings.rarity_categories",
+                "Rarity categories (all selected by default)")));
+            for (const auto& row : model->categories) {
+                const bool all = c.settings.categories.empty();
+                const bool on = all || std::find(c.settings.categories.begin(), c.settings.categories.end(), row.id) !=
+                    c.settings.categories.end();
+                int checked = on ? 1 : 0;
+                const std::string label = row.label + " (" + std::to_string(row.count) + ")";
+                c.ui->checkbox(c.ui->user, StringView(label), &checked);
+                if ((checked != 0) == on) continue;
+                // Leaving "all" makes the set explicit, so one category can be switched off.
+                if (all)
+                    for (const auto& other : model->categories) c.settings.categories.push_back(other.id);
+                auto& ids = c.settings.categories;
+                if (checked != 0) {
+                    if (std::find(ids.begin(), ids.end(), row.id) == ids.end()) ids.push_back(row.id);
+                } else {
+                    ids.erase(std::remove(ids.begin(), ids.end(), row.id), ids.end());
                 }
-                c.ui->end_table(c.ui->user);
             }
             if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("settings.categories_all", "Select all")),
                     0, 0, !c.settings.categories.empty()))
@@ -6351,7 +9308,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                                 std::snprintf(c.nameBuffer.data(), c.nameBuffer.size(), "%s", row.label.c_str());
                             }
                             c.publishRequested.store(true);
-                            c.exportPending_ = true;
                         }
                         ++shown;
                     }
@@ -6365,70 +9321,187 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     c.settings.nameFilter.clear();
                     c.nameBuffer[0] = '\0';
                     c.publishRequested.store(true);
-                    c.exportPending_ = true;
                 }
             }
         }
+
+        if (model && !model->areas.empty()) {
+            // The coverage of the map: the areas the server has not told us
+            // about yet are the ones still to be walked. Only the pet groups
+            // are counted: the town's ordinary npcs never become known.
+            std::uint32_t missing = 0, total = 0;
+            for (const auto& area : model->areas) {
+                if (area.kind != "grid") continue;
+                missing += area.unknown;
+                total += area.total;
+            }
+            const std::string missingText = std::to_string(missing), totalText = std::to_string(total),
+                areaText = std::to_string(model->areas.size());
+            const std::string_view areaArgs[]{missingText, totalText, areaText};
+            c.ui->text(c.ui->user, StringView(c.text.Format("state.areas",
+                "areas: {0}, {1} objects, {2} still unknown", areaArgs)));
+            // How much of the map the walk has read, and the day it read
+            // it. The places of the pets do not change from one day to the
+            // next, so the record is the map itself.
+            if (model->trackedTotal) {
+                const std::string read = std::to_string(model->trackedKnown),
+                    groups = std::to_string(model->trackedTotal),
+                    empty = std::to_string(model->trackedEmpty),
+                    day = c.cacheDay_.empty() ? std::string("-") : c.cacheDay_;
+                const std::string_view mapArgs[]{read, groups, empty, day};
+                c.ui->text(c.ui->user, StringView(c.text.Format("state.map_data",
+                    "the record of the map: {1} groups of the map, {0} of them hold a pet, {2} hold none; made on {3}", mapArgs)));
+            }
+            if (model->petTotal) {
+                // The map holds objects, and the pets are in them: a group of
+                // enemies holds several creatures. What is known here is the
+                // number of the objects, and the walk is what finds the pets.
+                const std::string known = std::to_string(model->petKnown),
+                    objects = std::to_string(model->petTotal),
+                    found = std::to_string(model->sweepFound);
+                const std::string_view petArgs[]{known, objects, found};
+                c.ui->text(c.ui->user, StringView(c.text.Format("state.pets",
+                    "objects of the map: {0}/{1} known; pets found by the walk: {2}", petArgs)));
+            }
+            if (c.aoiRange_ > 0) {
+                // How far the game shows the enemies, and so how far the pets
+                // of the map can be.
+                const std::string range = std::to_string(c.aoiRange_);
+                const std::string_view rangeArgs[]{range};
+                c.ui->text(c.ui->user, StringView(c.text.Format("state.aoi_range",
+                    "the game shows the enemies within {0} metres", rangeArgs)));
+            }
+            // The area of interest is graded, so the distance above is where
+            // an enemy is drawn in full and NOT where the game stops knowing
+            // about it.  The whole area of interest is the real reach.
+            if (c.aoiVisibleRange_ > 0) {
+                const std::string whole = std::to_string(c.aoiVisibleRange_);
+                const std::string_view wholeArgs[]{whole};
+                c.ui->text(c.ui->user, StringView(c.text.Format("state.aoi_total",
+                    "the game keeps entities within {0} metres", wholeArgs)));
+            }
+            if (c.aoiInvisibleDist_ > 0) {
+                const std::string hidden = std::to_string(c.aoiInvisibleDist_);
+                const std::string_view hiddenArgs[]{hidden};
+                c.ui->text(c.ui->user, StringView(c.text.Format("state.aoi_hidden",
+                    "an enemy is not drawn past {0} metres", hiddenArgs)));
+            }
+
+            // The automatic sweep walks the map on its own.
+            const bool sweeping = c.sweep_ != Sweep::Idle;
+            // The walk can be after the groups the map has not been read at
+            // yet. It is shorter than the whole map, for the groups that
+            // are read are known already.
+            if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.sweep_missing",
+                "Sweep the groups that are not read yet")), 0, 0, !sweeping && !captureBusy)) {
+                c.sweepMissingRequested_.store(true);
+                c.sweepStartRequested_.store(true);
+            }
+            // The record of the map can be emptied, so that the map is read
+            // again from the beginning. The places of the pets do not change
+            // from one day to the next, so the record is emptied only when it
+            // is wrong.
+            if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.clear_map",
+                "Empty the record of the map")), 0, 0, !sweeping && !captureBusy)) {
+                c.clearMap_.store(true);
+            }
+            if (c.ui->button_enabled(c.ui->user,
+                    StringView(c.text.Text(sweeping ? "action.sweep_stop" : "action.sweep_start",
+                        sweeping ? "Stop the sweep" : "Sweep the whole map")), 0, 0, true)) {
+                if (sweeping) {
+                    c.sweep_ = Sweep::Idle;
+                    c.sweepPoints_.clear();
+                    c.sweepVisits_.clear();
+                    c.sweepIndex_ = 0;
+                    c.sweepLastKnown_ = c.petKnown_;
+                    c.sweepIdle_ = 0;
+                    // The player is put back where the sweep found it.
+                    c.sweepGoBack_ = true;
+                } else {
+                    // The reading of the game happens in the game's own
+                    // thread, so the window only asks for it.
+                    c.sweepStartRequested_ = true;
+                }
+            }
+            if (sweeping) {
+                const std::string done = std::to_string(c.sweepIndex_),
+                    count = std::to_string(c.sweepPoints_.size());
+                const std::string_view sweepArgs[]{done, count};
+                c.ui->text(c.ui->user, StringView(c.text.Format("state.sweep",
+                    "sweeping: {0}/{1} areas", sweepArgs)));
+            }
         }
 
-        if (model && !model->targets.empty()) {
+        // The table is drawn whenever there is a scan to draw: a filter that
+        // hides every row must still say so, and the categories above it are
+        // the way back to the whole list.
+        if (model && (!model->targets.empty() || !model->categories.empty())) {
             // The list shows the targets of the selected categories only.
             std::vector<const Target*> view;
-            for (const auto& target : model->targets)
-                if (RarityEnabled(c.settings, target.specialType) && TargetVisible(c.settings, target)) view.push_back(&target);
-            if (c.settings.preferUnowned) {
-                std::stable_sort(view.begin(), view.end(), [](const Target* left, const Target* right) {
-                    const auto lp = ProgressOf(*left), rp = ProgressOf(*right);
-                    if (lp != rp) return lp < rp;
-                    return left->mapId < right->mapId;
-                });
+            for (const auto& target : model->targets) {
+                // The rarity of the individual is the server's own word, and it
+                // knows only the ones near the player.
+                const bool rareOk = RarityEnabled(c.settings, target.specialType);
+                if (rareOk) view.push_back(&target);
             }
-            constexpr std::size_t kRowsPerPage = 20;
+            constexpr std::size_t kRowsPerPage = 10;
             if (view.empty()) {
                 c.ui->text(c.ui->user, StringView(c.text.Text("table.filtered_empty",
                     "No target in the selected categories")));
-            } else {
-            const std::size_t pages = (view.size() + kRowsPerPage - 1) / kRowsPerPage;
+            }
+            // The table is drawn even when no row is left: the titles of the
+            // columns open the lists of their values, so they are the way back
+            // to a wider list, and a table that disappears takes them away.
+            {
+            const std::size_t pages = std::max<std::size_t>(1,
+                (view.size() + kRowsPerPage - 1) / kRowsPerPage);
             const auto page = std::min<std::size_t>(c.settings.page, pages - 1);
             c.settings.page = static_cast<std::uint32_t>(page);
             const std::string pageNumber = std::to_string(page + 1), pageCount = std::to_string(pages);
             const std::string_view pageArgs[]{pageNumber, pageCount};
             c.ui->text(c.ui->user, StringView(c.text.Format("table.page", "Page {0}/{1}", pageArgs)));
-            if (c.ui->begin_table(c.ui->user, StringView("rarity-scan-results"), 9, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
+            if (c.ui->begin_table(c.ui->user, StringView("rarity-scan-results"), 10, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
                 const auto cell = [&](std::string_view text) {
                     c.ui->table_next_column(c.ui->user);
                     if (c.ui->text_wrapped) c.ui->text_wrapped(c.ui->user, StringView(text));
                     else c.ui->text(c.ui->user, StringView(text));
                 };
+                // A column that can be cut down has a button for its title:
+                // the button opens the list of the values of the column.
+                const auto filterCell = [&](std::string_view label, const char* popup) {
+                    c.ui->table_next_column(c.ui->user);
+                    std::string shown(label);
+                    shown += "  v";
+                    if (c.ui->button_enabled(c.ui->user, StringView(shown), 0, 0, true))
+                        c.filterWanted_ = popup;
+                };
                 c.ui->table_next_row(c.ui->user);
-                cell(c.text.Text("table.kind", "Category")); cell(c.text.Text("table.name", "Name"));
+                filterCell(c.text.Text("table.kind", "Category"), "filter.kind");
+                cell(c.text.Text("table.name", "Name"));
+                filterCell(c.text.Text("table.caught_header", "Caught"), "filter.progress");
                 cell(c.text.Text("table.id", "Map ID")); cell(c.text.Text("table.position", "World coordinates"));
-                cell(c.text.Text("table.completion", "Completion"));
-                cell(c.text.Text("table.caught", "Caught {0}/{1}"));
-                cell(c.text.Text("table.source", "Source")); cell(c.text.Text("table.map", "Map"));
+                filterCell(c.text.Text("table.completion", "Completion"), "filter.state");
+                filterCell(c.text.Text("table.source", "Source"), "filter.source");
+                filterCell(c.text.Text("table.map", "Map"), "filter.map");
                 cell(c.text.Text("table.action", "Action"));
+                cell(c.text.Text("action.catch", "Catch"));
                 const auto first = page * kRowsPerPage;
                 for (std::size_t index = first; index < std::min(view.size(), first + kRowsPerPage); ++index) {
                     const auto& target = *view[index];
                     c.ui->table_next_row(c.ui->user);
                     cell(target.category); cell(target.name);
+                    // How many of the kind of this pet the player has, and
+                    // how many of them give experience.
+                    if (target.caught >= 0) {
+                        const auto count = std::min(target.caught, target.caughtLimit);
+                        cell(std::to_string(count) + "/" + std::to_string(target.caughtLimit));
+                    } else {
+                        cell(std::string());
+                    }
                     cell(std::to_string(target.mapId)); cell(PositionText(target));
-                    // Persisted completion identifiers retain their original spelling for cache matching.
-                    const auto& completion = target.completion;
-                    cell(completion == "\u5df2\u5b8c\u6210" ? c.text.Text("completion.done", "Completed") :
-                         completion == "\u672a\u5b8c\u6210" ? c.text.Text("completion.pending", "Unconfirmed nearby") :
-                         completion == "\u91ce\u751f" ? c.text.Text("completion.wild", "Found nearby") :
-                         c.text.Text("state.unknown", "Unknown"));
-                    const std::string caught = std::to_string(target.caughtCount),
-                        limit = target.caughtLimit ? std::to_string(target.caughtLimit) : "?";
-                    const std::string_view caughtArgs[]{caught, limit};
-                    cell(c.text.Format("table.caught", "Caught {0}/{1}", caughtArgs));
-                    cell(target.kind == "entity" || target.evidence == TargetEvidence::Live
-                        ? c.text.Text("source.live", "Nearby")
-                        : target.memberIndex < 0 ? target.kind
-                        : target.evidence == TargetEvidence::Server
-                            ? c.text.Text("source.server", "Server record")
-                            : c.text.Text("source.cached", "Saved location"));
+                    cell(target.completion);
+                    cell(target.kind == "entity" ? c.text.Text("source.live", "Nearby")
+                                                 : target.kind);
                     // The map the pet stands in. The maps share one set of
                     // coordinates, so a pet of another map can be walked to
                     // as well: the game loads the area that is there.
@@ -6445,26 +9518,79 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     // to: the game keeps one map loaded at a time.
                     const std::string label = std::string(c.text.Text("action.teleport", "Teleport")) +
                         "##teleport" + std::to_string(target.mapId);
-                    if (c.ui->button_enabled(c.ui->user, StringView(label), 0, 0, here)) {
+                    if (c.ui->button_enabled(c.ui->user, StringView(label), 0, 0, here && !busy)) {
                         c.manualRequest.store(std::make_shared<const Target>(target));
                     }
-                    const bool canCatch = !busy && captureCardAvailable && !c.captureScript_.empty() && model &&
-                        target.petId > 0 && target.worldId > 0 && target.worldId == model->worldId &&
-                        target.completion != "\u5df2\u5b8c\u6210" &&
-                        std::isfinite(target.position[0]) && std::isfinite(target.position[1]) &&
-                        std::isfinite(target.position[2]);
-                    if (HAS_UI_FIELD(c.ui, same_line)) c.ui->same_line(c.ui->user, 0, 6);
-                    const std::string catchLabel = std::string(c.text.Text("action.catch", "Catch")) +
-                        "##catch" + std::to_string(target.mapId) + "-" + std::to_string(target.petId) +
-                        "-" + std::to_string(index);
-                    if (c.ui->button_enabled(c.ui->user, StringView(catchLabel), 0, 0, canCatch)) {
-                        const CaptureCandidate request{target.petId, target.specialType, target.worldId,
-                            target.objectId, target.petName,
-                            {target.position[0], target.position[1], target.position[2]}, target.memberIndex};
-                        c.captureRequest.store(std::make_shared<const CaptureCandidate>(request));
+                    // The catch of the pet of this row.  The player is sent
+                    // to it and the pet that stands there is caught.  It has a
+                    // column of its own, for a cell of a table holds one
+                    // button only.
+                    c.ui->table_next_column(c.ui->user);
+                    const auto catchLabel = std::string(c.text.Text("action.catch", "Catch")) +
+                        "##catch" + std::to_string(target.mapId);
+                    if (c.ui->button_enabled(c.ui->user, StringView(catchLabel), 0, 0,
+                            here && !busy && captureCardAvailable && target.petId > 0)) {
+                        auto request = std::make_shared<CaptureCandidate>();
+                        request->worldId = target.worldId;
+                        request->objectId = target.objectId;
+                        request->memberIndex = target.memberIndex;
+                        request->petId = target.petId;
+                        request->specialType = target.specialType;
+                        request->petName = target.petName;
+                        std::copy(std::begin(target.position), std::end(target.position), request->position);
+                        c.captureRequest.store(std::move(request));
                     }
                 }
                 c.ui->end_table(c.ui->user);
+            }
+            // The filters of the columns, each a list of the values of its
+            // column with a box for every one of them.
+            //
+            // The popup is opened here and not in the table: a popup belongs
+            // to the window it is opened in, and the table is a scope of its
+            // own inside that window.
+            if (!c.filterWanted_.empty()) {
+                c.ui->open_popup(c.ui->user, StringView(c.filterWanted_));
+                c.filterWanted_.clear();
+            }
+            {
+                std::vector<std::int32_t> kinds;
+                for (const auto& row : model->categories) kinds.push_back(row.id);
+                FilterPopup(c, "filter.kind", c.text.Text("table.kind", "Category"), kinds,
+                    c.settings.categories, [&](std::int32_t value) {
+                        for (const auto& row : model->categories) {
+                            if (row.id == value) return row.label;
+                        }
+                        return std::to_string(value);
+                    });
+            }
+            {
+                const std::vector<std::int32_t> values{0, 1, 2};
+                FilterPopup(c, "filter.progress", c.text.Text("table.caught_header", "Caught"), values,
+                    c.settings.progress, [&](std::int32_t value) {
+                        switch (value) {
+                            case 0: return std::string(c.text.Text("filter.progress_none", "Never caught"));
+                            case 1: return std::string(c.text.Text("filter.progress_open", "Still gives experience"));
+                            default: return std::string(c.text.Text("filter.progress_done", "Done"));
+                        }
+                    });
+            }
+            FilterPopup(c, "filter.state", c.text.Text("table.completion", "Completion"),
+                model->states, c.settings.states,
+                [](const std::string& value) { return value; });
+            FilterPopup(c, "filter.source", c.text.Text("table.source", "Source"),
+                model->sources, c.settings.sources,
+                [](const std::string& value) { return value; });
+            {
+                std::vector<std::int32_t> worlds;
+                for (const auto worldId : model->worldIds) {
+                    if (worldId) worlds.push_back(worldId);
+                }
+                FilterPopup(c, "filter.map", c.text.Text("table.map", "Map"), worlds,
+                    c.settings.maps, [](std::int32_t value) {
+                        const auto* name = WorldName(value);
+                        return name ? std::string(name) : std::to_string(value);
+                    });
             }
             if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("table.previous", "Previous page")), 0, 0, page > 0))
                 c.settings.page = static_cast<std::uint32_t>(page - 1);
@@ -6472,6 +9598,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.settings.page = static_cast<std::uint32_t>(page + 1);
             }
         }
+
     } catch (...) {}
 }
 
@@ -6509,8 +9636,19 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
                 }
             }
         }
-        LoadMapData(*c);
-        LoadCaptureScript(*c);
+        // The directory the plugin is in. The host only answers it while the
+        // plugin loads, so it is read here and kept.
+        if (c->core && c->core->plugin_directory) {
+            std::vector<char> buffer(4096);
+            size_t size = buffer.size();
+            const auto status = c->core->plugin_directory(c->core->user, buffer.data(), &size);
+            if (status.code == CABBIRD_STATUS_V1_OK && size > 0 && size < buffer.size()) {
+                std::string text(buffer.data(), size);
+                while (!text.empty() && text.back() == '\0') text.pop_back();
+                c->pluginDirectory_ = text;
+            }
+        }
+
         c->ui = Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID).get();
         c->windows = Host(host).Query<CabbirdWindowServiceV1>(CABBIRD_WINDOW_SERVICE_V1_ID).get();
         c->config = Host(host).Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
@@ -6518,12 +9656,23 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
         c->il2cpp = Host(host).Query<CabbirdIl2CppServiceV1>(CABBIRD_IL2CPP_SERVICE_V1_ID).get();
         c->player = Host(host).Query<CabbirdUnityPlayerServiceV1>(CABBIRD_UNITY_PLAYER_SERVICE_V1_ID).get();
         c->teleport = Host(host).Query<CabbirdUnityPlayerTeleportServiceV1>(CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID).get();
+        c->storage = Host(host).Query<CabbirdStorageServiceV1>(CABBIRD_STORAGE_SERVICE_V1_ID).get();
+        c->scheduler = Host(host).Query<CabbirdSchedulerServiceV1>(
+            CABBIRD_SCHEDULER_SERVICE_V1_ID, CABBIRD_SCHEDULER_SERVICE_V1_VERSION).get();
+        // The input service is optional: a host without it has no hotkeys, and
+        // the plugin works without them. It only loses the scan key.
+        if (c->input && (!c->input->snapshot || !c->input->register_hotkey || !c->input->release_hotkey)) {
+            c->input = nullptr;
+        }
         if (!c->ui || !c->ui->text || !c->ui->input_text || !c->ui->button_enabled || !c->ui->begin_table ||
-            !c->ui->begin_menu || !c->ui->end_menu ||
+            !c->ui->begin_menu || !c->ui->end_menu || !c->ui->open_popup ||
+            !c->ui->begin_popup_modal || !c->ui->end_popup ||
             !c->ui->table_next_row || !c->ui->table_next_column || !c->ui->end_table ||
             !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
             !c->windows->begin || !c->windows->end ||
             !c->config || !c->config->register_schema || !c->config->read ||
+            !c->storage || !c->storage->read || !c->storage->write_atomic ||
+            !c->scheduler || !c->scheduler->schedule ||
             !c->il2cpp || !c->il2cpp->with_runtime || !c->il2cpp->release_handles ||
             !c->player || !c->player->snapshot || !c->teleport || !c->teleport->teleport)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
@@ -6548,6 +9697,24 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
             }
         }
         c->saves.Bind(host, c->config, kConfig, 1);
+        // Include the source build stamp in diagnostics.
+        if (c->core && c->core->log) {
+            const std::string detail = std::string("RarityScan: the build ") + RARITYSCAN_BUILD + " is running";
+            c->core->log(c->core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        }
+        // The map that came with the plugin is read here, at the end of the
+        // loading: the host answers where the plugin is only after the
+        // plugin has taken its place in the host.
+        LoadMapData(*c);
+        LoadCaptureScript(*c);
+        // The record of the map is read here too, and not in the game domain.
+        //
+        // The record is a large document and reading it takes a moment.  The
+        // game domain is the thread of the game itself, and a pause of a
+        // second there is a pause of the game: a player who starts the game
+        // with this plugin would see it hang for a moment.  The record needs
+        // nothing of the game, so it is read here, while the plugin loads.
+        LoadKnown(*c);
         c->options.store(std::make_shared<Settings>(c->settings));
         std::snprintf(c->keywordBuffer.data(), c->keywordBuffer.size(), "%s", c->settings.keywords.c_str());
         // The name search is shown in its own box, so the box starts with the
@@ -6579,11 +9746,13 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.default_open = 1;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(status)) return status;
-        if (c.input && c.input->register_hotkey && c.input->release_hotkey && c.settings.scanKey) {
-            const auto bound = BindScanHotkey(c, c.settings.scanKey);
-            c.hotkeyError = !Succeeded(bound);
+        // The key that starts a scan is bound while the plugin runs, so it
+        // works while the window is closed.
+        if (c.input && !Succeeded(BindScanHotkey(c, c.settings.scanKey)) && c.core && c.core->log) {
+            const std::string detail = "RarityScan: the scan key could not be bound";
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
         }
-        return status;
+        return Ok();
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
@@ -6594,7 +9763,19 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         auto& c = *static_cast<Context*>(raw);
         c.command.store(Command::None);
         c.phase_ = Phase::Stopped;
-        if (c.scanHotkey.id && c.input && c.input->release_hotkey) {
+        c.capturingScanKey = false;
+        WriteCacheTask(&c, {});
+        if (c.aliveScan_) {
+            const auto released = c.il2cpp->release_handles(c.il2cpp->user, &c.aliveScan_, 1);
+            if (!Succeeded(released)) return released;
+            c.aliveScan_ = nullptr;
+        }
+        if (c.liveScan_) {
+            const auto released = c.il2cpp->release_handles(c.il2cpp->user, &c.liveScan_, 1);
+            if (!Succeeded(released)) return released;
+            c.liveScan_ = nullptr;
+        }
+        if (c.input && c.scanHotkey.id != 0) {
             static_cast<void>(c.input->release_hotkey(c.input->user, c.scanHotkey));
             c.scanHotkey = {};
         }
@@ -6634,27 +9815,44 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (typedName != c.settings.nameFilter) {
             c.settings.nameFilter = typedName;
             c.publishRequested.store(true);
-            // The dump follows the search, so what it found can be seen
-            // without scanning again.
-            c.exportPending_ = true;
         }
-
+        // The map is read again from the beginning: everything the walk has
+        // read is forgotten, and the record of it is written empty.
+        //
+        // It is done here and not in the reading of the game, for that only
+        // runs while the map is being read.
+        if (c.clearMap_.exchange(false)) {
+            c.groupMembers_.clear();
+            c.groupMarks_.clear();
+        c.coarseMarks_.clear();
+            c.visitedGroups_.clear();
+            c.known_.clear();
+            c.legacyMembers_.clear();
+            c.goneGroups_.clear();
+            c.groupRares_.clear();
+            c.cacheDay_.clear();
+            c.targets_.clear();
+            SaveKnown(c);
+            Publish(c);
+            if (c.core && c.core->log) {
+                const std::string detail =
+                    "RarityScan: the record of the map is empty now, the walk can read it again";
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            }
+        }
         const auto previous = c.options.load();
-        const bool settingsChanged = !previous || *previous != c.settings;
-        if (settingsChanged) {
+        const bool changed = !previous || *previous != c.settings;
+        if (changed) {
             c.options.store(std::make_shared<Settings>(c.settings));
+            c.publishRequested.store(true);
         }
-        const bool saveRequested = c.saveRequested.exchange(false);
-        if (settingsChanged || saveRequested) {
+        if (changed || c.saveRequested.exchange(false))
             static_cast<void>(c.saves.Queue(Json(c.settings).dump()));
-        }
         if (c.publishRequested.exchange(false)) Publish(c);
-        auto command = c.command.exchange(Command::None);
-        if (command == Command::ClearMap) {
-            c.clearMapRequested.store(true);
-            command = Command::Scan;
-        }
+        const auto command = c.command.exchange(Command::None);
         if (command == Command::Scan) {
+            const bool sweepStep = c.sweepStep_;
+            c.sweepStep_ = false;
             // A scan the player asked for arms the follow-up scan; a scan the
             // plugin asked for does not.
             if (!c.internalScan_) c.recheckUsed_ = false;
@@ -6662,10 +9860,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.phase_ = Phase::Binding;
             c.detail_.clear();
             c.targets_.clear();
-            for (auto& [key, target] : c.known_) {
-                target.evidence = TargetEvidence::Cached;
-                if (target.completion != "\u5df2\u5b8c\u6210") target.completion = "\u672a\u77e5";
-            }
             c.nodeTargets_.clear();
             c.entities_ = 0;
             c.seen_.clear();
@@ -6673,13 +9867,19 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.entityIndex_ = 0;
             c.entityLoaded_ = false;
             // The whole-map walk and the one-shot scans start from scratch.
-            c.wholeMapKinds_.clear();
-            c.wholeMapIds_.clear();
-            c.wholeMapKindIndex_ = 0;
-            c.wholeMapIndex_ = 0;
-            c.wholeMapGathering_ = true;
-            c.wholeMapDone_ = false;
-            c.liveMembersLoaded_ = false;
+            //
+            // A step of the sweep does not walk the map again: the objects
+            // of the map and their places do not change, and the walk is the
+            // slow part of a step. The marks of the rolls are kept as well,
+            // for they say what the server has answered so far.
+            if (!sweepStep) {
+                c.wholeMapKinds_.clear();
+                c.wholeMapIds_.clear();
+                c.wholeMapKindIndex_ = 0;
+                c.wholeMapIndex_ = 0;
+                c.wholeMapGathering_ = true;
+                c.wholeMapDone_ = false;
+            }
             c.wholeMapScanned_ = 0;
             c.wholeMapWithServer_ = 0;
             c.wholeMapNoServer_ = 0;
@@ -6688,23 +9888,29 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.wholeMapRare_ = 0;
             c.wholeMapHaveSpecial_ = 0;
             c.wholeMapWithResults_ = 0;
-            c.wholeMapResultValues_.clear();
-            c.wholeMapSyncClasses_.clear();
+            // The marks of the rolls are of this scan alone, for they say
+            // what the server has answered right now.
+            if (!sweepStep) {
+                c.wholeMapRolled_.clear();
+                c.wholeMapResultValues_.clear();
+                c.wholeMapResultKeys_.clear();
+                c.wholeMapSyncClasses_.clear();
+            }
             c.nodes_.clear();
             c.nodesReady_ = false;
             c.appearanceSeen_.clear();
             c.appearanceNodes_ = 0;
             c.rareSeen_.clear();
-            c.areas_.clear();
-            c.cells_.clear();
+            // The areas of the map stay while it is walked over, for the
+            // walk takes a moment and the picture should not blink.
             c.areasDone_ = false;
             c.recheckPending_ = false;
             c.recheckWait_ = 0;
-            c.mapTargetsSeen_.clear();
-            c.wholeMapIdKinds_.clear();
+            if (!sweepStep) c.mapTargetsSeen_.clear();
+            if (!sweepStep) c.wholeMapIdKinds_.clear();
             c.rareDetail_ = Json::array();
             c.nodeLists_.clear();
-            c.wholeMapIdsSet_.clear();
+            if (!sweepStep) c.wholeMapIdsSet_.clear();
             c.wholeMapIdCount_ = 0;
             c.wholeMapCompleted_ = 0;
             c.wholeMapIncomplete_ = 0;
@@ -6713,9 +9919,22 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.wholeMapStates_.clear();
             c.entitiesScanned_ = false;
             c.specialScanned_ = false;
+            CabbirdIl2CppGCHandleV1 scanHandles[2]{};
+            std::size_t scanHandleCount{};
+            if (c.liveScan_) scanHandles[scanHandleCount++] = c.liveScan_;
+            if (c.aliveScan_) scanHandles[scanHandleCount++] = c.aliveScan_;
+            if (scanHandleCount) {
+                static_cast<void>(c.il2cpp->release_handles(c.il2cpp->user, scanHandles, scanHandleCount));
+                c.liveScan_ = c.aliveScan_ = nullptr;
+            }
+            c.liveScanned_ = false;
+            c.groupTargets_.clear();
+            c.liveTargets_.clear();
+            c.aliveTargets_.clear();
+            if (!sweepStep) c.liveFound_.clear();
+            c.groupRareCount_ = 0;
             Publish(c);
         }
-        if (c.exportRequested.exchange(false)) c.exportPending_ = true;
         if (const auto requested = c.manualRequest.exchange({})) {
             std::string failure;
             if (requested->worldId != c.worldId_) failure = "target world changed";
@@ -6765,36 +9984,158 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 c.command.store(Command::Scan);
             }
         }
-        if (c.sweep_ != Sweep::Idle && c.worldId_ && c.worldId_ != c.sweepWorldId_) {
+        // The sweep is asked for by the window, but it walks the map, so the
+        // reading of the game happens in the game's own thread.
+        if (c.sweepStartRequested_.exchange(false) && !c.captureActive_ && !c.captureRequest.load()) {
+            c.sweepPoints_.clear();
+            c.sweepHasOrigin_ = false;
+            c.sweepWorldId_ = c.worldId_;
+            // The flag of the walk is of this walk only.
+            const auto missing = c.sweepMissingRequested_.exchange(false);
+            c.sweepMissing_ = missing;
+            c.sweepVisits_.clear();
+            // The place the player stands is kept, so the player can be put
+            // back when the sweep is over.
+            if (c.player) {
+                CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
+                if (Succeeded(c.player->snapshot(c.player->user, &snapshot))) {
+                    c.sweepOrigin_[0] = snapshot.position[0];
+                    c.sweepOrigin_[1] = snapshot.position[1];
+                    c.sweepOrigin_[2] = snapshot.position[2];
+                    c.sweepHasOrigin_ = true;
+                    c.sweepOriginEntityId_ = snapshot.entity_id;
+                    c.sweepOriginGeneration_ = snapshot.generation;
+                }
+            }
+            // The places the game offers for travelling come first. The game
+            // guarantees that they can be reached, and they are spread over
+            // the whole map, so walking over them covers the map. The middle
+            // of an area may be in the air or on a cliff, and the player
+            // cannot be put there.
+            if (c.sweepPlaces_.empty() && c.il2cpp && c.il2cpp->with_runtime) {
+                c.il2cpp->with_runtime(c.il2cpp->user, ReadPlacesCallback, &c);
+            }
+            //
+            // The places the game offers are the safe places to travel to,
+            // and they are spread over the whole map. The walk that is after
+            // the groups that are not read does not need them: it goes to
+            // the places of the groups themselves.
+            if (!missing) {
+                for (const auto& place : c.sweepPlaces_) {
+                    SweepPoint point;
+                    point.cellId = -1;
+                    point.position[0] = place[0];
+                    point.position[1] = place[1];
+                    point.position[2] = place[2];
+                    c.sweepPoints_.push_back(point);
+                }
+            }
+            // The places to walk to are built from the groups of the map.
+            // The game keeps the enemies of a group together, and the server
+            // decides the rarity of a group only when the player stands near
+            // it, so the groups are gathered into places by their distance:
+            // one walk wakes up every group within reach of it.
+            if (c.sweepGroups_.empty() && c.il2cpp && c.il2cpp->with_runtime) {
+                c.il2cpp->with_runtime(c.il2cpp->user, ReadGroupsCallback, &c);
+            }
+            BuildSweepPlaces(c);
+            c.sweepIndex_ = 0;
+            c.sweepLastKnown_ = c.petKnown_;
+            c.sweepIdle_ = 0;
+            // The marks of the last walk are of no use now: the server may
+            // have rolled a group since then.
+            c.sweepRolled_.clear();
+            c.sweep_ = c.sweepPoints_.empty() ? Sweep::Idle : Sweep::Teleport;
+            if (c.core && c.core->log) {
+                const std::string detail = std::string("RarityScan: the sweep begins with ") +
+                    std::to_string(c.sweepPoints_.size()) + " places to walk to" +
+                    (missing ? ", and it is after the groups that are not read yet" : "");
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            }
+        }
+        // The player is put back where the sweep found it.
+        if (c.sweepGoBack_.exchange(false) && c.sweepHasOrigin_ && c.teleport && c.player) {
+            CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
+            if (Succeeded(c.player->snapshot(c.player->user, &player)) &&
+                c.sweepOriginEntityId_ != 0 &&
+                player.entity_id == c.sweepOriginEntityId_ &&
+                player.generation == c.sweepOriginGeneration_ && c.worldId_ == c.sweepWorldId_) {
+                CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
+                request.entity_id = player.entity_id;
+                request.position[0] = c.sweepOrigin_[0];
+                request.position[1] = c.sweepOrigin_[1];
+                request.position[2] = c.sweepOrigin_[2];
+                c.teleport->teleport(c.teleport->user, &request);
+            }
+            c.sweepHasOrigin_ = false;
+            if (c.core && c.core->log) {
+                const std::string detail = "RarityScan: the player is put back where the sweep began";
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            }
+        }
+        CabbirdUnityPlayerSnapshotV1 sweepPlayer{sizeof(sweepPlayer)};
+        bool sweepPlayerReady = false;
+        bool sweepInterrupted = c.sweep_ != Sweep::Idle && c.worldId_ != c.sweepWorldId_;
+        if (c.sweep_ != Sweep::Idle && !sweepInterrupted) {
+            sweepPlayerReady = c.sweepHasOrigin_ && c.sweepOriginEntityId_ != 0 &&
+                c.player && c.player->snapshot &&
+                Succeeded(c.player->snapshot(c.player->user, &sweepPlayer));
+            sweepInterrupted = !sweepPlayerReady ||
+                sweepPlayer.entity_id != c.sweepOriginEntityId_ ||
+                sweepPlayer.generation != c.sweepOriginGeneration_;
+        }
+        if (sweepInterrupted) {
             c.sweep_ = Sweep::Idle;
             c.sweepPoints_.clear();
-            c.sweepOriginValid_ = false;
-            c.sweepReturnPending_ = false;
+            c.sweepHasOrigin_ = false;
         }
         if (c.sweep_ != Sweep::Idle) {
             switch (c.sweep_) {
                 case Sweep::Teleport: {
-                    if (c.sweepIndex_ >= c.sweepPoints_.size()) {
-                        c.sweep_ = Sweep::Idle;
-                        c.sweepReturnPending_ = c.sweepOriginValid_;
-                        break;
-                    }
+                    if (c.sweepIndex_ >= c.sweepPoints_.size()) { c.sweep_ = Sweep::Idle; break; }
                     const auto& point = c.sweepPoints_[c.sweepIndex_];
                     bool moved = false;
-                    if (c.teleport && c.player) {
-                        CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-                        if (Succeeded(c.player->snapshot(c.player->user, &player))) {
-                            CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
-                            request.entity_id = player.entity_id;
-                            request.position[0] = point.position[0];
-                            request.position[1] = point.position[1];
-                            request.position[2] = point.position[2];
-                            moved = Succeeded(c.teleport->teleport(c.teleport->user, &request));
-                        }
+                    if (c.teleport && sweepPlayerReady) {
+                        CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
+                        request.entity_id = sweepPlayer.entity_id;
+                        request.position[0] = point.position[0];
+                        request.position[1] = point.position[1];
+                        request.position[2] = point.position[2];
+                        moved = Succeeded(c.teleport->teleport(c.teleport->user, &request));
                     }
                     if (moved) {
-                        ++c.sweepVisits_[point.cellId];
-                        c.sweepWait_ = 90;   // a second and a half for the server
+                        ++c.sweepPoints_[c.sweepIndex_].visits;
+                        // The place of the player is told, for the walk only
+                        // works if the player really stands there.
+                        if (c.core && c.core->log && c.player) {
+                            CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
+                            if (Succeeded(c.player->snapshot(c.player->user, &snapshot))) {
+                                char buffer[160]{};
+                                std::snprintf(buffer, sizeof(buffer),
+                                    "RarityScan: the player is at %.0f, %.0f, %.0f, the place is %.0f, %.0f, %.0f",
+                                    snapshot.position[0], snapshot.position[1], snapshot.position[2],
+                                    point.position[0], point.position[1], point.position[2]);
+                                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(buffer));
+                            }
+                        }
+                        // The wait is a poll: the server decides the rarity
+                        // of a group only when the player stands near it, so
+                        // the walk is not over until the groups of this place
+                        // have answered.
+                        // The wait is counted in frames, for the server
+                        // needs a moment to answer, and the wait is checked
+                        // every half second.
+                        c.sweepWait_ = 30;
+                        c.sweepWaited_ = 0;
+                        c.sweepPending_ = 0;
+                        c.sweepAliveStable_ = 0;
+                        c.sweepSilentWait_ = 0;
+                        for (const auto group : point.groups) {
+                            // A group the server has already rolled needs no
+                            // waiting: its rarity is known.
+                            if (c.wholeMapRolled_[group]) continue;
+                            ++c.sweepPending_;
+                        }
                         c.sweep_ = Sweep::Wait;
                         if (c.core && c.core->log) {
                             char buffer[160]{};
@@ -6806,9 +10147,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                         }
                     } else {
                         // This area cannot be reached; do not come back to it.
-                        ++c.sweepVisits_[point.cellId];
+                        ++c.sweepPoints_[c.sweepIndex_].visits;
                         ++c.sweepIndex_;
-                        if (c.sweepIndex_ >= c.sweepPoints_.size()) c.sweep_ = Sweep::Scan;
                         if (c.core && c.core->log) {
                             const std::string detail = "RarityScan: sweep teleport failed at " +
                                 std::to_string(point.cellId);
@@ -6818,19 +10158,100 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     break;
                 }
                 case Sweep::Wait: {
-                    if (c.sweepWait_ > 0) { --c.sweepWait_; break; }
+                    // The wait is counted in frames, so it lasts the time the
+                    // server needs whatever the scan takes.
+                    if (c.sweepWait_ > 0) { --c.sweepWait_; ++c.sweepWaited_; break; }
+                    // The scan of this place tells which of its groups have
+                    // answered. A group that has answered has been rolled by
+                    // the server, and its rarity is known.
+                    {
+                        const auto model = c.model.load();
+                        if (model) {
+                            for (const auto group : c.sweepPoints_[c.sweepIndex_].groups) {
+                                if (c.sweepRolled_[group]) continue;
+                                // The server rolls the rarity of a group when
+                                // the player stands near it, and says so by
+                                // holding the result of the roll.
+                                if (!c.wholeMapRolled_[group]) continue;
+                                c.sweepRolled_[group] = true;
+                                --c.sweepPending_;
+                                ++c.sweepRolledCount_;
+                            }
+                        }
+                    }
+                    // The walk waits for the creatures of this place to load,
+                    // and not for the server to answer: the server answers
+                    // about a group only when the player walks over it, and
+                    // the walk does not do that.
+                    //
+                    // The creatures are loaded when the count of them stops
+                    // changing. A tenth of a second without a change means
+                    // they are all there.
+                    // The pets are what the walk is for, so the wait is for
+                    // them and not for the creatures of every kind.
+                    if (c.aliveCatchable_ == c.sweepAliveLast_) {
+                        ++c.sweepAliveStable_;
+                    } else {
+                        c.sweepAliveLast_ = c.aliveCatchable_;
+                        c.sweepAliveStable_ = 0;
+                    }
+                    // The area is loaded when the game says it is not loading
+                    // any more. The transfer of the player takes seconds
+                    // when the area is far away, and the groups of the new
+                    // area are not there while it runs: the walk would step
+                    // over them.
+                    const bool loading = c.loading_ || c.aliveTotal_ == 0;
+                    const bool loaded = c.sweepAliveStable_ >= 15 && !loading;
+                    // The groups of this place that have not said what they
+                    // hold yet. A group without members is a group whose
+                    // creatures have not spawned yet, and the place is not
+                    // read until they are there: the walk misses the group
+                    // otherwise, and the group is never read again.
+                    std::uint32_t silent = 0;
+                    for (const auto group : c.sweepPoints_[c.sweepIndex_].groups) {
+                        const auto found = c.groupMembers_.find(std::make_pair(c.worldId_, group));
+                        if (found == c.groupMembers_.end() || found->second.empty()) ++silent;
+                    }
+                    // The extra wait for the groups that have not answered.
+                    // It is short: the creatures of a group spawn a moment
+                    // after the group itself, and a group that never says
+                    // what it holds must not hold the whole walk up.
+                    const bool extraWait = silent > 0 && c.sweepSilentWait_ < 180;
+                    if (extraWait) ++c.sweepSilentWait_;
+                    // Six seconds is the longest the walk waits for one
+                    // place. A place that is still loading is waited for
+                    // longer, for the groups of it are not there yet.
+                    const bool outOfTime = c.sweepWaited_ >= (loading ? 900u : 360u);
+                    if ((loaded && !extraWait) || outOfTime) {
+                        if (c.sweepPending_ > 0) ++c.sweepUnanswered_;
+                        if (silent) {
+                            c.sweepSilent_ += silent;
+                            if (c.core && c.core->log) {
+                                const std::string detail = "RarityScan: " +
+                                    std::to_string(silent) + " groups of this place did not answer";
+                                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                                    StringView(detail));
+                            }
+                        }
+                        c.sweepPending_ = 0;
+                        // The server's cache is read again, for the rolls of
+                        // this piece of the map are in it.
+                        c.remoteWanted_ = true;
+                        c.internalScan_ = true;
+                        c.sweepStep_ = true;
+                        c.command.store(Command::Scan);
+                        c.sweep_ = Sweep::Scan;
+                        break;
+                    }
+                    ++c.sweepWaited_;
+                    c.sweepWait_ = 1;
                     c.internalScan_ = true;
+                    c.sweepStep_ = true;
                     c.command.store(Command::Scan);
                     c.sweep_ = Sweep::Scan;
                     break;
                 }
                 case Sweep::Scan: {
-                    if (c.phase_ == Phase::Unavailable || c.phase_ == Phase::Stopped) {
-                        c.sweep_ = Sweep::Idle;
-                        c.sweepReturnPending_ = c.sweepOriginValid_ && c.worldId_ == c.sweepWorldId_;
-                        c.sweepPoints_.clear();
-                        break;
-                    }
                     if (c.phase_ != Phase::Ready) break;
                     ++c.sweepIndex_;
                     // The server never sends every object, so the coverage can
@@ -6847,39 +10268,50 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                             c.sweepIndex_, c.petKnown_, c.petTotal_, added);
                         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(buffer));
                     }
-                    // The coverage the scan just produced decides what is still
-                    // missing, so the sweep skips the areas that are done.
-                    const auto model = c.model.load();
-                    if (model) {
-                        std::vector<SweepPoint> remaining;
-                        for (const auto& area : model->areas) {
-                            if (c.sweepMissingOnly_ && !area.unknown) continue;
-                            const auto visits = c.sweepVisits_[area.areaId];
-                            if (visits >= 2 || (visits > 0 && !area.unknown)) continue;
-                            SweepPoint point;
-                            point.cellId = area.areaId;
-                            if (area.hasUnknown) {
-                                point.position[0] = area.unknownPosition.x;
-                                point.position[1] = area.unknownPosition.y;
-                                point.position[2] = area.unknownPosition.z;
-                            } else if (area.hasCenter) {
-                                point.position[0] = area.center.x;
-                                point.position[1] = area.center.y;
-                                point.position[2] = area.center.z;
-                            } else {
-                                continue;
+                    // The sweep goes over the whole map, so it is only over
+                    // when every place has been walked to. The count of the
+                    // steps that brought nothing new is kept, for it tells the
+                    // player that the map holds nothing more.
+                    const bool over = c.sweepIndex_ >= c.sweepPoints_.size();
+                    if (over) {
+                        c.sweepGoBack_ = true;
+                        if (c.core && c.core->log) {
+                            char buffer[240]{};
+                            // The pets the map holds, for the walk is only
+                            // worth as much as it finds of them.
+                            // The pets of this map that are known. The objects
+                            // of the map are not the pets: a group holds
+                            // several creatures, and some of the objects are
+                            // not pets at all.
+                            std::uint32_t petObjects = 0;
+                            for (const auto& entry : c.known_) {
+                                if (entry.second.worldId == c.worldId_) ++petObjects;
                             }
-                            remaining.push_back(point);
+                            std::snprintf(buffer, sizeof(buffer),
+                                "RarityScan: sweep finished after %zu steps, %zu pets of %u groups "
+                                "found, %u rare",
+                                c.sweepIndex_, c.sweepPets_.size(), petObjects,
+                                static_cast<std::uint32_t>(c.sweepRareIds_.size()));
+                            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(buffer));
+                            c.sweepPets_.clear();
+                            c.sweepRareIds_.clear();
                         }
-                        c.sweepPoints_ = std::move(remaining);
-                    }
-                    if (c.sweepPoints_.empty()) {
                         c.sweep_ = Sweep::Idle;
-                        c.sweepReturnPending_ = c.sweepOriginValid_;
+                        c.sweepPoints_.clear();
                         break;
                     }
+                    // The places of the walk are the clusters of the groups,
+                    // and they are not rebuilt: the clusters are what covers
+                    // the map, and the centres of the areas are far too few
+                    // and far too wide to cover it.
+                    //
+                    // A place that has been walked to twice is done.
+                    while (c.sweepIndex_ < c.sweepPoints_.size() &&
+                           c.sweepPoints_[c.sweepIndex_].visits >= 2) {
+                        ++c.sweepIndex_;
+                    }
                     // The sweep is done when every pet of the map is known.
-                    if (c.sweepMissingOnly_ && c.petTotal_ && c.petKnown_ >= c.petTotal_) {
+                    if (c.petTotal_ && c.petKnown_ >= c.petTotal_) {
                         if (c.core && c.core->log) {
                             char buffer[160]{};
                             std::snprintf(buffer, sizeof(buffer),
@@ -6888,37 +10320,15 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(buffer));
                         }
                         c.sweep_ = Sweep::Idle;
-                        c.sweepReturnPending_ = c.sweepOriginValid_;
                         c.sweepPoints_.clear();
                         break;
                     }
-                    // The queue was rebuilt from current coverage. Start at
-                    // its first remaining point so no unvisited cell is skipped.
-                    c.sweepIndex_ = 0;
+                    if (c.sweepIndex_ >= c.sweepPoints_.size()) c.sweepIndex_ = 0;
                     c.sweep_ = Sweep::Teleport;
                     break;
                 }
                 default: break;
             }
-        }
-        if (c.sweep_ == Sweep::Idle && c.sweepReturnPending_) {
-            c.sweepReturnPending_ = false;
-            CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-            bool moved = c.player && c.teleport && Succeeded(c.player->snapshot(c.player->user, &player)) &&
-                player.entity_id != 0 && player.generation == c.sweepOriginGeneration_ &&
-                c.worldId_ == c.sweepWorldId_;
-            if (moved) {
-                CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
-                request.entity_id = player.entity_id;
-                std::copy(std::begin(c.sweepOrigin_), std::end(c.sweepOrigin_), request.position);
-                moved = Succeeded(c.teleport->teleport(c.teleport->user, &request));
-            }
-            if (c.core && c.core->log) {
-                const auto message = std::string("RarityScan: ") +
-                    (moved ? "returned player to sweep origin" : "sweep origin was unavailable");
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
-            }
-            c.sweepOriginValid_ = false;
         }
         if (c.areaTeleportRequested.exchange(false)) {
             const auto area = c.areaTeleport.exchange({0.0, 0.0, 0.0});
@@ -6954,11 +10364,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             if (!Succeeded(capture) && c.captureActive_)
                 FinishCapture(c, false, "runtime_unavailable");
         }
-        const auto now = Clock::now();
-        const bool refreshProgress = c.phase_ == Phase::Ready && now >= c.nextPetProgressRequest_;
-        if (refreshProgress) c.nextPetProgressRequest_ = now + std::chrono::seconds(1);
-        if (c.phase_ == Phase::Binding || c.phase_ == Phase::Catalogue || c.phase_ == Phase::Scanning ||
-            c.exportPending_ || refreshProgress) {
+        // The game is asked about the codex now and then, so the count of the
+        // catches follows the game while it runs. A second is enough: the
+        // game itself is not quicker than that.
+        const bool working = c.phase_ == Phase::Binding || c.phase_ == Phase::Catalogue ||
+            c.phase_ == Phase::Scanning;
+        const bool catalogDue = Clock::now() - c.lastCatalogRead_ > std::chrono::seconds(1);
+        if (working || catalogDue) {
             if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, RuntimeWork, &c))) Fail(c, "runtime callback failed");
         }
         static_cast<void>(c.options.load());
@@ -6971,6 +10383,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         cabbird::sdk::StringView("cabbird.rarity-scan"), cabbird::sdk::StringView("Rarity Scan"),
-        cabbird::sdk::StringView("Cabbird"), cabbird::sdk::StringView("1.2.6"), Load, Start, Stop, Unload, Update, Draw};
+        cabbird::sdk::StringView("Cabbird"), cabbird::sdk::StringView("1.3.0"), Load, Start, Stop, Unload, Update, Draw};
     return {CABBIRD_STATUS_V1_OK, 0, {nullptr, 0}};
 }

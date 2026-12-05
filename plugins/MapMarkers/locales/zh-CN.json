@@ -42,7 +42,7 @@
     "table.traced_name": "追踪目标",
     "table.traced_source": "种类",
     "action.refresh_traced": "刷新追踪目标",
-    "plugin.description": "显示大地图标记并按种类筛选，可传送到标记、逐个拾取奇波蛋或开启宝箱",
+    "plugin.description": "按种类筛选地图标记、观景点、奇波蛋和宝箱, 支持完成进度筛选、跨地图传送、连续拾蛋和每日宝箱开启",
     "action.pick_eggs": "拾取全部奇波蛋",
     "action.stop_eggs": "停止",
     "action.pick_egg": "拾取",
@@ -63,6 +63,8 @@
     "page.summary": "第 {0}/{1} 页（{2} 个标记）",
     "state.scanning": "正在扫描地图标记……",
     "state.unavailable": "地图数据不可用",
-    "section.categories": "类别"
+    "section.categories": "类别",
+    "state.daily_chests": "每日宝箱: {0} 个刷新点, 当前 {1} 个宝箱",
+    "action.pick_daily_chests": "开启每日宝箱"
   }
 }

@@ -78,6 +78,13 @@ struct Config final {
     bool keepOnePerSpecies{true};
     // The species that are never given away.
     std::vector<int> whitelistSpeciesIds;
+    std::vector<int> protectedPetIds{
+        500258, 500259, 500260, 500244, 500245, 500246, 500261, 500262,
+        500263, 500020, 500021, 500022, 500319, 500320, 500321, 500167,
+        500168, 500069, 500070, 500079, 500080, 500081, 500609, 500610,
+        500611, 500054, 500055, 500056, 500110, 500111, 500026, 500764,
+        500765, 500766, 500537, 500364, 500871, 500220, 500313
+    };
 
     std::string to_json() const;
     void from_json(const std::string& text);

@@ -153,7 +153,8 @@ TravelResult PrepareScene(const Runtime& runtime, std::int32_t worldId, bool& re
     return ScenePrepared(runtime) ? TravelResult::Ready : TravelResult::Waiting;
 }
 
-bool QueuePlayerTeleport(Context& c, const Vector3& position, std::uint64_t& baseline) {
+bool QueuePlayerTeleport(Context& c, const Vector3& position, std::uint64_t& baseline,
+    const Vector3* facing = nullptr) {
     CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
     if (!Succeeded(c.player->snapshot(c.player->user, &player)) ||
         !(player.flags & CABBIRD_UNITY_PLAYER_V1_VALID) || !player.entity_id) return false;
@@ -167,6 +168,11 @@ bool QueuePlayerTeleport(Context& c, const Vector3& position, std::uint64_t& bas
     request.position[0] = position.x;
     request.position[1] = position.y;
     request.position[2] = position.z;
+    if (facing) {
+        request.flags |= CABBIRD_UNITY_PLAYER_WRITE_V1_SET_ROTATION;
+        request.euler_degrees[1] = std::atan2(facing->x - position.x, facing->z - position.z) *
+            180.0 / 3.141592653589793;
+    }
     return Succeeded(c.teleport->teleport(c.teleport->user, &request));
 }
 

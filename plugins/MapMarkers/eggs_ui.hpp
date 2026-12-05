@@ -19,7 +19,7 @@ void DrawEggs(Context& c, const Model& model) {
             "Picking up the eggs {0}/{1}, {2} taken", arguments)));
     } else {
         const bool canPick = std::any_of(model.eggs.begin(), model.eggs.end(),
-            [](const Egg& egg) { return egg.id > 0 && egg.hasPosition && !egg.complete; });
+            [](const Egg& egg) { return egg.live && egg.objectId > 0 && egg.hasPosition && !egg.complete; });
         if (c.ui->button_enabled(c.ui->user,
                 StringView(c.text.Text("action.pick_eggs", "Pick up every egg") + "##pick_eggs"),
                 0, 0, canPick)) {
@@ -63,7 +63,7 @@ void DrawEggs(Context& c, const Model& model) {
         const bool canTeleport = !model.picking && egg.id > 0 && egg.hasPosition;
         const auto pickLabel = c.text.Text("action.pick_egg", "Pick up") + "##egg_pick" + identity;
         if (c.ui->button_enabled(c.ui->user, StringView(pickLabel), 0, 0,
-                canTeleport && !egg.complete)) {
+                canTeleport && egg.live && egg.objectId > 0 && !egg.complete)) {
             c.eggPickRequested.store(egg.id);
         }
         c.ui->same_line(c.ui->user, 0, 6);

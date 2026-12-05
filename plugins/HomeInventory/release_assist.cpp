@@ -167,7 +167,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Config,
     exemptBoxes, exemptByKeyword, exemptKeywords, protectStarters, minGradeRank,
     protectSSDim, protectDoubleS, minNonInnateGoldGenes, laborTopN,
     protectMatchedLv3Talent, matchedTalentLaborTopN, minMountSpeedCoeff,
-    protectFastestPerMount, keepOnePerSpecies, whitelistSpeciesIds)
+    protectFastestPerMount, keepOnePerSpecies, whitelistSpeciesIds, protectedPetIds)
 
 std::string Config::to_json() const { return nlohmann::json(*this).dump(); }
 
@@ -212,6 +212,9 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     // The game itself says that the pet cannot be given away, and the game
     // is the one who knows.
     if (pet.canNotRelease) reasons.push_back({"release.reason.game_says_no", {}});
+    if (std::find(config.protectedPetIds.begin(), config.protectedPetIds.end(), pet.petId) !=
+        config.protectedPetIds.end())
+        reasons.push_back({"release.reason.protected_name", {}});
     if (config.protectStarters && IsStarter(pet))
         reasons.push_back({"release.reason.starter", {}});
     if (whitelist.count(pet.petId)) reasons.push_back({"release.reason.whitelist", {}});

@@ -75,6 +75,9 @@
     "release.error.timeout": "请求超时，请重新读取仓库",
     "release.sending": "正在放生 {0} 只奇波",
     "release.scanning": "正在读取奇波",
-    "release.done": "已放生 {0} 只奇波"
+    "release.done": "已放生 {0} 只奇波",
+    "release.error.account_changed": "账号已切换，请重新读取仓库",
+    "release.reason.protected_name": "指定保留的物种",
+    "release.partial": "已放生 {0} 只奇波，其余未放生：{1}"
   }
 }

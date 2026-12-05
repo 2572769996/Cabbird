@@ -27,6 +27,7 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -36,6 +37,7 @@
 #include <mutex>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -146,9 +148,9 @@ struct Context final {
     // The method that runs a piece of the Lua of the game.
     const cabbird::plugins::automation::Method* luaDoString{};
     // The step of the export that runs now.
-    int step{};
-    // The time the last export ended, for the timer of the refresh.
-    ULONGLONG lastExport{};
+    int step{4};
+    // Failed attempts also wait for the refresh interval before retrying.
+    ULONGLONG lastAttempt{};
     // The last data that was written down, for it is not written twice.
     Settings settings;
     std::mutex stateMutex;
@@ -185,7 +187,10 @@ struct Context final {
     std::string releaseStatus{};
     // The pets that are given away now, and the answer of the server.
     std::vector<std::uint64_t> releasePending;
+    std::vector<std::uint64_t> releaseConfirmed;
     ULONGLONG releaseDeadline{};
+    ULONGLONG releaseScanRetry{};
+    ULONGLONG releaseScanDeadline{};
     std::atomic_bool releaseScanRequested{false};
     std::atomic_bool releaseDoRequested{false};
     // The probe of the network of the game.
@@ -245,6 +250,10 @@ std::string RunLua(const Runtime& r, const cabbird::plugins::automation::Method*
 // The reason the server gives for a refusal, in the words of the player.
 std::string ReleaseErrorText(const sdk::Localizer& text, int code) {
     switch (code) {
+        case -1:
+            return text.Text("release.error.timeout", "Request timed out; read the warehouse again");
+        case -3:
+            return text.Text("release.error.account_changed", "Account changed; read the warehouse again");
         case 10811:
             return text.Text("release.error.not_exist", "the pet is not there");
         case 10846:
@@ -348,6 +357,13 @@ void ReleaseFailure(Context& c, std::string_view detail) {
     c.releaseStage = "failed";
     c.releaseStatus = c.text.Text("release.error.retry", "The operation failed; read the warehouse again");
     c.releaseArmed = false;
+    c.releaseScanRetry = 0;
+    c.releaseScanDeadline = 0;
+}
+
+bool MetadataMissing(std::string_view why) {
+    return why.find("type unavailable") != std::string_view::npos ||
+           why.find("method shape unavailable") != std::string_view::npos;
 }
 
 // The scan of the release assistant.
@@ -388,6 +404,8 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexc
         c.releaseVerdicts = verdicts;
         c.releaseChosen.assign(c.releasePets.size(), 0);
         c.releaseStage = "ready";
+        c.releaseScanRetry = 0;
+        c.releaseScanDeadline = 0;
         c.releaseStatus.clear();
         c.releaseArmed = false;
         RebuildReleaseRows(c);
@@ -422,11 +440,26 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexc
         }
         return Success();
     } catch (const std::exception& e) {
+        if (MetadataMissing(e.what())) {
+            std::scoped_lock lock(c.stateMutex);
+            const auto now = GetTickCount64();
+            if (c.releaseScanDeadline == 0) c.releaseScanDeadline = now + 30000;
+            c.releaseScanRetry = now + 1000;
+            return Success();
+        }
         ReleaseFailure(c, e.what());
         return Success();
     } catch (...) {
         ReleaseFailure(c, "unexpected failure");
         return Success();
+    }
+}
+
+void RunReleaseScan(Context& c) {
+    { std::scoped_lock lock(c.stateMutex); c.releaseScanRetry = 0; }
+    if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, ReleaseScanStep, &c))) {
+        std::scoped_lock lock(c.stateMutex);
+        c.releaseScanRetry = GetTickCount64() + 1000;
     }
 }
 
@@ -450,6 +483,7 @@ CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV1* api) noexcep
         {
             std::scoped_lock lock(c.stateMutex);
             pending = c.releasePending;
+            c.releaseConfirmed.clear();
             c.releaseStage = "sending";
             c.releaseStatus = c.text.Format("release.sending", "Releasing {0} pets",
                 std::array<std::string_view, 1>{std::to_string(pending.size())});
@@ -473,7 +507,8 @@ CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV1* api) noexcep
             ReleaseFailure(c, "the game did not take the request: " + result);
             return Success();
         }
-        c.releaseDeadline = GetTickCount64() + 15000;
+        // Each group can take twelve seconds, and a size refusal can reduce it to one.
+        c.releaseDeadline = GetTickCount64() + 15000 + pending.size() * 12000;
         return Success();
     } catch (const std::exception& e) {
         ReleaseFailure(c, e.what());
@@ -485,6 +520,84 @@ CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV1* api) noexcep
 }
 
 
+template<class T>
+bool ReceiptNumber(std::string_view text, T& number) {
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+    return error == std::errc{} && end == text.data() + text.size();
+}
+
+// Accept only exact, cumulative GUID receipts from this selection. A timeout
+// still applies removals confirmed by earlier successful callbacks and store reads.
+void ApplyReleaseReceipt(Context& c, std::string_view result) {
+    std::vector<std::string_view> parts;
+    for (std::size_t at = 0;;) {
+        const auto bar = result.find('|', at);
+        parts.push_back(result.substr(at, bar == result.npos ? bar : bar - at));
+        if (bar == result.npos) break;
+        at = bar + 1;
+    }
+    std::scoped_lock lock(c.stateMutex);
+    if (c.releasePending.empty()) return;
+    int code{};
+    std::size_t count{}, asked{};
+    bool valid = parts.size() == 6 && (parts[0] == "true" || parts[0] == "false") &&
+        ReceiptNumber(parts[1], code) && ReceiptNumber(parts[2], count) &&
+        ReceiptNumber(parts[3], asked) && asked == c.releasePending.size();
+    const std::unordered_set<std::uint64_t> selected(c.releasePending.begin(), c.releasePending.end());
+    std::unordered_set<std::uint64_t> receipts;
+    std::vector<std::uint64_t> gone;
+    if (valid && !parts[5].empty()) {
+        for (std::size_t at = 0; at < parts[5].size();) {
+            const auto comma = parts[5].find(',', at);
+            const auto piece = parts[5].substr(at, comma == result.npos ? comma : comma - at);
+            std::uint64_t guid{};
+            if (!ReceiptNumber(piece, guid) ||
+                !selected.contains(guid) || !receipts.insert(guid).second) { valid = false; break; }
+            gone.push_back(guid);
+            if (comma == result.npos) break;
+            at = comma + 1;
+            if (at == parts[5].size()) valid = false;
+        }
+    }
+    valid = valid && count == gone.size();
+    for (const auto guid : c.releaseConfirmed)
+        if (!receipts.contains(guid)) valid = false;
+    if (valid) c.releaseConfirmed = std::move(gone);
+    if (!valid || parts[0] != "true") {
+        if (GetTickCount64() < c.releaseDeadline) return;
+        code = -1;
+    }
+    if (code == 0 && c.releaseConfirmed.size() != c.releasePending.size()) code = -2;
+    const auto given = c.releaseConfirmed.size();
+    c.releaseStage = code == 0 || (code > 0 && given != 0) ? "ready" : "failed";
+    if (code == 0) {
+        c.releaseStatus = c.text.Format("release.done", "Released {0} pets",
+            std::array<std::string_view, 1>{std::to_string(given)});
+    } else {
+        const auto reason = ReleaseErrorText(c.text, code);
+        c.releaseStatus = given == 0 ? reason : c.text.Format("release.partial",
+            "Released {0} pets; remaining pets were not released: {1}",
+            std::array<std::string_view, 2>{std::to_string(given), reason});
+    }
+    const std::unordered_set<std::uint64_t> removed(c.releaseConfirmed.begin(), c.releaseConfirmed.end());
+    std::erase_if(c.releasePets, [&removed](const auto& pet) {
+        return removed.contains(pet.guid);
+    });
+    c.releasePending.clear();
+    c.releaseConfirmed.clear();
+    c.releaseDeadline = 0;
+    c.releaseArmed = false;
+    c.releaseVerdicts = ::homeinventory::release::JudgeAll(c.releaseConfig, c.releaseTables, c.releasePets);
+    c.releaseChosen.assign(c.releasePets.size(), 0);
+    RebuildReleaseRows(c);
+    if (c.core && c.core->log) {
+        const auto detail = "HomeInventory: the release of the pets: " + c.releaseStatus;
+        c.core->log(c.core->user,
+            code == 0 ? CABBIRD_CORE_LOG_LEVEL_V1_INFO : CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            StringView(detail));
+    }
+}
+
 CabbirdStatusV1 ReleaseCheckStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
     auto& c = *static_cast<Context*>(user);
     try {
@@ -492,95 +605,14 @@ CabbirdStatusV1 ReleaseCheckStep(void* user, const CabbirdIl2CppApiV1* api) noex
         auto* manager = c.methods.Find(runtime, kLuaManager);
         const auto* doString = c.methods.Resolve(runtime, manager, "DoString", "System.Object[]",
                                                  {"System.String"}, true);
-        if (!doString) return Success();
-        const auto result = RunLua(runtime, doString,
-                                   cabbird::plugins::homeinventory::scripts::krelease_check);
-        if (result.empty()) return Success();
-        // The answer is "done|code|count|asked".
-        std::vector<std::string> parts;
-        std::size_t at = 0;
-        while (true) {
-            const auto bar = result.find('|', at);
-            if (bar == std::string::npos) { parts.push_back(result.substr(at)); break; }
-            parts.push_back(result.substr(at, bar - at));
-            at = bar + 1;
-        }
-        if (parts.size() < 3) return Success();
-
-        if (c.core && c.core->log) {
-            const auto answer = std::atoi(parts.size() > 1 ? parts[1].c_str() : "0");
-            if (answer != 0) {
-                const std::string detail =
-                    "HomeInventory: the release of the pets: the server refused: " + result;
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-        }
-        const auto done = parts[0] == "true";
-        if (!done) {
-            if (GetTickCount64() >= c.releaseDeadline) {
-                std::scoped_lock lock(c.stateMutex);
-                c.releaseStage = "failed";
-                c.releaseStatus = c.text.Text("release.error.timeout", "Request timed out; read the warehouse again");
-            }
-            return Success();
-        }
-        const auto code = std::atoi(parts[1].c_str());
-        const auto count = std::atoi(parts[2].c_str());
-        std::scoped_lock lock(c.stateMutex);
-        if (code != 0) {
-            // 奇波不存在：服务器没有认出那个编号
-            c.releaseStage = "failed";
-            const auto reason = ReleaseErrorText(c.text, code);
-            c.releaseStatus = reason;
-            if (c.core && c.core->log) {
-                std::string detail = "HomeInventory: the release of the pets: the server refused: ";
-                detail += reason;
-                detail += " | ";
-                detail += parts.size() > 4 ? parts[4] : "";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            return Success();
-        }
-        if (count != static_cast<int>(c.releasePending.size())) {
-            c.releaseStage = "failed";
-            c.releaseStatus = c.text.Text("release.error.retry", "The operation failed; read the warehouse again");
-            return Success();
-        }
-        {
-            c.releaseStage = "ready";
-            c.releaseStatus = c.text.Format("release.done", "Released {0} pets",
-                std::array<std::string_view, 1>{std::to_string(count)});
-            // The pets that were given away are gone from the list.
-            std::vector<::homeinventory::release::Pet> pets;
-            std::vector<::homeinventory::release::Verdict> verdicts;
-            std::vector<int> chosen;
-            for (std::size_t index = 0; index < c.releasePets.size(); ++index) {
-                const auto& pet = c.releasePets[index];
-                if (std::find(c.releasePending.begin(), c.releasePending.end(), pet.guid) !=
-                    c.releasePending.end())
-                    continue;
-                pets.push_back(pet);
-                verdicts.push_back(c.releaseVerdicts[index]);
-                chosen.push_back(c.releaseChosen[index]);
-            }
-            c.releasePets = std::move(pets);
-            c.releaseVerdicts = std::move(verdicts);
-            c.releaseChosen = std::move(chosen);
-            c.releasePending.clear();
-        }
-        c.releaseVerdicts = ::homeinventory::release::JudgeAll(c.releaseConfig, c.releaseTables, c.releasePets);
-        c.releaseChosen.assign(c.releasePets.size(), 0);
-        RebuildReleaseRows(c);
-        if (c.core && c.core->log) {
-            const std::string detail = "HomeInventory: the release of the pets: " + c.releaseStatus;
-            c.core->log(c.core->user,
-                        code == 0 ? CABBIRD_CORE_LOG_LEVEL_V1_INFO : CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                        StringView(detail));
-        }
-        return Success();
+        const auto result = doString ? RunLua(runtime, doString,
+            cabbird::plugins::homeinventory::scripts::krelease_check) : std::string{};
+        ApplyReleaseReceipt(c, result);
     } catch (...) {
-        return Success();
+        // Even if Lua becomes unavailable, retain receipts from earlier groups.
+        try { ApplyReleaseReceipt(c, {}); } catch (...) {}
     }
+    return Success();
 }
 
 // The text of a reason of the rules.
@@ -616,6 +648,8 @@ std::string ReasonText(const sdk::Localizer& text, const std::string& key,
         return text.Text("release.reason.whitelist", "of a species that is kept");
     if (key == "release.reason.game_says_no")
         return text.Text("release.reason.game_says_no", "the game says it cannot be given away");
+    if (key == "release.reason.protected_name")
+        return text.Text("release.reason.protected_name", "the player keeps it");
     if (key == "release.reason.ss")
         return text.Text("release.reason.ss", "of SS or SSS");
     if (key == "release.reason.doubles")
@@ -748,6 +782,8 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
             0.0f, 0.0f, stage == "idle" || stage == "ready" || stage == "failed")) {
         std::scoped_lock lock(c.stateMutex);
         c.releaseStage = "scanning";
+        c.releaseScanRetry = 0;
+        c.releaseScanDeadline = 0;
         c.releaseArmed = false;
         c.releaseScanRequested.store(true, std::memory_order_release);
     }
@@ -1034,6 +1070,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
 CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
     auto& c = *static_cast<Context*>(user);
     try {
+        c.lastAttempt = GetTickCount64();
         const Runtime runtime(*api);
         // The manager of the Lua of the game, and the check that the Lua has
         // started at all.
@@ -1077,7 +1114,6 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
             if (c.step == 0 || c.report.stage != "failed") c.report.stage = "exporting";
             c.report.step = stepName;
         }
-        if (c.step == 0) c.lastExport = GetTickCount64();
         if (c.core && c.core->log) {
             const std::string detail = "HomeInventory: the export runs the step of " + stepName;
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
@@ -1150,7 +1186,6 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
             std::scoped_lock lock(c.stateMutex);
             c.report.stage = "failed";
         }
-        c.lastExport = GetTickCount64();
         c.step = 4;
         return Success();
     } catch (const std::exception& e) {
@@ -1190,6 +1225,7 @@ CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw, const CabbirdIl2CppApiV1*
         const Runtime runtime(*api);
         const auto result = RunLua(runtime, c.luaDoString,
             "package.loaded['__home_inv_ctx']=nil; package.loaded['__home_inv_release']=nil; "
+            "package.loaded['__home_inv_release_send']=nil; "
             "package.loaded['__cabbird_home_inventory_scan']=nil; "
             "package.loaded['__cabbird_home_inventory_release_owner']=nil; return 'cleared'");
         return result == "cleared" ? Success() : CabbirdStatusV1{CABBIRD_STATUS_V1_FAILED, 0, {}};
@@ -1312,7 +1348,6 @@ CabbirdStatusV1 Start(void* raw) noexcept {
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(status)) return status;
         c.running.store(true, std::memory_order_release);
-        c.requested.store(true, std::memory_order_release);
         return Success();
     } catch (...) {
         return {CABBIRD_STATUS_V1_FAILED, 0, {nullptr, 0}};
@@ -1373,8 +1408,8 @@ void Update(void* raw, double) noexcept {
             // when the refresh is on and its time has come.
             if (c.requested.exchange(false)) {
                 c.step = 0;
-            } else if (settings.autoRefresh && c.lastExport != 0 &&
-                       GetTickCount64() - c.lastExport >= settings.refreshSeconds * 1000) {
+            } else if (settings.autoRefresh && c.lastAttempt != 0 &&
+                       GetTickCount64() - c.lastAttempt >= settings.refreshSeconds * 1000) {
                 c.step = 0;
             } else {
                 return;
@@ -1398,8 +1433,10 @@ void UpdateRelease(void* raw) noexcept {
                 std::scoped_lock lock(c.stateMutex);
                 c.releaseStage = "scanning";
                 c.releaseStatus = c.text.Text("release.scanning", "Reading pets");
+                c.releaseScanDeadline = GetTickCount64() + 30000;
+                c.releaseScanRetry = 0;
             }
-            c.il2cpp->with_runtime(c.il2cpp->user, ReleaseScanStep, &c);
+            RunReleaseScan(c);
             return;
         }
         if (c.releaseDoRequested.exchange(false)) {
@@ -1411,7 +1448,14 @@ void UpdateRelease(void* raw) noexcept {
             std::scoped_lock lock(c.stateMutex);
             stage = c.releaseStage;
         }
-        if (stage == "scanning") c.il2cpp->with_runtime(c.il2cpp->user, ReleaseScanStep, &c);
+        if (stage == "scanning") {
+            ULONGLONG retry{}, deadline{};
+            { std::scoped_lock lock(c.stateMutex); retry = c.releaseScanRetry; deadline = c.releaseScanDeadline; }
+            if (retry != 0 && GetTickCount64() >= deadline)
+                ReleaseFailure(c, "HomeInventory: metadata unavailable after thirty seconds");
+            else if (GetTickCount64() >= retry)
+                RunReleaseScan(c);
+        }
         if (stage == "ready" && c.releaseRejudgeRequested.exchange(false)) {
             std::scoped_lock lock(c.stateMutex);
             c.releaseVerdicts = ::homeinventory::release::JudgeAll(c.releaseConfig, c.releaseTables, c.releasePets);
@@ -1419,13 +1463,9 @@ void UpdateRelease(void* raw) noexcept {
             c.releaseArmed = false;
             RebuildReleaseRows(c);
         }
-        if (stage == "sending") {
-            if (GetTickCount64() >= c.releaseDeadline) {
-                ReleaseFailure(c, "HomeInventory: release receipt timed out");
-            } else {
-                c.il2cpp->with_runtime(c.il2cpp->user, ReleaseCheckStep, &c);
-            }
-        }
+        if (stage == "sending" &&
+            !Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, ReleaseCheckStep, &c)))
+            ApplyReleaseReceipt(c, {});
     } catch (...) {}
 }
 
@@ -1479,7 +1519,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor))
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {nullptr, 0}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-                   StringView(kId), StringView(kName), StringView("Cabbird"), StringView("1.0.1"),
+                   StringView(kId), StringView(kName), StringView("Cabbird"), StringView("1.1.0"),
                    Load, Start, Stop, Unload, Update, Draw};
     return Success();
 }
