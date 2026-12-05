@@ -30,24 +30,6 @@ struct UnityProfileRuntimeOptions {
     UnityAdapter::FrameClockFactory frame_clock_factory;
 };
 
-// One method a Unity profile declares, and what the host actually did with it.
-struct UnityProfileMethodEvidence {
-    std::string key;
-    bool bound{};
-    // Whether the host TRIES to bind this method at startup.
-    //
-    // The profile document is also the place per-build addresses are RECORDED, and a record that
-    // the host resolves lazily -- `unity.transform.get_position` is resolved by the entity walk,
-    // not by the startup binder -- is not a failed binding.  Counting it as one made the profile
-    // report `degraded` the moment such a record was added, which reads as a broken profile in
-    // the compatibility page while nothing was broken.  The state below is computed over the
-    // methods the host ATTEMPTS, and a record it does not attempt is reported as documented
-    // rather than as unbound.
-    bool attempted{true};
-    std::string how;  // "metadata" / "profile", or why no binding was attempted/failed
-    std::uintptr_t address{};
-};
-
 /* The evidence the Unity compatibility page is built from.
  *
  * THERE IS ONE KIND OF PROFILE HERE, AND THIS STRUCT IS ALL OF IT.

@@ -801,6 +801,10 @@ const std::string& UnityAdapter::FrameClockProfilePath() const noexcept {
 
 const std::string& UnityAdapter::LastError() const noexcept { return state_->error; }
 
+std::vector<UnityProfileMethodEvidence> UnityAdapter::MethodEvidence() const {
+    return state_->services->BuildProfile().MethodEvidence();
+}
+
 // -- lifecycle: the frame clock -----------------------------------------------------------------
 //
 // Lifecycle methods reach into
@@ -1084,6 +1088,12 @@ namespace {
 bool UnityAdapterServices::Start() {
     if (started_ || Endpoint()) return false;
     build_profile_ = UnityBuildProfile::LoadFromFile(profile_path_, nullptr);
+    // Validate recorded executable entries on Lifecycle, before any feature is
+    // used or installs a hook. The frame clock reports its own installation.
+    for (const auto& key : build_profile_.MethodKeys()) {
+        if (key != DispatchTickHook::MethodKey())
+            static_cast<void>(build_profile_.Resolve(key));
+    }
     auto endpoint = std::make_shared<ServiceEndpoint>(weak_from_this());
     endpoint->InitializeTables();
     std::shared_ptr<ServiceEndpoint> empty;

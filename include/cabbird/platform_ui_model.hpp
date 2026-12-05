@@ -138,11 +138,8 @@ struct UnityFeatureSnapshot {
     std::string id;
     bool available{};
     bool validated{};
-    // A method the host never attempts at startup (resolved lazily by a plugin or the
-    // entity walk) is documented data, not a failed binding: the matrix reports it as
-    // on-demand rather than unavailable.
-    bool documented{};
     std::string reason;
+    bool attempted{true};
 };
 
 // One method a Unity profile document declares, with the host's binding result for it.
@@ -150,8 +147,6 @@ struct UnityProfileMethodStatus {
     std::string id;
     bool bound{};
     std::string how;  // "metadata" / "profile", or why no binding happened
-    // Whether the host attempts to bind this method at startup.  False means the record is
-    // lazy (resolved on demand), so it must not count against the compatibility level.
     bool attempted{true};
 };
 
@@ -189,9 +184,8 @@ struct UnityCompatibilitySnapshot {
     std::vector<UnityFeatureSnapshot> features;
     std::vector<AvailableServiceVersion> services;
 
-    // Holds `Supported` down unless every declared row is available AND validated, so a
-    // level can never be greener than the rows it is describing.  An empty matrix is
-    // never Supported.
+    // Supported requires at least one attempted binding and all attempted rows
+    // available and validated. Unused on-demand methods are not failures.
     void NormalizeLevel() noexcept;
     [[nodiscard]] const UnityFeatureSnapshot* FindFeature(std::string_view id) const noexcept;
 };

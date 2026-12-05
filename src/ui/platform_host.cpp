@@ -4462,22 +4462,18 @@ private:
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(feature.id.c_str());
                     ImGui::TableNextColumn();
-                    ImGui::TableNextColumn();
-                    if (feature.documented) {
-                        ImGui::TextUnformatted(Text(cabbird::MessageId::UnityFeatureOnDemand));
+                    if (!feature.attempted) {
+                        ImGui::TextDisabled("%s", Text(cabbird::MessageId::PluginsValidationOnDemand));
                     } else {
                         ImGui::TextColored(feature.available ? SuccessColor() : WarningColor(),
                             "%s", Text(feature.available ? cabbird::MessageId::PluginsTabAvailable
-                                                          : cabbird::MessageId::CommonUnavailable));
+                                                         : cabbird::MessageId::CommonUnavailable));
                     }
                     ImGui::TableNextColumn();
-                    if (feature.documented) {
-                        ImGui::TextDisabled("-");
-                    } else {
-                        ImGui::TextUnformatted(Text(feature.validated
-                            ? cabbird::MessageId::PluginsValidated
-                            : cabbird::MessageId::PluginsMissing));
-                    }
+                    ImGui::TextUnformatted(Text(!feature.attempted
+                        ? cabbird::MessageId::PluginsNotValidated : feature.validated
+                        ? cabbird::MessageId::PluginsValidated
+                        : cabbird::MessageId::PluginsMissing));
                     if (!IsCompact()) {
                         ImGui::TableNextColumn();
                         ImGui::TextWrapped("%s", feature.reason.empty() ? "-" : feature.reason.c_str());

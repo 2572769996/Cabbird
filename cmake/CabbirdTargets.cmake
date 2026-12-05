@@ -213,8 +213,6 @@ set(CABBIRD_PORTED_SOURCES
     src/repository/safe_zip.cpp
     src/diagnostics/pipe_server.cpp
     src/diagnostics/diagnostic_pipe_service.cpp
-    src/diagnostics/runtime_recovery.cpp
-    src/diagnostics/runtime_crash_coordinator.cpp
     src/diagnostics/analyzer.cpp
     src/launcher/configuration.cpp
 )

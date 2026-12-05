@@ -81,7 +81,7 @@ cabbird_add_plugin(NoCameraFade
 target_compile_options(NoCameraFade PRIVATE /utf-8)
 
 cabbird_add_plugin(SpecialKiboMarkers
-    SOURCES plugins/SpecialKiboMarkers/plugin.cpp
+    SOURCES plugins/SpecialKiboMarkers/plugin.cpp plugins/SpecialKiboMarkers/map_scan.cpp
     MANIFEST plugins/SpecialKiboMarkers/manifest.json
     PACKAGE_NAME SpecialKiboMarkers)
 target_link_libraries(SpecialKiboMarkers PRIVATE nlohmann_json::nlohmann_json)
