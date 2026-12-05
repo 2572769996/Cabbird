@@ -2,6 +2,7 @@
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/unity_metadata.h"
+#include "map_scan.hpp"
 
 #include <array>
 #include <atomic>
@@ -30,6 +31,7 @@ template<class T> const T* Query(const CabbirdHostApiV1* host, std::string_view 
 struct Context {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
     Localizer text;
+    std::unique_ptr<special_kibo::MapScan> scan;
     const CabbirdCoreServiceV1* core{};
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdUnityMetadataServiceV1* metadata{};
@@ -148,11 +150,16 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* user, const CabbirdIl2CppApiV1* api)
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 1)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const Runtime runtime(*api);
+        if (!c.running.load() && c.scan) {
+            const auto status = c.scan->Cleanup(runtime);
+            if (!Succeeded(status)) return status;
+        }
         if (!Bind(c, runtime)) { LogBinding(c); return Status(CABBIRD_STATUS_V1_UNAVAILABLE); }
         Object* manager{};
         if (!runtime.Invoke(c.getManager, nullptr, nullptr, &manager)) return Status(CABBIRD_STATUS_V1_FAILED);
         const bool ok = c.running.load() ? Apply(c, runtime, manager) : Restore(c, runtime, manager);
         if (!ok) LogApply(c);
+        if (ok && c.running.load() && c.scan) c.scan->Tick(runtime);
         return ok ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -160,7 +167,7 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* user) noexcept {
     try {
         auto& c = *static_cast<Context*>(user);
         c.running.store(false);
-        if (!c.owner) return Ok();
+        if (!c.owner && (!c.scan || c.scan->Stopped())) return Ok();
         const auto status = c.il2cpp->with_runtime(c.il2cpp->user, GameWork, &c);
         if (!Succeeded(status)) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(c.text.Text(
             "log.restore", "Special Kibo Markers: the original native marker range could not be restored.")));
@@ -172,7 +179,7 @@ void CABBIRD_CALL Update(void* user, double) noexcept {
         auto& c = *static_cast<Context*>(user);
         const auto now = std::chrono::steady_clock::now();
         if (!c.running.load() || now < c.nextUpdate) return;
-        c.nextUpdate = now + std::chrono::milliseconds(250);
+        c.nextUpdate = now + std::chrono::milliseconds(c.scan && c.scan->InProgress() ? 0 : 100);
         static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, GameWork, &c));
     } catch (...) {}
 }
@@ -190,6 +197,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             !c->metadata || !c->metadata->resolve_method || !c->metadata->resolve_instance_field ||
             !c->lifecycle || !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        c->scan = std::make_unique<special_kibo::MapScan>(Host(host), c->text);
         const auto status = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
         if (!Succeeded(status)) return status;
         *output = c.release();
@@ -205,7 +213,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* user, std::uint32_t) noexcept {
         auto& c = *static_cast<Context*>(user);
         c.running.store(false);
         // The host invokes Cleanup in Game before this Lifecycle callback.
-        if (c.owner) return Status(CABBIRD_STATUS_V1_FAILED);
+        if (c.owner || (c.scan && !c.scan->Stopped())) return Status(CABBIRD_STATUS_V1_FAILED);
         const auto status = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
         if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
         c.cleanup = {};

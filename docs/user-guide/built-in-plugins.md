@@ -20,7 +20,7 @@
 | Free Flight | `cabbird.free-flight` | 镜头方向自由移动、升降与悬停 |
 | God Mode | `cabbird.god-mode` | 当前受控英雄的游戏原生无敌效果 |
 | 必定暴击（Always Crit） | `cabbird.always-crit` | 调整受控玩家伤害的暴击随机值 |
-| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 无视距离同时显示多个特殊奇波的原生引导图标 |
+| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
 | Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
 | Auto Puzzle | `cabbird.auto-puzzle` | 原生解谜完成流程与可选的附近修理确认 |
 | Auto Loot | `cabbird.auto-loot` | 按距离与 Action 白名单执行附近原生交互 |
@@ -66,10 +66,12 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 
 ## Special Kibo Markers
 
-在插件管理器中启用后，当前世界已收到刷新信息的特殊奇波同时显示原生引导图标与距离，
-远处目标可使用游戏已有的刷新坐标，不要求对应实体已加载。近处目标也保留同款引导图标。
-捕获、刷新信息移除和场景切换由游戏原有流程更新，停用时恢复原生距离范围。
-此插件没有独立窗口或额外设置，加载开关由宿主保存。
+在插件管理器中启用后，插件静默遍历当前地图的怪物刷新区域，陆续补齐特殊奇波的原生引导图标与距离，
+切换地图后自动重新扫描。一次扫描分批完成，不添加窗口、按钮或进度提示。
+
+扫描通过游戏原生同步入口连续采样各刷新区域，临时调整发给服务端的位置报告，本地角色位置保持不变；整轮结束后恢复真实位置报告，
+停用或切图时清理扫描。远处目标使用游戏刷新坐标，不要求对应实体已加载，近处也保留同款引导图标。
+捕获与目标失效由游戏原有流程更新，停用时恢复原生距离范围，插件加载开关由宿主保存。
 
 ## Entity Overlay
 

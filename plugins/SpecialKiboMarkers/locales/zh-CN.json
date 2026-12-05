@@ -3,9 +3,12 @@
   "locale": "zh-CN",
   "messages": {
     "window.title": "特殊奇波标记",
-    "plugin.description": "无视距离同时显示多个特殊奇波的原生引导图标",
+    "plugin.description": "启用后静默定位当前地图的特殊奇波，切图自动重扫，并显示原生引导图标",
     "log.binding": "特殊奇波标记：游戏标记元数据不可用或不兼容",
     "log.apply": "特殊奇波标记：无法更新原生标记范围",
-    "log.restore": "特殊奇波标记：无法恢复原生标记范围"
+    "log.restore": "特殊奇波标记：无法恢复原生标记范围",
+    "log.scan-failed": "特殊奇波全图定位失败：{0}",
+    "log.scan-started": "特殊奇波全图定位开始：地图 {0}，{1} 个区域",
+    "log.scan-complete": "特殊奇波全图定位完成：地图 {0}，{1} 个区域"
   }
 }
