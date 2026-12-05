@@ -28,7 +28,7 @@ void DrawEggs(Context& c, const Model& model) {
     }
 
     if (model.eggs.empty()) return;
-    if (!c.ui->begin_table(c.ui->user, StringView("map-markers-eggs"), 4,
+    if (!c.ui->begin_table(c.ui->user, StringView("map-markers-eggs"), 5,
             CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) return;
     struct EndTable {
         Context& context;
@@ -43,14 +43,17 @@ void DrawEggs(Context& c, const Model& model) {
     c.ui->table_next_row(c.ui->user);
     cell(c.text.Text("table.egg_map", "Map"));
     cell(c.text.Text("table.egg", "Kibo egg"));
+    cell(c.text.Text("table.position", "World coordinates"));
     cell(c.text.Text("table.egg_state", "State"));
     cell(c.text.Text("table.action", "Action"));
 
     for (const auto& egg : model.eggs) {
         c.ui->table_next_row(c.ui->user);
-        const auto mapName = MapName(c.text, egg.sceneId);
+        const auto mapName = MapName(c.text, model.mapNames, egg.sceneId);
         cell(mapName.empty() ? std::to_string(egg.sceneId) : mapName);
-        cell(egg.name.empty() ? c.text.Text("kind.egg", "Kibo egg") : egg.name);
+        cell(c.text.Text("kind.egg", "Kibo egg") + " #" + std::to_string(egg.id));
+        cell(egg.hasPosition ? std::to_string(egg.position.x) + ", " +
+            std::to_string(egg.position.y) + ", " + std::to_string(egg.position.z) : "-");
         if (egg.complete) cell(c.text.Text("state.egg_done", "Taken"));
         else if (egg.live) cell(c.text.Text("state.egg_live", "This refresh"));
         else cell(c.text.Text("state.egg_place", "Spawn point"));

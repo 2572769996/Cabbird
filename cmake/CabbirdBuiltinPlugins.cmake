@@ -1,6 +1,13 @@
 # Built-in package declarations. cabbird_add_plugin owns staging and installation.
 
 if(CABBIRD_BUILD_BUILTIN_PLUGINS)
+cabbird_add_plugin(TrialKibo
+    SOURCES plugins/TrialKibo/plugin.cpp
+    MANIFEST plugins/TrialKibo/manifest.json
+    PACKAGE_NAME TrialKibo)
+target_link_libraries(TrialKibo PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(TrialKibo PRIVATE /utf-8)
+
 cabbird_add_plugin(EntityOverlay
     SOURCES plugins/EntityOverlay/plugin.cpp
     MANIFEST plugins/EntityOverlay/manifest.json

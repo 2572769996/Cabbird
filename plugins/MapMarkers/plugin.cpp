@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -32,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -55,6 +57,7 @@ struct Vector3 {
 };
 
 constexpr std::int32_t kChestKind = 1002;
+constexpr std::int32_t kEggKind = 1001;
 constexpr std::int32_t kChestObjectTypes[] = {11, 18, 30, 32, 33, 34, 35, 52};
 
 bool OpenableChest(std::int32_t type) {
@@ -74,15 +77,22 @@ bool OpenableChest(std::int32_t type) {
 
 enum class PickupPhase { Travel, Move, Result };
 
+struct Bag {
+    std::int64_t total{-1}, kinds{-1};
+    bool operator==(const Bag&) const = default;
+};
+
 struct PickupState {
     std::vector<Egg> queue;
     std::uint32_t index{}, success{}, skipped{}, attempts{};
     PickupPhase phase{PickupPhase::Travel};
     std::uint64_t moveSequence{};
-    double started{}, lastMove{}, interacted{};
+    double started{}, lastMove{}, interacted{}, nextPoll{};
     bool active{}, transferRequested{}, teleportRequested{}, arrivalPending{}, interactionRequested{};
     bool chests{};
     bool cancellationRequested{};
+    Bag bagBefore;
+    bool replyReported{};
 };
 
 struct ManualMove {
@@ -91,6 +101,8 @@ struct ManualMove {
     double started{};
     std::uint64_t requestSequence{};
     bool active{}, transferRequested{}, teleportRequested{};
+    std::int32_t targetId{};
+    bool nodeTransferRequested{};
 };
 
 // The name of a big map, by the number the game uses.
@@ -131,6 +143,7 @@ const Kind kKinds[] = {
     {"elite2", "Enemy challenge", 28},
     {"photo", "Photo spot", 34},
     {"chest", "Chest", kChestKind},
+    {"egg", "Kibo egg", kEggKind},
     {"specialpet", "Special kibo", 44},
     {"mythicalpet", "Mythical kibo", 96},
     {"kiboduel", "Kibo duel", 5},
@@ -328,6 +341,7 @@ struct Marker {
     std::int32_t mapId{};       // the map it stands on
     std::int32_t id{};
     std::int32_t objectType{};
+    std::int32_t expandId{};
     std::int32_t param{};
     std::int32_t sceneId{};
     std::int32_t worldMapId{};
@@ -441,6 +455,11 @@ void ReadNodeFields(void* raw) {
         marker.complete = true;
         marker.hasProgress = true;
     }
+    bool conditionDone{};
+    if (ReadBool(runtime, node, "isCompletedCondition", conditionDone)) {
+        marker.complete = marker.complete || conditionDone;
+        marker.hasProgress = true;
+    }
     ReadInt(runtime, node, "type", marker.type);
     ReadBool(runtime, node, "isUnlock", marker.unlocked);
     ReadBool(runtime, node, "isShow", marker.shown);
@@ -476,7 +495,7 @@ struct Settings {
     // Whether only the map the player is in is listed.
     bool currentMapOnly{false};
     // Whether the goals that are finished are left out.
-    bool hideDone{false};
+    bool hideDone{true};
     bool valid() const { return page <= 1000000; }
     Json to_json() const {
         Json kinds = Json::object();
@@ -487,7 +506,7 @@ struct Settings {
         Settings s;
         s.page = j.value("page", 0u);
         s.currentMapOnly = j.value("currentMapOnly", false);
-        s.hideDone = j.value("hideDone", false);
+        s.hideDone = j.value("hideDone", true);
         if (const auto found = j.find("kinds"); found != j.end() && found->is_object())
             for (const auto& entry : found->items())
                 if (entry.value().is_number_integer())
@@ -498,6 +517,14 @@ struct Settings {
 
 constexpr auto kConfig = "settings";
 constexpr auto kSchema = R"({"type":"object","required":["kinds"],"additionalProperties":false,"properties":{"kinds":{"type":"object"},"page":{"type":"integer","minimum":0,"maximum":1000000},"currentMapOnly":{"type":"boolean"},"hideDone":{"type":"boolean"}}})";
+
+bool Visible(const Settings& settings, std::int32_t scene, std::int32_t kind,
+    bool complete, std::int32_t currentScene) {
+    const auto enabled = settings.enabled.find(kind);
+    return (!settings.currentMapOnly || !currentScene || scene == currentScene) &&
+        (!settings.hideDone || !complete) &&
+        (enabled == settings.enabled.end() || enabled->second != 0);
+}
 
 enum class Phase { Stopped, Binding, Scanning, Ready, Unavailable };
 enum class Command { None, Scan, Walk };
@@ -529,11 +556,20 @@ struct Model {
     std::vector<TracedTarget> traced;
     std::uint32_t total{};
     std::vector<Egg> eggs;
+    std::map<std::int32_t, std::string> mapNames;
     bool picking{};
     bool pickingChests{};
     std::uint32_t openableChestCount{};
     std::uint32_t pickIndex{}, pickCount{}, pickSuccess{};
 };
+
+std::string MapName(const Localizer& text, const std::map<std::int32_t, std::string>& names,
+    std::int32_t scene) {
+    const auto found = names.find(scene);
+    if (found != names.end()) return found->second;
+    auto name = MapName(text, scene);
+    return name.empty() ? std::to_string(scene) : name;
+}
 
 struct Context {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
@@ -568,6 +604,10 @@ struct Context {
     PickupState pickup;
     ManualMove manualMove;
     double elapsed{};
+    double scanRetryAt{};
+    double bagNextPoll{};
+    double bagSampleAt{-1};
+    Bag bagLast;
     // The place of the marker the player wants to be moved to.
     std::atomic<std::array<double, 3>> manualPosition{{0.0, 0.0, 0.0}};
     std::atomic<std::shared_ptr<const Model>> model{std::make_shared<Model>()};
@@ -586,6 +626,8 @@ struct Context {
     // The table of the goals is read once, because it never changes.
     bool goalsRead_{};
     std::vector<std::int32_t> scanMapIds_;
+    std::vector<std::int32_t> scanBucketIds_;
+    std::map<std::int32_t, std::string> mapNames_;
     std::size_t scanMapIndex_{};
     std::size_t scanKindIndex_{};
     bool scanBigMap_{};
@@ -1316,7 +1358,7 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
             if (found == c.nodeDone_.end()) continue;
             ++matched;
             marker.hasProgress = true;
-            marker.complete = found->second;
+            marker.complete = marker.complete || found->second;
             if (found->second) ++finished;
         }
         c.probeJson["nodeMatched"] = matched;
@@ -1865,7 +1907,10 @@ void Publish(Context& c) {
     model.phase = c.phase_;
     model.failure = c.detail_;
     model.traced = c.traced_;
-    model.eggs = c.eggs_;
+    model.mapNames = c.mapNames_;
+    for (const auto& egg : c.eggs_)
+        if (Visible(settings, egg.sceneId, kEggKind, egg.complete, c.worldId_))
+            model.eggs.push_back(egg);
     model.picking = c.pickup.active;
     model.pickingChests = c.pickup.active && c.pickup.chests;
     model.pickIndex = c.pickup.index;
@@ -1874,12 +1919,14 @@ void Publish(Context& c) {
     model.total = static_cast<std::uint32_t>(c.markers_.size());
     for (const auto& marker : c.markers_)
         if (marker.kind == kChestKind && OpenableChest(marker.objectType) &&
-            marker.hasPosition && !marker.complete)
+            marker.hasPosition && !marker.complete &&
+            Visible(settings, marker.mapId, marker.kind, marker.complete, c.worldId_))
             ++model.openableChestCount;
     // The kinds and their counts. Only the kinds the player asked for are
     // listed; the rest of the map stays out of the way.
     std::map<std::int32_t, std::uint32_t> counts;
     for (const auto& marker : c.markers_) ++counts[marker.kind];
+    counts[kEggKind] = static_cast<std::uint32_t>(c.eggs_.size());
     for (const auto& kind : kKinds) {
         KindState state;
         state.count = counts.count(kind.type) ? counts[kind.type] : 0;
@@ -1931,9 +1978,11 @@ void Publish(Context& c) {
     c.model.store(std::make_shared<const Model>(std::move(model)));
 }
 
+#include "exploration.hpp"
 #include "eggs_runtime.hpp"
 #include "dump.hpp"
 #include "travel.hpp"
+#include "chest_interaction.hpp"
 #include "pickup.hpp"
 #include "eggs_ui.hpp"
 
@@ -1970,6 +2019,8 @@ void ReadChests(const Runtime& runtime, Context& c) {
                 chest.id = chest.objectId = id;
                 chest.sceneId = city;
                 EggStaticPosition(runtime, chest);
+                if (city == c.worldId_ && WorldCreatePosition(runtime, id, chest.position))
+                    chest.hasPosition = true;
                 EggObjectState(runtime, map.get(), chest);
                 if (!chest.hasPosition) continue;
 
@@ -1986,6 +2037,22 @@ void ReadChests(const Runtime& runtime, Context& c) {
                 marker.name = c.text.Text(key, fallback);
                 c.markers_.push_back(std::move(marker));
             }
+        }
+    }
+}
+
+void ReadMarkerServerCompletion(const Runtime& runtime, Context& c) {
+    Root map(runtime, EggMapService(runtime));
+    if (!map.get()) return;
+    for (auto& marker : c.markers_) {
+        // Server object IDs belong to the loaded scene and can repeat in other scenes.
+        if (marker.complete || marker.mapId != c.worldId_) continue;
+        for (const auto id : {marker.id, marker.worldMapId}) {
+            if (id <= 0) continue;
+            Egg object;
+            object.objectId = id;
+            EggObjectState(runtime, map.get(), object);
+            if (object.complete) { marker.complete = true; marker.hasProgress = true; break; }
         }
     }
 }
@@ -2020,17 +2087,32 @@ Walk Scan(const Runtime& runtime, Context& c) {
 
     c.faulted_ = false;
     try {
-        ReadNodesGuarded(runtime, c, manager, c.scanMapIds_[c.scanMapIndex_], c.scanBigMap_,
-            kWanted[c.scanKindIndex_]);
+        if (!c.scanKindIndex_) {
+            c.scanBucketIds_.clear();
+            Object* dictionary{};
+            void* args[]{&c.scanMapIds_[c.scanMapIndex_], &c.scanBigMap_};
+            if (Invoke(runtime, Member(runtime, manager, "GetMapNodeDic", {"System.Int32", "System.Boolean"}),
+                    manager, args, dictionary) && dictionary) {
+                Root root(runtime, dictionary);
+                ForEachIntObjectDictionary(runtime, root.get(), [&](std::int32_t key, Object*) {
+                    c.scanBucketIds_.push_back(key);
+                    return true;
+                });
+            }
+        }
+        if (c.scanKindIndex_ < c.scanBucketIds_.size())
+            ReadNodesGuarded(runtime, c, manager, c.scanMapIds_[c.scanMapIndex_], c.scanBigMap_,
+                c.scanBucketIds_[c.scanKindIndex_]);
     } catch (...) {
         // The game threw: the nodes are not ready.
         c.broken_.push_back("GetMapNodeDic");
     }
     if (c.faulted_) c.probeJson["fault"] = c.step_;
 
-    if (++c.scanKindIndex_ == std::size(kWanted)) {
+    if (++c.scanKindIndex_ >= c.scanBucketIds_.size()) {
         c.scanKindIndex_ = 0;
         if (c.scanBigMap_) {
+            ReadMapDetails(runtime, c, c.scanMapIds_[c.scanMapIndex_]);
             c.scanBigMap_ = false;
             ++c.scanMapIndex_;
         } else {
@@ -2057,8 +2139,10 @@ Walk Scan(const Runtime& runtime, Context& c) {
     AssignAreas(c);
     // The progress of the account.
     ReadProgress(runtime, c);
+    ReadFinishedPlayables(runtime, c);
     ReadEggs(runtime, c);
     ReadChests(runtime, c);
+    ReadMarkerServerCompletion(runtime, c);
     QueueDump(c);
     if (c.core && c.core->log) {
         std::string detail = "MapMarkers: read " + std::to_string(c.markers_.size()) + " markers";
@@ -2153,6 +2237,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         const auto registered = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(registered)) return registered;
         c.phase_ = Phase::Binding;
+        c.scanRetryAt = 0;
         c.command.store(static_cast<std::int32_t>(Command::Scan));
         return Ok();
     } catch (...) {
@@ -2165,6 +2250,9 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         auto& c = *static_cast<Context*>(raw);
         c.command.store(static_cast<std::int32_t>(Command::None));
         c.pickup = {};
+        c.scanRetryAt = 0;
+        c.bagNextPoll = 0;
+        c.bagLast = {};
         c.manualMove = {};
         c.manualRequested.store(false);
         c.eggPickRequested.store(0);
@@ -2196,7 +2284,11 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV1* ap
     try {
         auto& c = *static_cast<Context*>(raw);
         const Runtime runtime(*api);
-        if (c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning) {
+        const auto previousPickup = std::tuple{c.pickup.active, c.pickup.index, c.pickup.success};
+        bool publish{};
+        if (c.phase_ == Phase::Ready) TickBagWatch(runtime, c);
+        if ((c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning) && c.elapsed >= c.scanRetryAt) {
+            const auto previousPhase = c.phase_;
             const auto walk = Scan(runtime, c);
             if (walk == Walk::Fatal) {
                 c.phase_ = Phase::Unavailable;
@@ -2207,17 +2299,18 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV1* ap
                 }
             } else if (walk == Walk::Retry) {
                 c.phase_ = Phase::Binding;
+                c.scanRetryAt = c.elapsed + 1.0;
             } else if (walk == Walk::InProgress) {
                 c.phase_ = Phase::Scanning;
             } else {
                 c.phase_ = Phase::Ready;
             }
-            Publish(c);
+            publish = previousPhase != c.phase_ || walk == Walk::Complete;
         }
         // The traced targets are read again, on their own.
         if (c.tracedRequested.exchange(false)) {
             ReadTracedTargets(runtime, c);
-            Publish(c);
+            publish = true;
             if (c.core && c.core->log) {
                 const std::string detail = "MapMarkers: " + std::to_string(c.traced_.size()) +
                     " traced targets were read";
@@ -2251,10 +2344,12 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV1* ap
             const auto position = c.manualPosition.load();
             c.manualMove = {{static_cast<float>(position[0]), static_cast<float>(position[1]),
                 static_cast<float>(position[2])}, c.manualScene.load(), c.elapsed, 0, true, false, false};
+            c.manualMove.targetId = c.manualTarget.load();
         }
         TickManualMove(runtime, c);
         TickPickup(runtime, c);
-        Publish(c);
+        if (publish || previousPickup != std::tuple{c.pickup.active, c.pickup.index, c.pickup.success})
+            Publish(c);
         return Ok();
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
@@ -2454,7 +2549,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     // title of the rows that follow.
                     if (marker.mapId != previousMap || marker.area != previousArea) {
                         c.ui->table_next_row(c.ui->user);
-                        const auto mapName = MapName(c.text, marker.mapId);
+                        const auto mapName = MapName(c.text, model->mapNames, marker.mapId);
                         std::string title = mapName.empty() ? std::to_string(marker.mapId)
                             : mapName;
                         if (!marker.area.empty()) title += " · " + marker.area;
@@ -2529,6 +2624,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             if (c.pickup.active) c.pickup.cancellationRequested = true;
             c.manualMove = {};
             c.phase_ = Phase::Binding;
+            c.scanRetryAt = 0;
             c.scanInitialized_ = false;
             c.scanMapIds_.clear();
             c.scanMapIndex_ = 0;
@@ -2558,6 +2654,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         // button, and once when the plugin starts. The traced targets are
         // read when the player asks for them.
         if (c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning || c.tracedRequested.load() ||
+            (c.phase_ == Phase::Ready && c.elapsed >= c.bagNextPoll) ||
             c.pickup.active || c.manualMove.active || c.manualRequested.load() ||
             c.eggPickRequested.load() || c.chestPickRequested.load() || c.eggTeleportRequested.load()) {
             const auto status = c.il2cpp->with_runtime(c.il2cpp->user, RuntimeWork, &c);
@@ -2587,7 +2684,7 @@ const CabbirdPluginDescriptorV1 kDescriptor = {
     cabbird::sdk::StringView("cabbird.map-markers"),
     cabbird::sdk::StringView("Map Markers"),
     cabbird::sdk::StringView("Cabbird / CarolBicsi"),
-    cabbird::sdk::StringView("1.0.0"),
+    cabbird::sdk::StringView("1.2.0"),
     Load,
     Start,
     Stop,

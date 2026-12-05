@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
+    "name.viewpoint": "观景点 {0}",
     "kind.chest": "宝箱",
     "chest.plain": "宝箱",
     "chest.wood": "木箱",

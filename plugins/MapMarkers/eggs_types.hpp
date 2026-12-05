@@ -10,5 +10,6 @@ struct Egg {
 struct EggScanState {
     std::map<std::int32_t, std::vector<Egg>> rebornGroups;
     std::set<std::int32_t> sceneIds;
+    bool groupsRead{};
     std::string failure;
 };

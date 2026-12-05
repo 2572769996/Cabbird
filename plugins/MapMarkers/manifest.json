@@ -4,8 +4,8 @@
   "name": "Map Markers",
   "author": "Cabbird / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.1.0",
-  "description": "Lists exploration markers, kibo eggs, and chests from the game map, with filters, teleport actions, sequential egg collection, and chest opening.",
+  "version": "1.2.0",
+  "description": "Lists exploration markers, viewpoints, kibo eggs, and chests with completion filters, teleport actions, sequential egg collection, and native chest interactions.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

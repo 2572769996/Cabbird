@@ -35,6 +35,7 @@ void QueueDump(Context& c) {
             {"mapId", marker.mapId}, {"sceneId", marker.sceneId}, {"worldMapId", marker.worldMapId},
             {"name", marker.name}, {"markId", marker.markId}, {"nodeClass", marker.nodeClass},
             {"cityId", marker.cityId}, {"entityId", marker.entityId}, {"bossType", marker.bossType},
+            {"objectType", marker.objectType}, {"expandId", marker.expandId},
             {"mapNodeId", marker.mapNodeId}, {"hideNode", marker.hideNode}, {"sprite", marker.sprite},
             {"mapArea", marker.area}, {"complete", marker.complete}, {"hasProgress", marker.hasProgress},
             {"unlocked", marker.unlocked}, {"shown", marker.shown},
@@ -43,7 +44,9 @@ void QueueDump(Context& c) {
     dump["eggs"] = Json::array();
     for (const auto& egg : c.eggs_) {
         dump["eggs"].push_back({{"id", egg.id}, {"objectId", egg.objectId}, {"sceneId", egg.sceneId},
-            {"refreshPosId", egg.refreshPosId}, {"mapName", MapName(c.text, egg.sceneId)},
+            {"refreshPosId", egg.refreshPosId}, {"mapName", MapName(c.text, c.mapNames_, egg.sceneId)},
+            {"groupId", egg.groupId}, {"spawnerId", egg.spawnerId}, {"live", egg.live},
+            {"serverKnown", egg.serverKnown}, {"hasPosition", egg.hasPosition},
             {"complete", egg.complete}, {"active", egg.active},
             {"pickable", egg.hasPosition && !egg.complete},
             {"position", {egg.position.x, egg.position.y, egg.position.z}}});

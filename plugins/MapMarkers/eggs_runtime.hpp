@@ -123,6 +123,22 @@ bool EggDynamicData(const Runtime& runtime, Object* map, Egg& egg) {
     return true;
 }
 
+bool WorldCreatePosition(const Runtime& runtime, std::int32_t id, Vector3& position) {
+    auto* world = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
+    Object* manager{};
+    if (!Invoke(runtime, Static(runtime, world, "get_MapMgr", {},
+            "Azur.Gameplay.World.WorldMapMgr"), nullptr, nullptr, manager) || !manager) return false;
+    Root root(runtime, manager);
+    Vector3 candidate{};
+    void* args[]{&id, &candidate};
+    bool found{};
+    if (!Value(runtime, Member(runtime, root.get(), "GetWorldMapCreatePos",
+            {"System.Int32", "UnityEngine.Vector3&"}, "System.Boolean"), root.get(), args, found) || !found)
+        return false;
+    position = candidate;
+    return true;
+}
+
 void EggStaticPosition(const Runtime& runtime, Egg& egg) {
     auto* klass = runtime.FindClassAnyImage("Azur.Gameplay.Table", "TDWorldmapTable");
     Object* row{};
@@ -132,8 +148,12 @@ void EggStaticPosition(const Runtime& runtime, Egg& egg) {
     Root root(runtime, row);
     std::int32_t offset{};
     if (!ReadInt(runtime, root.get(), "rowOffset", offset) || !offset) return;
-    egg.hasPosition = StructValue(runtime, Member(runtime, root.get(), "get_Position", {},
-        "UnityEngine.Vector3"), root.get(), egg.position);
+    Vector3 candidate{};
+    if (StructValue(runtime, Member(runtime, root.get(), "get_Position", {},
+            "UnityEngine.Vector3"), root.get(), candidate)) {
+        egg.position = candidate;
+        egg.hasPosition = true;
+    }
     StructValue(runtime, Member(runtime, root.get(), "get_spawnerId", {}, "System.Int32"), root.get(), egg.spawnerId);
 }
 
@@ -204,7 +224,93 @@ void RefreshEgg(const Runtime& runtime, Context& c, Egg& egg) {
         if (!EggDynamicData(runtime, map.get(), egg)) EggStaticPosition(runtime, egg);
     }
     EggObjectState(runtime, map.get(), egg);
+    if (egg.sceneId == c.worldId_ && WorldCreatePosition(runtime, egg.objectId, egg.position))
+        egg.hasPosition = true;
     egg.name = MapName(c.text, egg.sceneId);
+}
+
+bool EggActionHoldsEggs(const Runtime& runtime, std::int32_t actionId, std::int32_t eggType,
+    std::map<std::int32_t, bool>& spawners) {
+    Root row(runtime, EggTableRow(runtime, "TDWorldRebornActionTable",
+        "Azur.Gameplay.Table.TDWorldRebornAction", actionId));
+    Object* list{};
+    if (!row.get() || !StructInvoke(runtime, Member(runtime, row.get(), "get_actionList", {},
+            "System.Collections.Generic.List<System.Collections.Generic.List<System.Int32>>"),
+            row.get(), list) || !list) return false;
+    Root listRoot(runtime, list);
+    std::int32_t count{};
+    if (!Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"),
+            listRoot.get(), nullptr, count)) return false;
+    const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"},
+        "System.Collections.Generic.List<System.Int32>");
+    for (std::int32_t i{}; i < count; ++i) {
+        Object* numbers{};
+        void* args[]{&i};
+        if (!Invoke(runtime, item, listRoot.get(), args, numbers) || !numbers) continue;
+        for (const auto id : EggNumbers(runtime, numbers)) {
+            if (!spawners.contains(id)) {
+                Root spawner(runtime, EggTableRow(runtime, "TDWorldSpawnerTable",
+                    "Azur.Gameplay.Table.TDWorldSpawner", id));
+                std::int32_t type{};
+                const bool isEgg = spawner.get() && StructValue(runtime,
+                    Member(runtime, spawner.get(), "get_objectType", {}, "System.Int32"),
+                    spawner.get(), type) && type == eggType;
+                spawners.emplace(id, isEgg);
+            }
+            if (spawners.at(id)) return true;
+        }
+    }
+    return false;
+}
+
+void ReadEggGroups(const Runtime& runtime, Context& c, std::int32_t eggType,
+    const std::set<std::int32_t>& observedGroups) {
+    if (c.eggScan_.groupsRead && observedGroups.empty()) return;
+    std::map<std::int32_t, bool> groups, actions, spawners;
+    const bool read = WalkTable(runtime, c, "TDWorldRebornPosTable",
+        "Azur.Gameplay.Table.TDWorldRebornPos", [&](Object* row) {
+        std::int32_t group{};
+        if (!StructValue(runtime, Member(runtime, row, "get_groupId", {}, "System.Int32"), row, group))
+            return true;
+        if (!groups.contains(group)) {
+            bool holdsEggs = observedGroups.contains(group);
+            if (!holdsEggs && !c.eggScan_.groupsRead) {
+                Object* rule{};
+                if (StructInvoke(runtime, Member(runtime, row, "get_worldDiffRule", {},
+                        "System.Collections.Generic.Dictionary<System.Int32,System.Int32>"), row, rule) && rule) {
+                    Root ruleRoot(runtime, rule);
+                    Object* keys{};
+                    if (Invoke(runtime, Member(runtime, ruleRoot.get(), "get_Keys", {}),
+                            ruleRoot.get(), nullptr, keys)) {
+                        const auto* actionAt = Member(runtime, ruleRoot.get(), "get_Item",
+                            {"System.Int32"}, "System.Int32");
+                        for (auto key : EggNumbers(runtime, keys)) {
+                            std::int32_t action{};
+                            void* args[]{&key};
+                            if (!Value(runtime, actionAt, ruleRoot.get(), args, action)) continue;
+                            if (!actions.contains(action))
+                                actions[action] = EggActionHoldsEggs(runtime, action, eggType, spawners);
+                            if (actions.at(action)) { holdsEggs = true; break; }
+                        }
+                    }
+                }
+            }
+            groups[group] = holdsEggs;
+        }
+        if (groups.at(group)) {
+            Egg candidate;
+            if (EggRebornRow(runtime, c, row, candidate)) {
+                c.eggScan_.sceneIds.insert(candidate.sceneId);
+                auto& candidates = c.eggScan_.rebornGroups[group];
+                if (std::none_of(candidates.begin(), candidates.end(), [&](const Egg& existing) {
+                        return existing.id == candidate.id;
+                    })) candidates.push_back(std::move(candidate));
+            }
+        }
+        return true;
+    });
+    if (read) c.eggScan_.groupsRead = true;
+    c.probeJson["eggCandidateGroups"] = c.eggScan_.rebornGroups.size();
 }
 
 void ReadEggs(const Runtime& runtime, Context& c) {
@@ -262,17 +368,7 @@ void ReadEggs(const Runtime& runtime, Context& c) {
         }
         dynamicEggs.push_back(std::move(egg));
     }
-    if (!newGroups.empty()) {
-        WalkTable(runtime, c, "TDWorldRebornPosTable", "Azur.Gameplay.Table.TDWorldRebornPos", [&](Object* row) {
-            std::int32_t group{};
-            if (!StructValue(runtime, Member(runtime, row, "get_groupId", {}, "System.Int32"), row, group) ||
-                !newGroups.count(group)) return true;
-            Egg candidate;
-            if (EggRebornRow(runtime, c, row, candidate))
-                c.eggScan_.rebornGroups[group].push_back(std::move(candidate));
-            return true;
-        });
-    }
+    ReadEggGroups(runtime, c, kind, newGroups);
     std::set<std::int32_t> boundObjects;
     for (const auto& [group, candidates] : c.eggScan_.rebornGroups) {
         for (auto candidate : candidates) {
@@ -316,5 +412,8 @@ void ReadEggs(const Runtime& runtime, Context& c) {
             return true;
         });
     }
-    for (auto& [id, egg] : entries) c.eggs_.push_back(std::move(egg));
+    for (auto& [id, egg] : entries) {
+        ReadCityName(runtime, c, egg.sceneId);
+        c.eggs_.push_back(std::move(egg));
+    }
 }

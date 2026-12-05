@@ -12,6 +12,7 @@
 | 帧率解锁（FPS Unlock） | `cabbird.fps-unlock` | 解锁帧率上限并关闭垂直同步 |
 | Player Teleport | `cabbird.player-teleport` | 移动当前受控玩家或列表中的其他角色 |
 | FakeUID | `cabbird.fake-uid` | 替换本地 UID 水印文本 |
+| 试用奇波（Trial Kibo） | `cabbird.trial-kibo` | 本地生成试用奇波、配置属性及编队、骑乘 |
 | Damage Multiplier（倍攻） | `cabbird.damage-replay` | 分别选择自己与两名联机队友的伤害倍攻 |
 | Entity Teleport | `cabbird.entity-teleport` | 筛选实体、指定坐标或带到玩家身边 |
 | Move Speed | `cabbird.move-speed` | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
@@ -22,6 +23,7 @@
 | 必定暴击（Always Crit） | `cabbird.always-crit` | 调整受控玩家伤害的暴击随机值 |
 | 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
 | Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
+| 地图标记（Map Markers） | `cabbird.map-markers` | 地图与探索标记、完成状态筛选、传送、奇波蛋拾取和宝箱交互 |
 | Auto Puzzle | `cabbird.auto-puzzle` | 原生解谜完成流程与可选的附近修理确认 |
 | Auto Loot | `cabbird.auto-loot` | 按距离与 Action 白名单执行附近原生交互 |
 | 更好的动作（BetterPose） | `cabbird.better-pose` | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
@@ -42,6 +44,7 @@
 | 帧率解锁（FPS Unlock） | `config-fps-unlock-settings.json` |
 | Player Teleport | `config-player-teleport-settings.json` |
 | FakeUID | `config-fake-uid-settings-v1.json` |
+| 试用奇波（Trial Kibo） | `config-trial-kibo-settings-v1.json` |
 | Damage Multiplier（倍攻） | `config-damage-replay-settings.json` |
 | Entity Teleport | `config-entity-teleport-settings.json` |
 | Move Speed | `config-movement-settings.json` |
@@ -50,13 +53,14 @@
 | Story Tools | `config-settings.json` |
 | Free Flight | `config-free-flight-settings.json` |
 | Collectibles | `config-settings.json` |
+| 地图标记（Map Markers） | `config-settings.json` |
 | Auto Puzzle | `config-auto-puzzle-settings.json` |
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
-旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
+除下文明确说明的旧文件导入外，旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
 例如 Move Speed 的完整路径为
 `Cabbird/config/plugins/cabbird.move-speed/config-movement-settings.json`。
 Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools、帧率解锁（FPS Unlock）、全局速度（Global Speed）和必定暴击（Always Crit）使用宿主管理的窗口，其位置、尺寸与开合状态另存于
@@ -340,6 +344,28 @@ Delete 收起界面后仍显示已开启的骨骼点，便于检查姿态；再�
 ## No Skill Cooldown
 
 清除角色、奇波连携、骑乘技能与冲刺的冷却并补满充能，在插件管理器中加载即生效，由宿主开关控制。
+
+## 地图标记（Map Markers）
+
+按分类、当前地图和完成状态筛选地图标记，默认隐藏已完成目标。列表包含探索目标、观景点、奇波蛋及宝箱，可查看世界坐标并传送；跨地图目标先请求游戏切图，场景就绪后再移动玩家。
+
+奇波蛋保留全表候选刷新点和当前实际对象，支持单个拾取、按当前筛选逐个拾取及随时停止。宝箱支持单个或批量原生交互，服务器错误码、奖励明细及背包变化写入日志；只有确认奖励回执，或原生交互后完成状态和背包增长同时成立，才计为成功，箱子消失或 code 0 本身不算领取成功。
+
+空闲时复用列表快照，标记每页最多绘制 100 项，拾取状态每秒最多轮询 4 次，背包每秒观察一次。筛选和页码通过宿主保存，扫描诊断在 Worker 写入 `map-markers-dump.json`。
+
+移植以提供的 6270 行源码为准；作者 README 提到的 7241 行“每日宝箱第四版”源码未随目录提供，该版每日宝箱名单与队列功能暂未移植。
+
+## 试用奇波（Trial Kibo）
+
+在插件管理器中启用后，通过点选或手动输入生成本地试用奇波，可调整等级、好感、源脉、六维资质、特征、因子、特殊外观、皮肤和家园天赋，并保存四组预设。支持装备到当前角色或编队槽、恢复原编队、骑乘与下马、充满连携能量及触发破甲技。
+
+快捷键开关控制 `F6` 骑乘、`F7` 充能、`F8` 破甲，仅在游戏处于前台时响应。试用数据及战斗表现只在本地生效，不产生服务端认可的真实伤害。
+
+插件源码及初始表数据已纳入 `plugins/TrialKibo/`，运行根目录的 `build.cmd` 即可与其他内建插件一起编译和安装，无需另行克隆插件。列表读取随包的 `assets/`，按需导出的表和诊断写入插件目录的 `out/`；“刷新列表”在 Worker 重新读取 `out/` 的表数据，删除覆盖文件后恢复随包数据。
+
+设置和四组预设由宿主配置服务保存，首次使用时导入已有的 `trial-kibo.cfg`。保存预设同时导出插件目录下的 `preset_1.cfg` 至 `preset_4.cfg`；加载时优先重新读取对应旧文件，文件不存在时使用宿主保存的预设，可与原插件交换预设。选择器中的物种、特征、因子和特殊外观会同步到旧文件字段，文件读写在 Worker 执行。
+
+源码来自 `2572769996/TrialKibo` 的 `6b9b20aec403b33848d74ca7c0fd0d30669c38ff`，保留原作者 `W//Z` 与 manifest 中的原始许可证标记。
 
 ## 插件包更新
 
