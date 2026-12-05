@@ -4,7 +4,7 @@
   "name": "Trial Kibo",
   "author": "W//Z",
   "license": "unspecified",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Reads live pet, feature and gene tables, then inserts one local trial kibo.",
   "entry": "plugin.dll",
   "api": {
@@ -34,6 +34,10 @@
     },
     {
       "id": "cabbird.unity.il2cpp",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.game-lifecycle",
       "minVersion": 1
     },
     {

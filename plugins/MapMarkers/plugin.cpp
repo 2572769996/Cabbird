@@ -1893,7 +1893,7 @@ void ReadTracedTargets(const Runtime& runtime, Context& c) {
                     result.hasPosition = value[0] != 0.0f || value[1] != 0.0f ||
                         value[2] != 0.0f;
                 }
-                ReadInt(runtime, mark, "mapId", result.worldMapId);
+                ReadInt(runtime, mark, "mapId", result.sceneId);
                 c.traced_.push_back(std::move(result));
                 return true;
             });
@@ -2388,11 +2388,17 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV1* ap
             }
         }
         if (c.manualRequested.exchange(false)) {
-            if (c.pickup.active) c.pickup.cancellationRequested = true;
-            const auto position = c.manualPosition.load();
-            c.manualMove = {{static_cast<float>(position[0]), static_cast<float>(position[1]),
-                static_cast<float>(position[2])}, c.manualScene.load(), c.elapsed, 0, true, false, false};
-            c.manualMove.targetId = c.manualTarget.load();
+            const auto requestedScene = c.manualScene.load();
+            const auto scene = requestedScene > 0 ? requestedScene : CurrentWorldId(runtime);
+            if (scene <= 0) {
+                c.manualRequested.store(true);
+            } else {
+                if (c.pickup.active) c.pickup.cancellationRequested = true;
+                const auto position = c.manualPosition.load();
+                c.manualMove = {{static_cast<float>(position[0]), static_cast<float>(position[1]),
+                    static_cast<float>(position[2])}, scene, c.elapsed, 0, true, false, false};
+                c.manualMove.targetId = c.manualTarget.load();
+            }
         }
         TickManualMove(runtime, c);
         TickPickup(runtime, c);
@@ -2559,7 +2565,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                         c.manualPosition.store({target.position[0], target.position[1],
                             target.position[2]});
                         c.manualTarget.store(0);
-                        c.manualScene.store(target.sceneId ? target.sceneId : target.worldMapId);
+                        c.manualScene.store(target.sceneId);
                         c.manualRequested.store(true);
                     }
                 }
@@ -2749,7 +2755,7 @@ const CabbirdPluginDescriptorV1 kDescriptor = {
     cabbird::sdk::StringView("cabbird.map-markers"),
     cabbird::sdk::StringView("Map Markers"),
     cabbird::sdk::StringView("Cabbird / CarolBicsi"),
-    cabbird::sdk::StringView("1.3.0"),
+    cabbird::sdk::StringView("1.3.1"),
     Load,
     Start,
     Stop,

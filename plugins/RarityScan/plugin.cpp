@@ -1467,6 +1467,9 @@ struct Model {
     // say what it can be cut down to.
     std::vector<std::string> states;
     std::vector<std::string> sources;
+    bool sweeping{};
+    std::size_t sweepIndex{}, sweepCount{};
+    std::string sweepFailure;
     bool operator==(const Model&) const = default;
 };
 
@@ -1496,7 +1499,7 @@ struct GroupAppearance {
 // The automatic sweep: the plugin walks the map on its own, because the
 // server only sends an area's objects once and the map is too big to cover by
 // hand.
-enum class Sweep : std::uint8_t { Idle, Teleport, Wait, Scan };
+enum class Sweep : std::uint8_t { Idle, Teleport, Arrival, Wait, Scan, Return, ReturnArrival };
 
 // A group of enemies of the map, and where it stands.
 struct SweepGroup {
@@ -2083,6 +2086,7 @@ struct Context {
     std::uint64_t sweepOriginEntityId_{};
     std::uint64_t sweepOriginGeneration_{};
     std::atomic_bool sweepStartRequested_{};
+    std::atomic_bool sweepStopRequested_{};
     // The walk is after the groups the map has not been read at yet.
     std::atomic_bool sweepMissingRequested_{};
     // Whether the walk is after the groups the map has not been read at
@@ -2095,7 +2099,9 @@ struct Context {
     // The walk of a step of the sweep does not walk the map again.
     bool sweepStep_{};
     std::size_t sweepIndex_{};
-    std::uint32_t sweepWait_{};
+    std::uint32_t sweepTravelSequence_{};
+    Clock::time_point sweepArrivalDeadline_{}, sweepWaitStarted_{}, sweepNextRead_{};
+    bool sweepAdvance_{};
     // Whether the game has been told to write its messages into its log.
     // Whether the game is loading a new area. The game says it itself: the
     // flow of the transfer runs while the new area is loaded, and the groups
@@ -2103,8 +2109,6 @@ struct Context {
     bool loading_{};
     // The groups that did not say what they hold, over the whole walk.
     std::uint32_t sweepSilent_{};
-    // The extra wait for them, at this place.
-    std::uint32_t sweepSilentWait_{};
     std::uint32_t sweepLastKnown_{}, sweepIdle_{};
     // The groups of the map, and the places they are walked to.
     std::vector<SweepGroup> sweepGroups_;
@@ -2114,9 +2118,7 @@ struct Context {
     // when the player stands near the group, so this is what says whether a
     // walk has reached what it was after.
     std::map<std::int32_t, bool> wholeMapRolled_;
-    // How long the current place has been waited for, and how many groups of
-    // it are still waiting.
-    std::uint32_t sweepWaited_{};
+    // How many groups of the current place are still waiting.
     std::uint32_t sweepPending_{};
     // How many groups have answered, and how many places had groups that did
     // not answer in time.
@@ -4452,7 +4454,7 @@ Walk ScanLivePets(const Runtime& runtime, Context& c) {
             c.groupMembers_[keyOfGroup] = members;
         }
         if (groupSpecialType > 0)
-            c.groupRares_.try_emplace(std::make_pair(c.worldId_, groupObjectId), GroupRare{groupSpecialIndex, groupSpecialType});
+            c.groupRares_[std::make_pair(c.worldId_, groupObjectId)] = {groupSpecialIndex, groupSpecialType};
     }
     if (!complete && groupCount < 4096) return Walk::Progress;
     api.il2cpp_gchandle_free(c.liveScan_);
@@ -6675,6 +6677,10 @@ void Publish(Context& c) {
     Model model;
     model.phase = c.phase_;
     model.failure = c.detail_;
+    model.sweeping = c.sweep_ != Sweep::Idle;
+    model.sweepIndex = c.sweepIndex_;
+    model.sweepCount = c.sweepPoints_.size();
+    model.sweepFailure = c.sweepFailure;
     // The table is rebuilt from what the server has told us so far, so the
     // list of the whole map grows as the map is walked.
     c.targets_.clear();
@@ -7246,12 +7252,10 @@ void Publish(Context& c) {
     model.rareTotal = rareTotal;
     model.rareTaken = rareTaken;
     for (std::int32_t rarity = 0; rarity < kRarityCount; ++rarity) {
-        const auto found = counts.find(rarity);
-        if (found == counts.end()) continue;
         CategoryRow row;
         row.id = rarity;
         row.label = kRarityNames[rarity];
-        row.count = found->second;
+        row.count = counts[rarity];
         model.categories.push_back(std::move(row));
     }
     // The pet names of the map, with their counts. They are listed so the
@@ -8881,7 +8885,8 @@ void CABBIRD_CALL OnScanHotkey(void* raw, CabbirdGenerationHandleV1 handle,
             (captureView->state == CaptureUiState::Traveling || captureView->state == CaptureUiState::Running ||
                 captureView->state == CaptureUiState::Pending));
         const bool busy = model && (model->phase == Phase::Binding || model->phase == Phase::Catalogue ||
-            model->phase == Phase::Scanning) || captureBusy || c.sweep_ != Sweep::Idle;
+            model->phase == Phase::Scanning) || captureBusy || (model && model->sweeping) ||
+            c.sweepStartRequested_.load();
 
 
         if (c.core && c.core->log) {
@@ -8924,7 +8929,7 @@ CabbirdStatusV1 BindScanHotkey(Context& c, std::uint32_t vk) {
 //
 // The keys that were already down when the capture began are remembered, so
 // the key the player held down to click the button is not taken for it.
-void PollScanKeyCapture(Context& c) {
+void PollScanKeyCapture(Context& c, Settings& settings) {
     if (!c.capturingScanKey || !c.input) return;
     const auto frame = c.ui->frame_state ? c.ui->frame_state(c.ui->user) : 0U;
     if (c.ui->frame_state && !(frame & CABBIRD_UI_FRAME_V1_WINDOW_FOCUSED)) {
@@ -8949,10 +8954,10 @@ void PollScanKeyCapture(Context& c) {
         // Backspace clears the key, any other key takes its place.
         const std::uint32_t nextKey = (vk == VK_BACK) ? 0U : vk;
         c.hotkeyError = !Succeeded(BindScanHotkey(c, nextKey));
-        if (!c.hotkeyError) c.settings.scanKey = nextKey;
+        if (!c.hotkeyError) settings.scanKey = nextKey;
         if (c.core && c.core->log) {
             const std::string detail = "RarityScan: the scan key is now " +
-                std::string(c.hotkeyError ? "not bound" : FormatVirtualKey(c, c.settings.scanKey));
+                std::string(c.hotkeyError ? "not bound" : FormatVirtualKey(c, settings.scanKey));
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
         }
         break;
@@ -8961,13 +8966,13 @@ void PollScanKeyCapture(Context& c) {
 }
 
 // The button next to the scan button that takes the key.
-void DrawScanKeyButton(Context& c) {
+void DrawScanKeyButton(Context& c, const Settings& settings) {
     const bool capturing = c.capturingScanKey;
     std::string label;
     if (capturing) {
         label = c.text.Text("hotkey.capture", "Press a key...");
     } else {
-        const std::string keyName = FormatVirtualKey(c, c.settings.scanKey);
+        const std::string keyName = FormatVirtualKey(c, settings.scanKey);
         const std::string_view args[]{keyName};
         label = c.text.Format("hotkey.scan", "Scan key: {0}", args);
     }
@@ -9022,6 +9027,29 @@ std::string CaptureReasonText(Context& c, std::string_view reason) {
      (uiPtr)->struct_size >= offsetof(CabbirdUiServiceV1, fieldName) + sizeof((uiPtr)->fieldName) && \
      (uiPtr)->fieldName != nullptr)
 
+bool FilterButton(Context& c, const std::string& label, bool selected) {
+    if (HAS_UI_FIELD(c.ui, button_selected))
+        return c.ui->button_selected(c.ui->user, StringView(label), 0, 0, selected, true) != 0;
+    return c.ui->button_enabled(c.ui->user, StringView(std::string(selected ? "[x] " : "[ ] ") + label),
+        0, 0, true) != 0;
+}
+
+template <typename T, typename Label>
+void InlineFilter(Context& c, const char* id, const std::vector<T>& values,
+    std::vector<T>& chosen, Label label) {
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        if (index) c.ui->same_line(c.ui->user, 0, -1);
+        const auto& value = values[index];
+        const bool selected = chosen.empty() || std::find(chosen.begin(), chosen.end(), value) != chosen.end();
+        const std::string text = label(value) + "##rs-" + id + "-" + std::to_string(index);
+        if (!FilterButton(c, text, selected)) continue;
+        if (chosen.empty()) chosen = values;
+        if (selected) chosen.erase(std::remove(chosen.begin(), chosen.end(), value), chosen.end());
+        else chosen.push_back(value);
+        if (chosen.size() == values.size()) chosen.clear();
+    }
+}
+
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
@@ -9038,7 +9066,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             return;
         }
 
-        PollScanKeyCapture(c);
+        const auto previousSettings = c.options.load();
+        Settings settings = previousSettings ? *previousSettings : Settings{};
+        PollScanKeyCapture(c, settings);
 
         const auto model = c.model.load();
         const auto captureView = c.captureView.load();
@@ -9048,7 +9078,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             (captureView->state == CaptureUiState::Traveling || captureView->state == CaptureUiState::Running ||
                 captureView->state == CaptureUiState::Pending));
         const bool busy = model && (model->phase == Phase::Binding || model->phase == Phase::Catalogue ||
-            model->phase == Phase::Scanning) || captureBusy || c.sweep_ != Sweep::Idle;
+            model->phase == Phase::Scanning) || captureBusy || (model && model->sweeping) ||
+            c.sweepStartRequested_.load();
 
 
 
@@ -9057,19 +9088,19 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         c.ui->input_text(c.ui->user, StringView(c.text.Text("settings.keywords", "Keywords")),
             c.keywordBuffer.data(), c.keywordBuffer.size(), 0);
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.collectibles",
-            "Also scan the collectible catalogue (slow, off by default)")), &c.settings.collectibles);
+            "Also scan the collectible catalogue (slow, off by default)")), &settings.collectibles);
 
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.show_taken",
-            "Also show the pets that were already taken")), &c.settings.showTaken);
+            "Also show the pets that were already taken")), &settings.showTaken);
         // The game has several big maps. They share one set of coordinates,
         // so a pet of another map can be walked to as well.
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.current_map",
-            "Only the pets of this map")), &c.settings.currentMapOnly);
+            "Only the pets of this map")), &settings.currentMapOnly);
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.other_maps",
-            "Also show the pets of the other maps")), &c.settings.showOtherMaps);
+            "Also show the pets of the other maps")), &settings.showOtherMaps);
         // The pets the player does not have yet are the ones to look for.
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.prefer_unowned",
-            "Show the pets that are not in the collection first")), &c.settings.preferUnowned);
+            "Show the pets that are not in the collection first")), &settings.preferUnowned);
 
         if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.scan", "Scan")), 0, 0, !busy))
             c.command.store(Command::Scan);
@@ -9077,7 +9108,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         // without the input service has no hotkeys, so the button is not drawn.
         if (c.input) {
             if (c.ui->same_line) c.ui->same_line(c.ui->user, 0.f, 8.f);
-            DrawScanKeyButton(c);
+            DrawScanKeyButton(c, settings);
         }
         if (c.ui->same_line) c.ui->same_line(c.ui->user, 0.f, 8.f);
         // The settings are given to the host on their own, so the player can
@@ -9093,7 +9124,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         const CaptureCard* selectedCard{};
         if (captureInventory && captureInventory->error.empty())
             for (const auto& card : captureInventory->cards)
-                if (static_cast<std::uint32_t>(card.id) == c.settings.captureCardId) {
+                if (static_cast<std::uint32_t>(card.id) == settings.captureCardId) {
                     selectedCard = &card;
                     break;
                 }
@@ -9112,17 +9143,17 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 label += "##capture-card-" + std::to_string(id);
                 return HAS_UI_FIELD(c.ui, button_selected)
                     ? c.ui->button_selected(c.ui->user, StringView(label), 0, 0,
-                        c.settings.captureCardId == id, enabled) != 0
+                        settings.captureCardId == id, enabled) != 0
                     : c.ui->button_enabled(c.ui->user, StringView(label), 0, 0, enabled) != 0;
             };
             if (select(c.text.Text("capture.card_none", "None"), 0, true)) {
-                c.settings.captureCardId = 0;
+                settings.captureCardId = 0;
                 selectedCard = nullptr;
             }
             if (captureInventory && captureInventory->error.empty())
                 for (const auto& card : captureInventory->cards)
                     if (select(cardLabel(card), static_cast<std::uint32_t>(card.id), card.count > 0)) {
-                        c.settings.captureCardId = static_cast<std::uint32_t>(card.id);
+                        settings.captureCardId = static_cast<std::uint32_t>(card.id);
                         selectedCard = &card;
                     }
             c.ui->end_menu(c.ui->user);
@@ -9132,7 +9163,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (captureInventory && !captureInventory->error.empty())
             c.ui->text(c.ui->user, StringView(c.text.Text("capture.error.card_unavailable",
                 "Could not read the selected capture card")));
-        else if (c.settings.captureCardId && !captureCardAvailable)
+        else if (settings.captureCardId && !captureCardAvailable)
             c.ui->text(c.ui->user, StringView(c.text.Text("capture.error.no_card",
                 "The selected capture card is out of stock")));
 
@@ -9233,23 +9264,35 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             }
         }
 
+        if (FilterButton(c, c.text.Text("filter.pets_all", "All pets") + "###rarity-scan.all",
+                settings.categories.empty()))
+            settings.categories.clear();
+        c.ui->same_line(c.ui->user, 0, -1);
+        if (FilterButton(c, c.text.Text("filter.pets_ordinary", "Ordinary pets") + "###rarity-scan.ordinary",
+                settings.categories == std::vector<std::int32_t>{0}))
+            settings.categories = {0};
+        c.ui->same_line(c.ui->user, 0, -1);
+        if (FilterButton(c, c.text.Text("filter.pets_rare", "Rare pets") + "###rarity-scan.rare",
+                settings.categories == std::vector<std::int32_t>{1, 2, 3, 4, 5}))
+            settings.categories = {1, 2, 3, 4, 5};
+
         if (model && !model->categories.empty()) {
             // The rarity categories, the way the collectible plugin shows its
             // own: a checkbox per category with its count.
             c.ui->text(c.ui->user, StringView(c.text.Text("settings.rarity_categories",
                 "Rarity categories (all selected by default)")));
             for (const auto& row : model->categories) {
-                const bool all = c.settings.categories.empty();
-                const bool on = all || std::find(c.settings.categories.begin(), c.settings.categories.end(), row.id) !=
-                    c.settings.categories.end();
+                const bool all = settings.categories.empty();
+                const bool on = all || std::find(settings.categories.begin(), settings.categories.end(), row.id) !=
+                    settings.categories.end();
                 int checked = on ? 1 : 0;
                 const std::string label = row.label + " (" + std::to_string(row.count) + ")";
                 c.ui->checkbox(c.ui->user, StringView(label), &checked);
                 if ((checked != 0) == on) continue;
                 // Leaving "all" makes the set explicit, so one category can be switched off.
                 if (all)
-                    for (const auto& other : model->categories) c.settings.categories.push_back(other.id);
-                auto& ids = c.settings.categories;
+                    for (const auto& other : model->categories) settings.categories.push_back(other.id);
+                auto& ids = settings.categories;
                 if (checked != 0) {
                     if (std::find(ids.begin(), ids.end(), row.id) == ids.end()) ids.push_back(row.id);
                 } else {
@@ -9257,8 +9300,38 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 }
             }
             if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("settings.categories_all", "Select all")),
-                    0, 0, !c.settings.categories.empty()))
-                c.settings.categories.clear();
+                    0, 0, !settings.categories.empty()))
+                settings.categories.clear();
+        }
+
+        if (model) {
+            InlineFilter(c, "state", model->states, settings.states,
+                [](const std::string& value) { return value; });
+            InlineFilter(c, "source", model->sources, settings.sources,
+                [&](const std::string& value) {
+                    return value == "entity" ? c.text.Text("source.live", "Nearby") : value;
+                });
+            InlineFilter(c, "map", model->worldIds, settings.maps, [](std::int32_t value) {
+                const auto* name = WorldName(value);
+                return name ? std::string(name) : std::to_string(value);
+            });
+        }
+        InlineFilter(c, "progress", std::vector<std::int32_t>{0, 1, 2}, settings.progress,
+            [&](std::int32_t value) {
+                switch (value) {
+                    case 0: return c.text.Text("filter.progress_none", "Never caught");
+                    case 1: return c.text.Text("filter.progress_open", "Still gives experience");
+                    default: return c.text.Text("filter.progress_done", "Done");
+                }
+            });
+        if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("filter.reset", "All filters")), 0, 0, true)) {
+            settings.categories.clear();
+            settings.states.clear();
+            settings.sources.clear();
+            settings.maps.clear();
+            settings.progress.clear();
+            settings.nameFilter.clear();
+            c.nameBuffer[0] = '\0';
         }
 
         // The name search. It runs over the pets' own names, so typing part of
@@ -9276,7 +9349,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 "Pet names (click one to search for it)")));
             // The list follows the search: with a name in the box only the
             // names that carry it are listed, so the list stays short.
-            const auto& filter = c.settings.nameFilter;
+            const auto& filter = settings.nameFilter;
             constexpr std::size_t kNameColumns = 4;
             constexpr float kNameBoxHeight = 180.0f;
             std::size_t shown = 0;
@@ -9301,10 +9374,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                         const bool active = filter == row.label;
                         if (c.ui->button_enabled(c.ui->user, StringView(label), 0, 0, true)) {
                             if (active) {
-                                c.settings.nameFilter.clear();
+                                settings.nameFilter.clear();
                                 c.nameBuffer[0] = '\0';
                             } else {
-                                c.settings.nameFilter = row.label;
+                                settings.nameFilter = row.label;
                                 std::snprintf(c.nameBuffer.data(), c.nameBuffer.size(), "%s", row.label.c_str());
                             }
                             c.publishRequested.store(true);
@@ -9318,7 +9391,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             if (!filter.empty()) {
                 if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("settings.name_clear",
                     "Clear the name search")), 0, 0, true)) {
-                    c.settings.nameFilter.clear();
+                    settings.nameFilter.clear();
                     c.nameBuffer[0] = '\0';
                     c.publishRequested.store(true);
                 }
@@ -9388,7 +9461,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             }
 
             // The automatic sweep walks the map on its own.
-            const bool sweeping = c.sweep_ != Sweep::Idle;
+            const bool sweeping = model->sweeping || c.sweepStartRequested_.load();
             // The walk can be after the groups the map has not been read at
             // yet. It is shorter than the whole map, for the groups that
             // are read are known already.
@@ -9407,16 +9480,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             }
             if (c.ui->button_enabled(c.ui->user,
                     StringView(c.text.Text(sweeping ? "action.sweep_stop" : "action.sweep_start",
-                        sweeping ? "Stop the sweep" : "Sweep the whole map")), 0, 0, true)) {
+                        sweeping ? "Stop the sweep" : "Sweep the whole map")), 0, 0, !captureBusy)) {
                 if (sweeping) {
-                    c.sweep_ = Sweep::Idle;
-                    c.sweepPoints_.clear();
-                    c.sweepVisits_.clear();
-                    c.sweepIndex_ = 0;
-                    c.sweepLastKnown_ = c.petKnown_;
-                    c.sweepIdle_ = 0;
-                    // The player is put back where the sweep found it.
-                    c.sweepGoBack_ = true;
+                    c.sweepStopRequested_.store(true);
                 } else {
                     // The reading of the game happens in the game's own
                     // thread, so the window only asks for it.
@@ -9424,13 +9490,15 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 }
             }
             if (sweeping) {
-                const std::string done = std::to_string(c.sweepIndex_),
-                    count = std::to_string(c.sweepPoints_.size());
+                const std::string done = std::to_string(model->sweepIndex),
+                    count = std::to_string(model->sweepCount);
                 const std::string_view sweepArgs[]{done, count};
                 c.ui->text(c.ui->user, StringView(c.text.Format("state.sweep",
                     "sweeping: {0}/{1} areas", sweepArgs)));
             }
         }
+        if (model && !model->sweepFailure.empty())
+            c.ui->text(c.ui->user, StringView(model->sweepFailure));
 
         // The table is drawn whenever there is a scan to draw: a filter that
         // hides every row must still say so, and the categories above it are
@@ -9441,13 +9509,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             for (const auto& target : model->targets) {
                 // The rarity of the individual is the server's own word, and it
                 // knows only the ones near the player.
-                const bool rareOk = RarityEnabled(c.settings, target.specialType);
+                const bool rareOk = RarityEnabled(settings, target.specialType);
                 if (rareOk) view.push_back(&target);
             }
             constexpr std::size_t kRowsPerPage = 10;
             if (view.empty()) {
                 c.ui->text(c.ui->user, StringView(c.text.Text("table.filtered_empty",
-                    "No target in the selected categories")));
+                    "No target matches the current filters")));
             }
             // The table is drawn even when no row is left: the titles of the
             // columns open the lists of their values, so they are the way back
@@ -9455,8 +9523,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             {
             const std::size_t pages = std::max<std::size_t>(1,
                 (view.size() + kRowsPerPage - 1) / kRowsPerPage);
-            const auto page = std::min<std::size_t>(c.settings.page, pages - 1);
-            c.settings.page = static_cast<std::uint32_t>(page);
+            const auto page = std::min<std::size_t>(settings.page, pages - 1);
+            settings.page = static_cast<std::uint32_t>(page);
             const std::string pageNumber = std::to_string(page + 1), pageCount = std::to_string(pages);
             const std::string_view pageArgs[]{pageNumber, pageCount};
             c.ui->text(c.ui->user, StringView(c.text.Format("table.page", "Page {0}/{1}", pageArgs)));
@@ -9557,7 +9625,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 std::vector<std::int32_t> kinds;
                 for (const auto& row : model->categories) kinds.push_back(row.id);
                 FilterPopup(c, "filter.kind", c.text.Text("table.kind", "Category"), kinds,
-                    c.settings.categories, [&](std::int32_t value) {
+                    settings.categories, [&](std::int32_t value) {
                         for (const auto& row : model->categories) {
                             if (row.id == value) return row.label;
                         }
@@ -9567,7 +9635,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             {
                 const std::vector<std::int32_t> values{0, 1, 2};
                 FilterPopup(c, "filter.progress", c.text.Text("table.caught_header", "Caught"), values,
-                    c.settings.progress, [&](std::int32_t value) {
+                    settings.progress, [&](std::int32_t value) {
                         switch (value) {
                             case 0: return std::string(c.text.Text("filter.progress_none", "Never caught"));
                             case 1: return std::string(c.text.Text("filter.progress_open", "Still gives experience"));
@@ -9576,10 +9644,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     });
             }
             FilterPopup(c, "filter.state", c.text.Text("table.completion", "Completion"),
-                model->states, c.settings.states,
+                model->states, settings.states,
                 [](const std::string& value) { return value; });
             FilterPopup(c, "filter.source", c.text.Text("table.source", "Source"),
-                model->sources, c.settings.sources,
+                model->sources, settings.sources,
                 [](const std::string& value) { return value; });
             {
                 std::vector<std::int32_t> worlds;
@@ -9587,18 +9655,22 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     if (worldId) worlds.push_back(worldId);
                 }
                 FilterPopup(c, "filter.map", c.text.Text("table.map", "Map"), worlds,
-                    c.settings.maps, [](std::int32_t value) {
+                    settings.maps, [](std::int32_t value) {
                         const auto* name = WorldName(value);
                         return name ? std::string(name) : std::to_string(value);
                     });
             }
             if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("table.previous", "Previous page")), 0, 0, page > 0))
-                c.settings.page = static_cast<std::uint32_t>(page - 1);
+                settings.page = static_cast<std::uint32_t>(page - 1);
             if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("table.next", "Next page")), 0, 0, page + 1 < pages))
-                c.settings.page = static_cast<std::uint32_t>(page + 1);
+                settings.page = static_cast<std::uint32_t>(page + 1);
             }
         }
 
+        settings.keywords = c.keywordBuffer.data();
+        settings.nameFilter = c.nameBuffer.data();
+        if (!previousSettings || settings != *previousSettings)
+            c.options.store(std::make_shared<Settings>(std::move(settings)));
     } catch (...) {}
 }
 
@@ -9764,6 +9836,8 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.command.store(Command::None);
         c.phase_ = Phase::Stopped;
         c.capturingScanKey = false;
+        if (const auto settings = c.options.load())
+            static_cast<void>(c.saves.Queue(Json(*settings).dump()));
         WriteCacheTask(&c, {});
         if (c.aliveScan_) {
             const auto released = c.il2cpp->release_handles(c.il2cpp->user, &c.aliveScan_, 1);
@@ -9803,21 +9877,16 @@ void CABBIRD_CALL Unload(void* raw) noexcept {
 void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        // The keyword buffer is the user's input; the keyword list follows it.
-        const std::string typed = c.keywordBuffer.data();
-        if (typed != c.settings.keywords) {
-            c.settings.keywords = typed;
-            c.keywords_ = SplitKeywords(typed);
+        const auto previousSweep = c.sweep_;
+        const auto previousSweepIndex = c.sweepIndex_;
+        if (c.sweepStopRequested_.exchange(false) &&
+            c.sweep_ != Sweep::Return && c.sweep_ != Sweep::ReturnArrival) {
+            c.sweepStartRequested_.store(false);
+            c.sweepMissingRequested_.store(false);
+            c.sweep_ = Sweep::Idle;
+            c.sweepPoints_.clear();
+            c.sweepGoBack_.store(c.sweepHasOrigin_);
         }
-        // The name search follows its own buffer, and the list is rebuilt when
-        // it changes, so the filter is live while the player types.
-        const auto typedName = c.nameBuffer.data();
-        if (typedName != c.settings.nameFilter) {
-            c.settings.nameFilter = typedName;
-            c.publishRequested.store(true);
-        }
-        // The map is read again from the beginning: everything the walk has
-        // read is forgotten, and the record of it is written empty.
         //
         // It is done here and not in the reading of the game, for that only
         // runs while the map is being read.
@@ -9840,10 +9909,11 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
             }
         }
-        const auto previous = c.options.load();
-        const bool changed = !previous || *previous != c.settings;
+        const auto requestedSettings = c.options.load();
+        const bool changed = requestedSettings && *requestedSettings != c.settings;
         if (changed) {
-            c.options.store(std::make_shared<Settings>(c.settings));
+            c.settings = *requestedSettings;
+            c.keywords_ = SplitKeywords(c.settings.keywords);
             c.publishRequested.store(true);
         }
         if (changed || c.saveRequested.exchange(false))
@@ -9986,27 +10056,28 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         }
         // The sweep is asked for by the window, but it walks the map, so the
         // reading of the game happens in the game's own thread.
-        if (c.sweepStartRequested_.exchange(false) && !c.captureActive_ && !c.captureRequest.load()) {
+        CabbirdUnityPlayerSnapshotV1 sweepOrigin{sizeof(sweepOrigin)};
+        const bool scanPreparing = c.phase_ == Phase::Binding || c.phase_ == Phase::Catalogue ||
+            c.phase_ == Phase::Scanning;
+        if (c.sweepStartRequested_.load() && c.sweep_ == Sweep::Idle && !c.sweepGoBack_.load() &&
+            !scanPreparing && !c.captureActive_ && !c.captureRequest.load() &&
+            c.player && Succeeded(c.player->snapshot(c.player->user, &sweepOrigin)) && sweepOrigin.entity_id != 0) {
+            c.sweepStartRequested_.store(false);
             c.sweepPoints_.clear();
-            c.sweepHasOrigin_ = false;
+            c.sweepFailure.clear();
             c.sweepWorldId_ = c.worldId_;
             // The flag of the walk is of this walk only.
             const auto missing = c.sweepMissingRequested_.exchange(false);
             c.sweepMissing_ = missing;
             c.sweepVisits_.clear();
+            c.sweepGroups_.clear();
+            c.sweepPlaces_.clear();
             // The place the player stands is kept, so the player can be put
             // back when the sweep is over.
-            if (c.player) {
-                CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
-                if (Succeeded(c.player->snapshot(c.player->user, &snapshot))) {
-                    c.sweepOrigin_[0] = snapshot.position[0];
-                    c.sweepOrigin_[1] = snapshot.position[1];
-                    c.sweepOrigin_[2] = snapshot.position[2];
-                    c.sweepHasOrigin_ = true;
-                    c.sweepOriginEntityId_ = snapshot.entity_id;
-                    c.sweepOriginGeneration_ = snapshot.generation;
-                }
-            }
+            std::copy(sweepOrigin.position, sweepOrigin.position + 3, c.sweepOrigin_.begin());
+            c.sweepHasOrigin_ = true;
+            c.sweepOriginEntityId_ = sweepOrigin.entity_id;
+            c.sweepOriginGeneration_ = sweepOrigin.generation;
             // The places the game offers for travelling come first. The game
             // guarantees that they can be reached, and they are spread over
             // the whole map, so walking over them covers the map. The middle
@@ -10046,6 +10117,11 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             // have rolled a group since then.
             c.sweepRolled_.clear();
             c.sweep_ = c.sweepPoints_.empty() ? Sweep::Idle : Sweep::Teleport;
+            if (c.sweepPoints_.empty()) {
+                c.sweepFailure = c.text.Text("sweep.error.no_blocks", "Could not read the map blocks; scan the map again");
+                c.sweepHasOrigin_ = false;
+                Publish(c);
+            }
             if (c.core && c.core->log) {
                 const std::string detail = std::string("RarityScan: the sweep begins with ") +
                     std::to_string(c.sweepPoints_.size()) + " places to walk to" +
@@ -10053,26 +10129,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
             }
         }
-        // The player is put back where the sweep found it.
-        if (c.sweepGoBack_.exchange(false) && c.sweepHasOrigin_ && c.teleport && c.player) {
-            CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-            if (Succeeded(c.player->snapshot(c.player->user, &player)) &&
-                c.sweepOriginEntityId_ != 0 &&
-                player.entity_id == c.sweepOriginEntityId_ &&
-                player.generation == c.sweepOriginGeneration_ && c.worldId_ == c.sweepWorldId_) {
-                CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
-                request.entity_id = player.entity_id;
-                request.position[0] = c.sweepOrigin_[0];
-                request.position[1] = c.sweepOrigin_[1];
-                request.position[2] = c.sweepOrigin_[2];
-                c.teleport->teleport(c.teleport->user, &request);
-            }
-            c.sweepHasOrigin_ = false;
-            if (c.core && c.core->log) {
-                const std::string detail = "RarityScan: the player is put back where the sweep began";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-            }
-        }
+        if (c.sweepGoBack_.exchange(false) && c.sweepHasOrigin_)
+            c.sweep_ = Sweep::Return;
         CabbirdUnityPlayerSnapshotV1 sweepPlayer{sizeof(sweepPlayer)};
         bool sweepPlayerReady = false;
         bool sweepInterrupted = c.sweep_ != Sweep::Idle && c.worldId_ != c.sweepWorldId_;
@@ -10080,31 +10138,35 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             sweepPlayerReady = c.sweepHasOrigin_ && c.sweepOriginEntityId_ != 0 &&
                 c.player && c.player->snapshot &&
                 Succeeded(c.player->snapshot(c.player->user, &sweepPlayer));
-            sweepInterrupted = !sweepPlayerReady ||
-                sweepPlayer.entity_id != c.sweepOriginEntityId_ ||
-                sweepPlayer.generation != c.sweepOriginGeneration_;
+            sweepInterrupted = sweepPlayerReady &&
+                (sweepPlayer.entity_id != c.sweepOriginEntityId_ ||
+                    sweepPlayer.generation != c.sweepOriginGeneration_);
         }
         if (sweepInterrupted) {
             c.sweep_ = Sweep::Idle;
             c.sweepPoints_.clear();
             c.sweepHasOrigin_ = false;
         }
-        if (c.sweep_ != Sweep::Idle) {
+        if (c.sweep_ != Sweep::Idle && sweepPlayerReady) {
             switch (c.sweep_) {
+                case Sweep::Return:
                 case Sweep::Teleport: {
-                    if (c.sweepIndex_ >= c.sweepPoints_.size()) { c.sweep_ = Sweep::Idle; break; }
-                    const auto& point = c.sweepPoints_[c.sweepIndex_];
-                    bool moved = false;
+                    const bool returning = c.sweep_ == Sweep::Return;
+                    if (!returning && c.sweepIndex_ >= c.sweepPoints_.size()) { c.sweep_ = Sweep::Idle; break; }
+                    const auto* destination = returning ? c.sweepOrigin_.data() :
+                        c.sweepPoints_[c.sweepIndex_].position;
+                    CabbirdStatusV1 moved = Status(CABBIRD_STATUS_V1_UNAVAILABLE);
                     if (c.teleport && sweepPlayerReady) {
+                        CabbirdUnityPlayerWriteResultV1 previous{sizeof(previous)};
+                        c.sweepTravelSequence_ = c.teleport->state &&
+                            Succeeded(c.teleport->state(c.teleport->user, &previous))
+                            ? previous.request_sequence : 0;
                         CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
                         request.entity_id = sweepPlayer.entity_id;
-                        request.position[0] = point.position[0];
-                        request.position[1] = point.position[1];
-                        request.position[2] = point.position[2];
-                        moved = Succeeded(c.teleport->teleport(c.teleport->user, &request));
+                        std::copy(destination, destination + 3, request.position);
+                        moved = c.teleport->teleport(c.teleport->user, &request);
                     }
-                    if (moved) {
-                        ++c.sweepPoints_[c.sweepIndex_].visits;
+                    if (Succeeded(moved)) {
                         // The place of the player is told, for the walk only
                         // works if the player really stands there.
                         if (c.core && c.core->log && c.player) {
@@ -10114,53 +10176,90 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                                 std::snprintf(buffer, sizeof(buffer),
                                     "RarityScan: the player is at %.0f, %.0f, %.0f, the place is %.0f, %.0f, %.0f",
                                     snapshot.position[0], snapshot.position[1], snapshot.position[2],
-                                    point.position[0], point.position[1], point.position[2]);
+                                    destination[0], destination[1], destination[2]);
                                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(buffer));
                             }
                         }
-                        // The wait is a poll: the server decides the rarity
-                        // of a group only when the player stands near it, so
-                        // the walk is not over until the groups of this place
-                        // have answered.
-                        // The wait is counted in frames, for the server
-                        // needs a moment to answer, and the wait is checked
-                        // every half second.
-                        c.sweepWait_ = 30;
-                        c.sweepWaited_ = 0;
+                        // Queue acceptance is not arrival; wait for the host's
+                        // later game-tick verdict before reading this block.
+                        c.sweepArrivalDeadline_ = Clock::now() + std::chrono::seconds(15);
                         c.sweepPending_ = 0;
                         c.sweepAliveStable_ = 0;
-                        c.sweepSilentWait_ = 0;
-                        for (const auto group : point.groups) {
+                        if (!returning) for (const auto group : c.sweepPoints_[c.sweepIndex_].groups) {
                             // A group the server has already rolled needs no
                             // waiting: its rarity is known.
                             if (c.wholeMapRolled_[group]) continue;
                             ++c.sweepPending_;
                         }
-                        c.sweep_ = Sweep::Wait;
+                        c.sweep_ = returning ? Sweep::ReturnArrival : Sweep::Arrival;
                         if (c.core && c.core->log) {
                             char buffer[160]{};
                             std::snprintf(buffer, sizeof(buffer),
                                 "RarityScan: sweep to %.0f, %.0f, %.0f (%zu/%zu) coverage %u/%u",
-                                point.position[0], point.position[1], point.position[2],
+                                destination[0], destination[1], destination[2],
                                 c.sweepIndex_ + 1, c.sweepPoints_.size(), c.petKnown_, c.petTotal_);
                             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(buffer));
                         }
-                    } else {
-                        // This area cannot be reached; do not come back to it.
-                        ++c.sweepPoints_[c.sweepIndex_].visits;
-                        ++c.sweepIndex_;
+                    } else if (moved.code != CABBIRD_STATUS_V1_CONFLICT &&
+                        moved.code != CABBIRD_STATUS_V1_NOT_FOUND && moved.code != CABBIRD_STATUS_V1_UNAVAILABLE) {
+                        c.sweepFailure = returning
+                            ? c.text.Text("sweep.error.return", "Could not return to the sweep's starting position")
+                            : c.text.Text("sweep.error.teleport", "Teleport to this block was refused");
+                        if (returning) c.sweepHasOrigin_ = false;
+                        c.sweep_ = Sweep::Idle;
                         if (c.core && c.core->log) {
                             const std::string detail = "RarityScan: sweep teleport failed at " +
-                                std::to_string(point.cellId);
+                                std::to_string(c.sweepIndex_ + 1);
                             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
                         }
                     }
                     break;
                 }
+                case Sweep::ReturnArrival:
+                case Sweep::Arrival: {
+                    const bool returning = c.sweep_ == Sweep::ReturnArrival;
+                    const auto* destination = returning ? c.sweepOrigin_.data() :
+                        c.sweepPoints_[c.sweepIndex_].position;
+                    CabbirdUnityPlayerWriteResultV1 result{sizeof(result)};
+                    const bool hasResult = c.teleport && c.teleport->state &&
+                        Succeeded(c.teleport->state(c.teleport->user, &result));
+                    const bool matching = hasResult && result.request_sequence != c.sweepTravelSequence_ &&
+                        result.entity_id == c.sweepOriginEntityId_ &&
+                        std::abs(result.applied_position[0] - destination[0]) < 0.01 &&
+                        std::abs(result.applied_position[1] - destination[1]) < 0.01 &&
+                        std::abs(result.applied_position[2] - destination[2]) < 0.01;
+                    if (matching && result.result_code == CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_OK) {
+                        if (returning) {
+                            c.sweepHasOrigin_ = false;
+                            c.sweep_ = Sweep::Idle;
+                            if (c.core && c.core->log)
+                                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                                    StringView("RarityScan: the player returned to the sweep's starting position"));
+                            break;
+                        }
+                        ++c.sweepPoints_[c.sweepIndex_].visits;
+                        c.sweepWaitStarted_ = Clock::now();
+                        c.sweepNextRead_ = c.sweepWaitStarted_ + std::chrono::milliseconds(500);
+                        c.sweep_ = Sweep::Wait;
+                    } else if ((matching && (result.result_code == CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_REVERTED ||
+                            result.result_code == CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_REFUSED)) ||
+                        Clock::now() >= c.sweepArrivalDeadline_) {
+                        c.sweepFailure = returning
+                            ? c.text.Text("sweep.error.return", "Could not return to the sweep's starting position")
+                            : c.text.Text("sweep.error.arrival", "Could not reach this block; the sweep stopped");
+                        if (returning) c.sweepHasOrigin_ = false;
+                        c.sweep_ = Sweep::Idle;
+                        if (c.core && c.core->log)
+                            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                                StringView("RarityScan: sweep arrival failed at block " + std::to_string(c.sweepIndex_ + 1)));
+                    }
+                    break;
+                }
                 case Sweep::Wait: {
-                    // The wait is counted in frames, so it lasts the time the
-                    // server needs whatever the scan takes.
-                    if (c.sweepWait_ > 0) { --c.sweepWait_; ++c.sweepWaited_; break; }
+                    // Poll by elapsed time so unlocked FPS cannot shorten loading.
+                    const auto now = Clock::now();
+                    if (now < c.sweepNextRead_) break;
+                    c.sweepNextRead_ = now + std::chrono::milliseconds(500);
                     // The scan of this place tells which of its groups have
                     // answered. A group that has answered has been rolled by
                     // the server, and its rarity is known.
@@ -10185,8 +10284,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     // the walk does not do that.
                     //
                     // The creatures are loaded when the count of them stops
-                    // changing. A tenth of a second without a change means
-                    // they are all there.
+                    // changing across consecutive half-second polls.
                     // The pets are what the walk is for, so the wait is for
                     // them and not for the creatures of every kind.
                     if (c.aliveCatchable_ == c.sweepAliveLast_) {
@@ -10201,7 +10299,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     // area are not there while it runs: the walk would step
                     // over them.
                     const bool loading = c.loading_ || c.aliveTotal_ == 0;
-                    const bool loaded = c.sweepAliveStable_ >= 15 && !loading;
+                    const bool loaded = c.sweepAliveStable_ >= 2 && !loading;
                     // The groups of this place that have not said what they
                     // hold yet. A group without members is a group whose
                     // creatures have not spawned yet, and the place is not
@@ -10216,12 +10314,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     // It is short: the creatures of a group spawn a moment
                     // after the group itself, and a group that never says
                     // what it holds must not hold the whole walk up.
-                    const bool extraWait = silent > 0 && c.sweepSilentWait_ < 180;
-                    if (extraWait) ++c.sweepSilentWait_;
+                    const auto waited = now - c.sweepWaitStarted_;
+                    const bool extraWait = silent > 0 && waited < std::chrono::seconds(3);
                     // Six seconds is the longest the walk waits for one
                     // place. A place that is still loading is waited for
                     // longer, for the groups of it are not there yet.
-                    const bool outOfTime = c.sweepWaited_ >= (loading ? 900u : 360u);
+                    const bool outOfTime = waited >= std::chrono::seconds(loading ? 15 : 6);
+                    c.sweepAdvance_ = (loaded && !extraWait) || outOfTime;
                     if ((loaded && !extraWait) || outOfTime) {
                         if (c.sweepPending_ > 0) ++c.sweepUnanswered_;
                         if (silent) {
@@ -10243,8 +10342,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                         c.sweep_ = Sweep::Scan;
                         break;
                     }
-                    ++c.sweepWaited_;
-                    c.sweepWait_ = 1;
                     c.internalScan_ = true;
                     c.sweepStep_ = true;
                     c.command.store(Command::Scan);
@@ -10252,7 +10349,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     break;
                 }
                 case Sweep::Scan: {
+                    if (c.phase_ == Phase::Unavailable) {
+                        c.sweepFailure = c.text.Text("sweep.error.scan", "The block scan failed; scan again to restart the sweep");
+                        c.sweep_ = Sweep::Idle;
+                        break;
+                    }
                     if (c.phase_ != Phase::Ready) break;
+                    if (!c.sweepAdvance_) { c.sweep_ = Sweep::Wait; break; }
                     ++c.sweepIndex_;
                     // The server never sends every object, so the coverage can
                     // not reach a hundred percent. The sweep is done when a few
@@ -10311,7 +10414,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                         ++c.sweepIndex_;
                     }
                     // The sweep is done when every pet of the map is known.
-                    if (c.petTotal_ && c.petKnown_ >= c.petTotal_) {
+                    if (c.sweepMissing_ && c.petTotal_ && c.petKnown_ >= c.petTotal_) {
                         if (c.core && c.core->log) {
                             char buffer[160]{};
                             std::snprintf(buffer, sizeof(buffer),
@@ -10321,6 +10424,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                         }
                         c.sweep_ = Sweep::Idle;
                         c.sweepPoints_.clear();
+                        c.sweepGoBack_.store(true);
                         break;
                     }
                     if (c.sweepIndex_ >= c.sweepPoints_.size()) c.sweepIndex_ = 0;
@@ -10373,7 +10477,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (working || catalogDue) {
             if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, RuntimeWork, &c))) Fail(c, "runtime callback failed");
         }
-        static_cast<void>(c.options.load());
+        if (c.sweep_ != previousSweep || c.sweepIndex_ != previousSweepIndex) Publish(c);
     } catch (...) {}
 }
 
@@ -10383,6 +10487,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         cabbird::sdk::StringView("cabbird.rarity-scan"), cabbird::sdk::StringView("Rarity Scan"),
-        cabbird::sdk::StringView("Cabbird"), cabbird::sdk::StringView("1.3.0"), Load, Start, Stop, Unload, Update, Draw};
+        cabbird::sdk::StringView("Cabbird"), cabbird::sdk::StringView("1.3.1"), Load, Start, Stop, Unload, Update, Draw};
     return {CABBIRD_STATUS_V1_OK, 0, {nullptr, 0}};
 }

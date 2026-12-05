@@ -1408,7 +1408,7 @@ void Update(void* raw, double) noexcept {
             // when the refresh is on and its time has come.
             if (c.requested.exchange(false)) {
                 c.step = 0;
-            } else if (settings.autoRefresh && c.lastAttempt != 0 &&
+            } else if (settings.autoRefresh &&
                        GetTickCount64() - c.lastAttempt >= settings.refreshSeconds * 1000) {
                 c.step = 0;
             } else {
@@ -1440,7 +1440,8 @@ void UpdateRelease(void* raw) noexcept {
             return;
         }
         if (c.releaseDoRequested.exchange(false)) {
-            c.il2cpp->with_runtime(c.il2cpp->user, ReleaseDoStep, &c);
+            if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, ReleaseDoStep, &c)))
+                ReleaseFailure(c, "HomeInventory: release dispatch unavailable");
             return;
         }
         std::string stage;
@@ -1519,7 +1520,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor))
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {nullptr, 0}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-                   StringView(kId), StringView(kName), StringView("Cabbird"), StringView("1.1.0"),
+                   StringView(kId), StringView(kName), StringView("Cabbird"), StringView("1.1.1"),
                    Load, Start, Stop, Unload, Update, Draw};
     return Success();
 }

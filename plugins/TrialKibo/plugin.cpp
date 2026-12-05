@@ -5,6 +5,7 @@
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/profile.hpp"
 #include "cabbird/sdk/config_save_queue.hpp"
+#include "cabbird/sdk/services/game_lifecycle.h"
 #include <nlohmann/json.hpp>
 #include <array>
 #include "runtime_files.hpp"
@@ -282,6 +283,8 @@ struct Plugin {
     const CabbirdUiServiceV1* ui{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdIl2CppServiceV1* il2cpp{};
+    const CabbirdGameLifecycleServiceV1* lifecycle{};
+    CabbirdGenerationHandleV1 cleanup{};
     CabbirdGenerationHandleV1 window{};
     std::recursive_mutex gate;
     UiState ui_state{};
@@ -304,6 +307,8 @@ struct Plugin {
     std::vector<uint64_t> spawned_guids;
     int catalog_loaded{};
     bool auto_mount_appearance{};
+    bool game_state_touched{};
+    bool local_mount_owned{};
     int auto_mount_retries{};
     double auto_mount_timer{};
     Job auto_mount_job{};
@@ -3294,10 +3299,13 @@ void SyncToLuaPetStore(Context& runtime, uint64_t guid, uint64_t seed_guid, uint
     }
 }
 
-void RemoveFromLuaPetStore(Context& runtime, const std::vector<uint64_t>& guids) {
-    if (guids.empty()) return;
+bool RemoveFromLuaPetStore(Context& runtime, const std::vector<uint64_t>& guids, bool uninstall_guard = false) {
+    if (guids.empty() && !uninstall_guard) return true;
+    const auto log_path = OutDir() + "\\clear_status.txt";
+    g_files.Reset(log_path);
     std::ostringstream lua;
-    lua << "pcall(function()\n"
+    lua << LuaLogPreamble(log_path)
+        << "local ok,err=pcall(function()\n"
         << "  if not L_PetStore or not L_PetStore.data then return end\n"
         << "  local guids={";
     for (size_t i = 0; i < guids.size(); ++i) {
@@ -3351,10 +3359,23 @@ void RemoveFromLuaPetStore(Context& runtime, const std::vector<uint64_t>& guids)
         << "  if L_PetStore.call and L_PetStore.event then\n"
         << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPetBox) end)\n"
         << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPet) end)\n"
-        << "  end\n"
-        << "end)\n";
-    std::string ignored;
-    RunLuaString(runtime, lua.str(), ignored);
+        << "  end\n";
+    if (uninstall_guard) {
+        lua << "  local guard=rawget(_G, \"__trialKiboGuardV1\")\n"
+            << "  if type(guard)==\"table\" then\n"
+            << "    for _,r in ipairs(guard) do\n"
+            << "      if r.target[r.key]==r.wrapper then r.target[r.key]=r.original end\n"
+            << "    end\n"
+            << "    rawset(_G, \"__trialKiboGuardV1\", nil)\n"
+            << "    rawset(_G, \"__trialKiboGuids\", nil)\n"
+            << "  end\n";
+    }
+    lua << "  note(\"CLEARED\")\n"
+        << "end)\n"
+        << "if not ok then note(\"clear-err=\"..tostring(err)) end\n";
+    std::string error;
+    return RunLuaString(runtime, lua.str(), error) &&
+        g_files.Read(log_path).second.find("CLEARED\n") != std::string::npos;
 }
 
 bool DictionaryRemoveU64(Context& runtime, Object* dictionary, uint64_t key) {
@@ -4571,9 +4592,10 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
 
 std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, uint64_t guid, bool* out_started_ride = nullptr,
                                               float* out_rescue_pos = nullptr, float* out_rescue_rot = nullptr,
-                                              bool* out_rescue_valid = nullptr) {
+                                              bool* out_rescue_valid = nullptr, bool* out_dismounted = nullptr) {
     if (out_started_ride != nullptr) *out_started_ride = false;
     if (out_rescue_valid != nullptr) *out_rescue_valid = false;
+    if (out_dismounted != nullptr) *out_dismounted = false;
 
     const std::string log_path = std::string(kOutDir) + "\\mount_status.txt";
     { trial_kibo::FileOutput reset(g_files, log_path, std::ios::trunc); }
@@ -4655,6 +4677,7 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
             note(std::string("TempDispatchLeaveMount=") + (ok ? "y" : "n") + (exc != nullptr ? " " + ManagedText(runtime, exc) : ""));
         }
         note("MOUNT_DONE");
+        if (ok && out_dismounted != nullptr) *out_dismounted = true;
         return {ok ? Tr("trial.text-123", "Dismounted") : Tr("trial.text-124", "Dismount failed. See out\\mount_status.txt")};
     } else {
         // Guard 1: Verify species_id is actually a mount in out\mount_list.txt (non-mounts cause void teleport).
@@ -5332,7 +5355,8 @@ std::vector<std::string> TickOrFillLocalTrialPetSp(Context& runtime, int mode, d
     return {};
 }
 
-std::vector<std::string> RestoreOriginalFormation(Context& runtime) {
+std::vector<std::string> RestoreOriginalFormation(Context& runtime, bool* out_completed = nullptr) {
+    if (out_completed) *out_completed = false;
 
     const std::string log_path = std::string(kOutDir) + "\\restore_status.txt";
     { trial_kibo::FileOutput reset(g_files, log_path, std::ios::trunc | std::ios::binary); }
@@ -5340,7 +5364,7 @@ std::vector<std::string> RestoreOriginalFormation(Context& runtime) {
     lua << LuaLogPreamble(log_path)
         << "local ok,err=pcall(function()\n"
         << "  local bakTbl = rawget(_G, \"__trialKiboBackup\")\n"
-        << "  if type(bakTbl) ~= \"table\" then note(\"no-backup\") return end\n"
+        << "  if type(bakTbl) ~= \"table\" or next(bakTbl)==nil then note(\"no-backup\") return end\n"
         << "  local csWorld = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
         << "  local csPm = csWorld and csWorld.playerMgr or nil\n"
         << "  local csFm = csWorld and csWorld.formationMgr or nil\n"
@@ -5349,27 +5373,32 @@ std::vector<std::string> RestoreOriginalFormation(Context& runtime) {
         << "  if csFm and csFm.GetCurFormationType and csFm.GetFormation then\n"
         << "    pcall(function() curForm = csFm:GetFormation(csFm:GetCurFormationType()) end)\n"
         << "  end\n"
+        << "  assert(mp and mp.heroData and mp.heroData.GetHero, \"hero-data-unavailable\")\n"
+        << "  assert(curForm and curForm.posData and curForm.petData, \"formation-unavailable\")\n"
         << "  local restored = 0\n"
         << "  for hGuid, bak in pairs(bakTbl) do\n"
         << "    local oldPet = bak.petId or 0\n"
         << "    if mp and mp.heroData then\n"
         << "      local h = mp.heroData:GetHero(hGuid)\n"
+        << "      assert(h, \"hero-unavailable \"..tostring(hGuid))\n"
         << "      if h then\n"
         << "        local curTrial = h.petId or 0\n"
-        << "        if curTrial ~= 0 and L_PetStore and L_PetStore.getCsPetData then\n"
+        << "        if curTrial ~= 0 and curTrial ~= oldPet and L_PetStore and L_PetStore.getCsPetData then\n"
         << "          pcall(function() local cp = L_PetStore:getCsPetData(curTrial); if cp then cp.heroId = 0 end end)\n"
         << "          if L_PetStore.data and L_PetStore.data.petList and L_PetStore.data.petList[curTrial] then\n"
         << "            L_PetStore.data.petList[curTrial].hero_id = 0\n"
         << "          end\n"
         << "        end\n"
         << "        h.petId = oldPet\n"
-        << "        restored = restored + 1\n"
+        << "        assert(h.petId == oldPet, \"hero-pet-restore-failed\")\n"
         << "      end\n"
         << "    end\n"
         << "    if curForm and curForm.posData and curForm.petData then\n"
         << "      for i = 0, curForm.posData.Count - 1 do\n"
-        << "        if curForm.posData[i] == hGuid and i < curForm.petData.Count then\n"
-        << "          pcall(function() curForm.petData[i] = oldPet end)\n"
+        << "        if curForm.posData[i] == hGuid then\n"
+        << "          assert(i < curForm.petData.Count, \"formation-pet-slot-unavailable\")\n"
+        << "          curForm.petData[i] = oldPet\n"
+        << "          assert(curForm.petData[i] == oldPet, \"formation-pet-restore-failed\")\n"
         << "        end\n"
         << "      end\n"
         << "    end\n"
@@ -5386,6 +5415,8 @@ std::vector<std::string> RestoreOriginalFormation(Context& runtime) {
         << "    if adapter and adapter.RecreateFormationEntity then\n"
         << "      pcall(function() adapter:RecreateFormationEntity(hGuid, oldPet, nil) end)\n"
         << "    end\n"
+        << "    bakTbl[hGuid] = nil\n"
+        << "    restored = restored + 1\n"
         << "  end\n"
         << "  rawset(_G, \"__trialKiboBackup\", nil)\n"
         << "  local adapter = csPm and csPm.myPlayerUnitAdapter or nil\n"
@@ -5393,6 +5424,7 @@ std::vector<std::string> RestoreOriginalFormation(Context& runtime) {
         << "  if csFm and csFm.RefreshMyPlayerFormationData then pcall(function() csFm:RefreshMyPlayerFormationData() end) end\n"
         << "  if csFm and csFm.TempDispatchSwitchToFormation then pcall(function() csFm:TempDispatchSwitchToFormation() end) end\n"
         << "  note(\"restored=\"..tostring(restored))\n"
+        << "  note(\"RESTORED\")\n"
         << "end)\n"
         << "if not ok then note(\"restore-err=\"..tostring(err)) end\n"
         << "if f then f:close() end\n";
@@ -5400,8 +5432,13 @@ std::vector<std::string> RestoreOriginalFormation(Context& runtime) {
     if (!RunLuaString(runtime, lua.str(), lerr)) return {Tr("trial.text-140", "Formation restore failed: ") + lerr};
     trial_kibo::FileInput fin(g_files, log_path);
     std::string content((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
-    if (content.find("no-backup") != std::string::npos)
+    if (content.find("no-backup\n") != std::string::npos) {
+        if (out_completed) *out_completed = true;
         return {Tr("trial.text-141", "No original formation has been saved")};
+    }
+    if (content.find("\nRESTORED\n") == std::string::npos)
+        return {Tr("status.restore-failed", "Formation restore failed. Original backups and trial kibo were retained. See out\\restore_status.txt")};
+    if (out_completed) *out_completed = true;
     return {Tr("trial.text-142", "Original formation restored; trial kibo retained in the cottage. See out\\restore_status.txt")};
 }
 
@@ -5507,12 +5544,12 @@ std::vector<std::string> SpawnViaLua(Context& runtime, const Job& job, std::vect
         << "  local genes=" << gbuf.str() << "\n"
         << "  if not writeGenes then genes={} end\n"
         << "  local baseGuid=(seed.guid & 0xFF000000FFFFFFFF) | ((cfg & 0xFFFFFF) << 32)\n"
-        << "  local guid=baseGuid\n"
+        << "  local guid=nil\n"
         << "  for salt=0,255 do\n"
         << "    local cand=baseGuid ~ salt\n"
         << "    if petList[cand]==nil then guid=cand break end\n"
         << "  end\n"
-        << "  note(\"guid=\"..tostring(guid)..\" cfg=\"..cfg..\" lv=\"..lv..\" feat=\"..feat..\" spec=\"..spec)\n"
+        << "  if not guid then note(\"FAIL guid-exhausted\") return end\n"
         << "  -- Flexible placement: preferred box/slot -> auto free slot (last box backwards) -> recycle oldest trial slot if full\n"
         << "  local box1, slot1 = nil, nil\n"
         << "  local boxes = L_PetStore.data.petBoxList\n"
@@ -5654,8 +5691,10 @@ std::vector<std::string> SpawnViaLua(Context& runtime, const Job& job, std::vect
         << "  local tg = rawget(_G, \"__trialKiboGuids\")\n"
         << "  if type(tg)~=\"table\" then tg = {}; rawset(_G, \"__trialKiboGuids\", tg) end\n"
         << "  tg[guid] = true\n"
+        << "  note(\"guid=\"..tostring(guid)..\" cfg=\"..cfg..\" lv=\"..lv..\" feat=\"..feat..\" spec=\"..spec)\n"
         << "  if not rawget(_G, \"__trialKiboGuardV1\") then\n"
-        << "    rawset(_G, \"__trialKiboGuardV1\", true)\n"
+        << "    local guard={}\n"
+        << "    rawset(_G, \"__trialKiboGuardV1\", guard)\n"
         << "    local function hasTrialGuid(val, depth)\n"
         << "      if depth > 3 or val == nil then return false end\n"
         << "      local t = type(val)\n"
@@ -5689,6 +5728,7 @@ std::vector<std::string> SpawnViaLua(Context& runtime, const Job& job, std::vect
         << "              end\n"
         << "              return orig(self, ...)\n"
         << "            end\n"
+        << "            guard[#guard+1]={target=tbl,key=k,original=orig,wrapper=tbl[k]}\n"
         << "            n = n + 1\n"
         << "          end\n"
         << "        end\n"
@@ -5724,7 +5764,18 @@ std::vector<std::string> SpawnViaLua(Context& runtime, const Job& job, std::vect
         SpawnNote("lua-dostring-fail=" + lua_err);
         return {Tr("trial.text-148", "Lua spawn failed: ") + lua_err};
     }
-    if (const uint64_t g = ReadLoggedGuid(); g != 0) {
+    const uint64_t g = ReadLoggedGuid();
+    const auto spawn_log = g_files.Read(OutDir() + "\\spawn_status.txt").second;
+    if (g == 0 || spawn_log.find("\nDONE\n") == std::string::npos) {
+        // A Lua pcall can return normally without completing placement.
+        if (g != 0) spawned_guids.push_back(g);
+        if (spawn_log.find("FAIL bag-full-all-real") != std::string::npos)
+            return {Tr("status.spawn-full", "The cottage is full of owned kibo. Free a slot before generating a trial kibo")};
+        if (spawn_log.find("FAIL guid-exhausted") != std::string::npos)
+            return {Tr("status.spawn-guid-exhausted", "No free trial GUID is available. Clear trial kibo before generating more")};
+        return {Tr("status.spawn-failed", "Trial kibo generation failed. See out\\spawn_status.txt")};
+    }
+    {
         spawned_guids.push_back(g);
         if (species_id > 0) {
             const uint32_t use_lv = job.level > 0 ? job.level : 10U;
@@ -5931,6 +5982,70 @@ f:close()
     return {Tr("trial.text-158", "Lua and owned kibo diagnostics saved to out\\lua_probe.txt")};
 }
 
+bool ClearTrialPets(Context& runtime, Plugin& plugin, bool uninstall_guard) {
+    if (plugin.local_mount_owned) {
+        auto* play = runtime.FindClassAnyImage("Azur.Gameplay.Core.Play", "AzurPlay");
+        auto* plays = StaticObject(runtime, play, "m_AzurPlaysDict");
+        Object* mount = DictionaryValueByClass(runtime, plays, "MountManager");
+        if (!PlausibleObject(mount)) {
+            auto* world = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
+            mount = StaticObject(runtime, world, "<mountMgr>k__BackingField");
+        }
+        if (!PlausibleObject(mount)) return false;
+        auto* klass = runtime.Functions().il2cpp_object_get_class(mount);
+        const auto* leave = runtime.FindMethod(klass, "LeaveLocalMount", 2);
+        bool immediate = true;
+        void* args[]{nullptr, &immediate};
+        Object* exception{};
+        if (!leave || !InvokeDone(runtime, leave, mount, args, &exception)) return false;
+        plugin.local_mount_owned = false;
+    }
+    bool restored = false;
+    RestoreOriginalFormation(runtime, &restored);
+    if (!restored) return false;
+    if (!RemoveFromLuaPetStore(runtime, plugin.spawned_guids, uninstall_guard)) return false;
+    std::string error;
+    if (!plugin.spawned_guids.empty()) {
+        auto* store = PetStore(runtime, error);
+        Object* dictionary{};
+        trial_kibo::FileOutput log(g_files, OutDir() + "\\clear_status.txt", std::ios::app);
+        if (!PlausibleObject(store) || !ReadObject(runtime, store, "petDic", dictionary) || !PlausibleObject(dictionary)) {
+            log << "FAIL native-pet-store-unavailable\n";
+            return false;
+        }
+        for (const auto guid : plugin.spawned_guids)
+            if (!DictionaryRemoveU64(runtime, dictionary, guid)) {
+                log << "FAIL native-remove guid=" << guid << '\n';
+                return false;
+            }
+    }
+    plugin.spawned_guids.clear();
+    plugin.auto_mount_appearance = false;
+    plugin.mount_void_rescue = false;
+    if (uninstall_guard) plugin.game_state_touched = false;
+    return true;
+}
+
+CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+    try {
+        if (!api || api->struct_size < sizeof(*api) || api->api_version != 1)
+            return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
+        Context runtime(*api);
+        return ClearTrialPets(runtime, *static_cast<Plugin*>(raw), true) ? Ok() : Fail(CABBIRD_STATUS_V1_FAILED);
+    } catch (...) { return Fail(CABBIRD_STATUS_V1_FAILED); }
+}
+
+CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
+    try {
+        auto& plugin = *static_cast<Plugin*>(raw);
+        plugin.pending = {};
+        plugin.auto_mount_appearance = false;
+        plugin.mount_void_rescue = false;
+        if (!plugin.game_state_touched && plugin.spawned_guids.empty() && !plugin.local_mount_owned) return Ok();
+        return plugin.il2cpp->with_runtime(plugin.il2cpp->user, CleanupRuntime, &plugin);
+    } catch (...) { return Fail(CABBIRD_STATUS_V1_FAILED); }
+}
+
 CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
     struct ExportAfter { ~ExportAfter() { g_files.ScheduleFlush(); } } export_after;
     try {
@@ -5942,6 +6057,8 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
             job = plugin.pending;
             plugin.pending.kind = 0;
+            if (job.kind == 2 || job.kind == 5 || job.kind == 6 || job.kind == 7)
+                plugin.game_state_touched = true;
         }
         if (job.kind == 1) {
             SetLines(plugin, Dump(runtime));
@@ -5954,17 +6071,10 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
                 if (const uint64_t logged = ReadLoggedGuid(); logged != 0) plugin.spawned_guids.push_back(logged);
             }
             const size_t n = plugin.spawned_guids.size();
-            RemoveFromLuaPetStore(runtime, plugin.spawned_guids);
-            // Also remove from C# petDic (never touched ownPetDic) and refresh formation if needed.
-            std::string err;
-            if (auto* store = PetStore(runtime, err); PlausibleObject(store)) {
-                Object* all_dict = nullptr;
-                ReadObject(runtime, store, "petDic", all_dict);
-                if (PlausibleObject(all_dict)) {
-                    for (uint64_t g : plugin.spawned_guids) DictionaryRemoveU64(runtime, all_dict, g);
-                }
+            if (!ClearTrialPets(runtime, plugin, false)) {
+                SetLines(plugin, {Tr("status.clear-failed", "Trial kibo cleanup failed. See out\\clear_status.txt and out\\restore_status.txt")});
+                return Ok();
             }
-            plugin.spawned_guids.clear();
             SetLines(plugin, {LocalizedStatus("status.formation-cleared", "Cleared {0} trial kibo and restored the original kibo", {std::to_string(n)})});
         } else if (job.kind == 4) {
             SetLines(plugin, ProbeLuaAndPet(runtime));
@@ -5974,12 +6084,15 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
         } else if (job.kind == 6) {
             const uint64_t target_guid = plugin.spawned_guids.empty() ? 0 : plugin.spawned_guids.back();
             bool started_ride = false;
+            bool dismounted = false;
             bool rescue_valid = false;
             float rescue_pos[3]{};
             float rescue_rot[4]{0.f, 0.f, 0.f, 1.f};
             SetLines(plugin, MountTrialPetLocally(runtime, job, target_guid, &started_ride, rescue_pos, rescue_rot,
-                                                  &rescue_valid));
+                                                  &rescue_valid, &dismounted));
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
+            if (started_ride) plugin.local_mount_owned = true;
+            else if (dismounted) plugin.local_mount_owned = false;
             if (started_ride) {
                 if (rescue_valid) {
                     plugin.mount_rescue_valid = true;
@@ -6054,7 +6167,7 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
                         bool imm = true;
                         void* largs[]{nullptr, &imm};
                         Object* exc = nullptr;
-                        InvokeDone(runtime, leave_fn, mm, largs, &exc);
+                        if (InvokeDone(runtime, leave_fn, mm, largs, &exc)) plugin.local_mount_owned = false;
                     }
                 }
                 SetLines(plugin, {Tr("trial.text-162", "Mount has no entity (mid=0); dismounted to recover the character. See out\\mount_status.txt")});
@@ -6073,6 +6186,8 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
         return Fail(CABBIRD_STATUS_V1_FAILED);
     }
 }
+
+void Queue(Plugin& plugin, int kind, bool from_picker, uint32_t equip_slot);
 
 void CABBIRD_CALL Update(void* raw, double dt) noexcept {
     try {
@@ -6095,30 +6210,7 @@ void CABBIRD_CALL Update(void* raw, double dt) noexcept {
                             const bool edge = down && !plugin.hk_prev[i];
                             plugin.hk_prev[i] = down;
                             if (edge && plugin.pending.kind == 0) {
-                                auto& form = plugin.ui_state;
-                                Job hk{};
-                                hk.kind = kKinds[i];
-                                hk.level = (form.level >= 1 && form.level <= 90) ? form.level : 10U;
-                                hk.favor_lv = (form.favor_lv >= 1 && form.favor_lv <= 10) ? form.favor_lv : 1U;
-                                hk.star_soul_stage = (form.star_soul_stage >= 1 && form.star_soul_stage <= 6) ? form.star_soul_stage : 1U;
-                                hk.star_soul_node = (form.star_soul_node >= 1 && form.star_soul_node <= StarSoulMaxNode(hk.star_soul_stage)) ? form.star_soul_node : 1U;
-                                hk.wear_skin_id = form.wear_skin_id;
-                                for (int t = 0; t < 3; ++t) hk.talent_ids[t] = form.talent_ids[t];
-                                hk.star_color_id = form.star_color_id;
-                                for (int d = 0; d < 6; ++d) hk.dim_lv[d] = form.dim_lv[d];
-                                hk.write_feature = form.write_feature;
-                                hk.write_genes = form.write_genes;
-                                hk.write_special = form.write_special;
-                                hk.flash = form.flash;
-                                hk.color = form.color;
-                                hk.colorful = form.colorful;
-                                hk.special = EncodeSpecial(hk.color, hk.flash, hk.colorful);
-                                if (form.species_id > 0) CopyText(hk.species, sizeof(hk.species), std::to_string(form.species_id));
-                                else std::memcpy(hk.species, form.species, sizeof(hk.species));
-                                std::memcpy(hk.feature, form.feature, sizeof(hk.feature));
-                                std::memcpy(hk.genes, form.genes, sizeof(hk.genes));
-                                std::memcpy(hk.custom_name, form.custom_name, sizeof(hk.custom_name));
-                                plugin.pending = hk;
+                                Queue(plugin, kKinds[i], true, 0);
                             }
                         }
                     } else {
@@ -6956,10 +7048,13 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         plugin->ui = services.Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID).get();
         plugin->windows = services.Query<CabbirdWindowServiceV1>(CABBIRD_WINDOW_SERVICE_V1_ID).get();
         plugin->il2cpp = services.Query<CabbirdIl2CppServiceV1>(CABBIRD_IL2CPP_SERVICE_V1_ID).get();
+        plugin->lifecycle = services.Query<CabbirdGameLifecycleServiceV1>(CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
         if (plugin->ui == nullptr || plugin->ui->text == nullptr || plugin->ui->button == nullptr || plugin->ui->separator == nullptr ||
             plugin->windows == nullptr || plugin->windows->register_window == nullptr || plugin->windows->begin == nullptr ||
             plugin->windows->end == nullptr || plugin->windows->state == nullptr ||
-            plugin->il2cpp == nullptr || plugin->il2cpp->with_runtime == nullptr)
+            plugin->il2cpp == nullptr || plugin->il2cpp->with_runtime == nullptr ||
+            !plugin->lifecycle || plugin->lifecycle->struct_size < sizeof(*plugin->lifecycle) ||
+            !plugin->lifecycle->register_stop_cleanup || !plugin->lifecycle->unregister_stop_cleanup)
             return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
         plugin->config = services.Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
         plugin->core = services.Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID).get();
@@ -6988,6 +7083,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
 CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
     try {
         auto& plugin = *static_cast<Plugin*>(raw);
+        const auto cleanup = plugin.lifecycle->register_stop_cleanup(plugin.lifecycle->user, Cleanup, &plugin, &plugin.cleanup);
+        if (!Succeeded(cleanup)) return cleanup;
         CabbirdWindowSpecV1 spec{};
         spec.struct_size = sizeof(spec);
         spec.id = StringView("trial-kibo");
@@ -7009,6 +7106,11 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, uint32_t) noexcept {
     try {
         auto& plugin = *static_cast<Plugin*>(raw);
+        if (plugin.cleanup.id != 0) {
+            const auto status = plugin.lifecycle->unregister_stop_cleanup(plugin.lifecycle->user, plugin.cleanup);
+            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
+            plugin.cleanup = {};
+        }
         SaveSettings(plugin);
         const bool saved = plugin.save.Flush();
         const bool exported = g_files.Flush();
@@ -7033,7 +7135,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Fail(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {
         sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("cabbird.trial-kibo"), StringView("Trial Kibo"), StringView("W//Z"), StringView("1.0.0"),
+        StringView("cabbird.trial-kibo"), StringView("Trial Kibo"), StringView("W//Z"), StringView("1.0.1"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
