@@ -82,7 +82,20 @@ public:
                 bool matches = true;
                 for (std::uint32_t i{}; i < types.size(); ++i)
                     if (r.TypeName(api.il2cpp_method_get_param(method, i)) != types[i]) { matches = false; break; }
-                if (matches) { Require(!found, std::string(name) + " method is ambiguous"); found = method; }
+                if (matches) {
+                    Require(!found, std::string(name) + " method is ambiguous");
+                    found = method;
+                    // IL2CPP invokes struct-declared instance methods on payload
+                    // storage. Inherited Object methods still receive the box.
+                    if (!isStatic) {
+                        for (auto* parent = owner; parent; parent = api.il2cpp_class_get_parent(parent)) {
+                            if (r.TypeName(api.il2cpp_class_get_type(parent)) == "System.ValueType") {
+                                value_receivers_[method] = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
         Require(found != nullptr, std::string(name) + " method shape unavailable");
@@ -103,7 +116,12 @@ public:
     }
     Object* Invoke(const Runtime& r, const Method* method, Object* object = nullptr, void** args = nullptr) {
         Object* result{};
-        Require(r.Invoke(method, object, args, &result), "Native managed invocation failed");
+        auto* receiver = object;
+        if (object && value_receivers_.contains(method)) {
+            receiver = static_cast<Object*>(r.Functions().il2cpp_object_unbox(object));
+            Require(receiver != nullptr, "Value receiver storage unavailable");
+        }
+        Require(r.Invoke(method, receiver, args, &result), "Native managed invocation failed");
         return result;
     }
     template<class T> T Unbox(const Runtime& r, Object* boxed, const char* expected) {
@@ -170,14 +188,9 @@ public:
         auto* enumClass = r.Functions().il2cpp_object_get_class(enumerator.get());
         const auto* move = Resolve(r, enumClass, "MoveNext", "System.Boolean");
         const auto* current = Resolve(r, enumClass, "get_Current", element);
-        const auto* parent = r.Functions().il2cpp_class_get_parent(enumClass);
-        const bool valueType = parent && r.TypeName(r.Functions().il2cpp_class_get_type(const_cast<Class*>(parent))) == "System.ValueType";
-        const auto receiver = [&]() {
-            return valueType ? reinterpret_cast<Object*>(r.Functions().il2cpp_object_unbox(enumerator.get())) : enumerator.get();
-        };
-        while (Unbox<bool>(r, Invoke(r, move, receiver()), "System.Boolean")) {
+        while (Unbox<bool>(r, Invoke(r, move, enumerator.get()), "System.Boolean")) {
             Require(result.size() < 4096, "Managed enumeration is out of bounds");
-            result.emplace_back(r, Invoke(r, current, receiver()));
+            result.emplace_back(r, Invoke(r, current, enumerator.get()));
         }
         return result;
     }
@@ -185,6 +198,7 @@ private:
     std::map<std::string, Class*> classes_;
     using Key = std::tuple<Class*, std::string, std::string, std::vector<std::string>, bool>;
     std::map<Key, const Method*> methods_;
+    std::map<const Method*, bool> value_receivers_;
 };
 
 struct Vec3 { float x{}, y{}, z{}; };
@@ -344,7 +358,14 @@ private:
             "get_ControllingEntity", kEntityHandle, {}, true);
         Root entity(r, m.Invoke(r, control));
         Require(entity.get() && m.Name(r, entity.get()) == kEntityHandle, "Controlling entity handle unavailable");
-        auto* value = r.Functions().il2cpp_object_unbox(entity.get());
+        auto* value = entity.get();
+        for (auto* kind = r.Functions().il2cpp_object_get_class(entity.get()); kind;
+             kind = r.Functions().il2cpp_class_get_parent(kind)) {
+            if (r.TypeName(r.Functions().il2cpp_class_get_type(kind)) == "System.ValueType") {
+                value = static_cast<Object*>(r.Functions().il2cpp_object_unbox(entity.get()));
+                break;
+            }
+        }
         Require(value != nullptr, "Controlling entity handle storage unavailable");
         const auto* battle = m.Resolve(r, m.Find(r, "Lens.Gameplay.Modules.BigWorld.BattleManager"),
             "IsInBattle", "System.Boolean", {kEntityHandle}, true);

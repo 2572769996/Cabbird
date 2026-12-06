@@ -1726,6 +1726,7 @@ struct PluginServiceContext {
     CabbirdSignatureServiceV2 signature_v2{};
     CabbirdSignatureServiceV3 signature_v3{};
     CabbirdHookServiceV1 hook{};
+    CabbirdUnityMethodHookServiceV1 method_hook{};
     CabbirdPatchServiceV1 patch{};
     const CabbirdUiServiceV1* ui{};
     cabbird::UiResourceRegistry* ui_resources{};
@@ -3061,6 +3062,28 @@ CabbirdStatusV1 CABBIRD_CALL CreateHookV1(
     });
 }
 
+CabbirdStatusV1 CABBIRD_CALL CreateUnityMethodHookV1(
+    void* user, const CabbirdUnityMethodHookRequestV1* request, CabbirdUnityMethodHookInfoV1* info) {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        return context.platform->CreateUnityMethodHook(ScopedPlatformOwner(context), request, info);
+    });
+}
+CabbirdStatusV1 CABBIRD_CALL RefreshUnityMethodHookV1(void* user, CabbirdGenerationHandleV1 handle) {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        return context.platform->RefreshUnityMethodHook(ScopedPlatformOwner(context), handle);
+    });
+}
+
+CabbirdStatusV1 CABBIRD_CALL WithUnityMethodHookRuntimeV1(
+    void* user, CabbirdGenerationHandleV1 lease, CabbirdIl2CppCallbackV2 callback, void* callback_user) {
+    auto* context = static_cast<PluginServiceContext*>(user);
+    if (!ValidServiceContext(context) || context->platform == nullptr)
+        return StatusV1(CABBIRD_STATUS_V1_INVALID_ARGUMENT, "plugin service context is invalid");
+    // The supplied lease already retains this generation through Freeze/drain.
+    try { return context->platform->WithUnityMethodHookRuntime(ScopedPlatformOwner(*context), lease, callback, callback_user); }
+    catch (...) { return StatusV1(CABBIRD_STATUS_V1_FAILED, "exception in method hook runtime callback"); }
+}
+
 CabbirdStatusV1 CABBIRD_CALL ReleaseHookV1(
     void* user, CabbirdGenerationHandleV1 handle) {
     return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
@@ -3602,7 +3625,7 @@ CabbirdStatusV1 CABBIRD_CALL WasPressedV1(
     return InvokeUiResourceService(user, [&](PluginServiceContext& context) {
         if (context.input == nullptr) return StatusV1(CABBIRD_STATUS_V1_UNAVAILABLE, "input is not ready");
         *pressed = context.input->WasPressed(
-            cabbird::InputControl::ForKey(static_cast<cabbird::InputKey>(virtual_key))) ? 1 : 0;
+            cabbird::InputControlForVirtualKey(static_cast<std::uint16_t>(virtual_key))) ? 1 : 0;
         return StatusV1(CABBIRD_STATUS_V1_OK);
     });
 }
@@ -3630,7 +3653,7 @@ CabbirdStatusV1 CABBIRD_CALL RegisterHotkeyV1(
         if (context.input == nullptr) return StatusV1(CABBIRD_STATUS_V1_UNAVAILABLE, "input is not ready");
         cabbird::HotkeySpec request;
         request.id = std::string(ServiceString(spec->id));
-        request.trigger = cabbird::InputControl::ForKey(static_cast<cabbird::InputKey>(spec->virtual_key));
+        request.trigger = cabbird::InputControlForVirtualKey(static_cast<std::uint16_t>(spec->virtual_key));
         request.modifiers = spec->modifiers;
         request.exact_modifiers = (spec->flags & CABBIRD_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS) == 0;
         request.capture_policy = (spec->flags & CABBIRD_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED) != 0
@@ -4122,6 +4145,10 @@ CabbirdStatusV1 CABBIRD_CALL QueryServiceV1(
     if (id == CABBIRD_SIGNATURE_SERVICE_V1_ID &&
         minimum_version <= context->signature.service_version) {
         *service = &context->signature;
+        return StatusV1(CABBIRD_STATUS_V1_OK);
+    }
+    if (id == CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID && minimum_version <= context->method_hook.service_version) {
+        *service = &context->method_hook;
         return StatusV1(CABBIRD_STATUS_V1_OK);
     }
     if (id == CABBIRD_HOOK_SERVICE_V1_ID &&
@@ -4910,6 +4937,10 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
         sizeof(CabbirdHookServiceV1), CABBIRD_HOOK_SERVICE_V1_VERSION,
         &plugin.service_context,
         CreateHookV1, ReleaseHookV1, BeginHookCallbackV1, EndHookCallbackV1};
+    plugin.service_context.method_hook = {
+        sizeof(CabbirdUnityMethodHookServiceV1), CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_VERSION,
+        &plugin.service_context, CreateUnityMethodHookV1, RefreshUnityMethodHookV1,
+        ReleaseHookV1, BeginHookCallbackV1, EndHookCallbackV1, WithUnityMethodHookRuntimeV1};
     plugin.service_context.patch = {
         sizeof(CabbirdPatchServiceV1), CABBIRD_PATCH_SERVICE_V1_VERSION,
         &plugin.service_context, ApplyPatchV1, ReleasePatchV1};
@@ -6330,15 +6361,17 @@ void PluginManager::ApplyQueuedEnablementReload() {
             (reconciled ? "succeeded" : "failed"));
 }
 
-void PluginManager::Draw(void* imgui_context) {
+void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_only) {
     g_draw_calls.fetch_add(1, std::memory_order_relaxed);
     const ScopedLogThreadDomain log_domain(cabbird::LogThreadDomain::Render);
     for (const auto& plugin : plugins_) {
         ReconcileWindowVisibility(*plugin);
-        const bool overlay_only = !plugin->view.visible;
+        if (persistent_overlays_only &&
+            !plugin->service_context.capabilities.HasCapability("ui-overlay-persistent")) continue;
+        const bool overlay_only = persistent_overlays_only || !plugin->view.visible;
         const bool draw_hidden_overlay = overlay_only &&
             plugin->service_context.capabilities.HasCapability("ui-overlay");
-        if (plugin->faulted || (!plugin->view.visible && !draw_hidden_overlay)) continue;
+        if (plugin->faulted || (overlay_only && !draw_hidden_overlay)) continue;
         auto callback = plugin->scope != nullptr
             ? plugin->scope->AcquireCallback(plugin->view.generation)
             : cabbird::PluginScope::CallbackLease{};
@@ -6941,6 +6974,8 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
                     plugin.service_context.notifications.service_version, true},
                 ServiceCandidate{CABBIRD_SIGNATURE_SERVICE_V1_ID,
                     plugin.service_context.signature_v3.service_version, true},
+                ServiceCandidate{CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID,
+                    plugin.service_context.method_hook.service_version, true},
                 ServiceCandidate{CABBIRD_HOOK_SERVICE_V1_ID,
                     plugin.service_context.hook.service_version, true},
                 ServiceCandidate{CABBIRD_PATCH_SERVICE_V1_ID,

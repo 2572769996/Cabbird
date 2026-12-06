@@ -221,7 +221,7 @@ public:
     [[nodiscard]] std::unordered_set<std::string> FavoritePlugins() const;
     // Must be called only from the validated game-thread anchor.
     void GameUpdate(double delta_seconds);
-    void Draw(void* imgui_context);
+    void Draw(void* imgui_context, bool persistent_overlays_only = false);
     void SetImGuiContext(void* imgui_context) noexcept;
     void SetUiService(const CabbirdUiServiceV1* service);
     // Must be set before LoadAll; locale and plugin catalogs are frozen per generation.

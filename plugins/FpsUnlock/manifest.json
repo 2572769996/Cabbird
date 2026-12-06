@@ -52,6 +52,10 @@
       "id": "cabbird.core",
       "minVersion": 1,
       "optional": true
+    },
+    {
+      "id": "cabbird.input",
+      "minVersion": 1
     }
   ],
   "capabilities": [
@@ -59,6 +63,7 @@
     "configuration",
     "scheduler",
     "ui-window",
-    "unity-il2cpp"
+    "unity-il2cpp",
+    "input"
   ]
 }

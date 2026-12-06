@@ -2,13 +2,27 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
+    "hotkeys.unavailable": "请选择其他快捷键",
     "window.title": "无敌模式",
-    "plugin.description": "通过宿主插件开关，为当前操控的英雄启用游戏原生无敌元素",
+    "plugin.description": "为当前操控的英雄启用游戏原生无敌元素",
     "log.apply": "无敌模式：无法应用游戏原生无敌元素",
     "log.restore": "无敌模式：无法移除本插件添加的无敌元素",
     "log.binding": "无敌模式：游戏元数据或原生入口与兼容资料不匹配",
     "log.profile": "无敌模式：兼容资料不可用",
     "log.entry": "无敌模式：{0} 方法入口与兼容资料不匹配（RVA {1}）",
-    "log.detail": "无敌模式：阶段 {0}；请求配置 {1}；实际配置 {2}；类型 {3}；唯一编号 {4}"
+    "log.detail": "无敌模式：阶段 {0}；请求配置 {1}；实际配置 {2}；类型 {3}；唯一编号 {4}",
+    "hotkeys.title": "快捷键",
+    "hotkeys.listening": "按下按键",
+    "hotkeys.clear": "清除",
+    "hotkeys.control": "Ctrl",
+    "hotkeys.shift": "Shift",
+    "hotkeys.alt": "Alt",
+    "hotkeys.super": "Win",
+    "hotkeys.hold": "按住",
+    "hotkeys.unbound": "未绑定",
+    "hotkeys.key-code": "按键 {0}",
+    "hotkeys.mouse": "鼠标 {0}",
+    "settings.enabled": "启用无敌",
+    "log.save": "无敌模式设置保存失败"
   }
 }

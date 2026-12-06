@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "hotkeys.unavailable": "請選擇其他快捷鍵",
+    "window.title": "無敵模式",
+    "plugin.description": "為目前操控的英雄啟用遊戲原生無敵元素",
+    "log.apply": "無敵模式：無法應用遊戲原生無敵元素",
+    "log.restore": "無敵模式：無法移除本插件新增的無敵元素",
+    "log.binding": "無敵模式：遊戲後設資料或原生入口與相容資料不匹配",
+    "log.profile": "無敵模式：相容資料不可用",
+    "log.entry": "無敵模式：{0} 方法入口與相容資料不匹配（RVA {1}）",
+    "log.detail": "無敵模式：階段 {0}；請求配置 {1}；實際配置 {2}；型別 {3}；唯一編號 {4}",
+    "hotkeys.title": "快捷鍵",
+    "hotkeys.listening": "按下按鍵",
+    "hotkeys.clear": "清除",
+    "hotkeys.control": "Ctrl",
+    "hotkeys.shift": "Shift",
+    "hotkeys.alt": "Alt",
+    "hotkeys.super": "Win",
+    "hotkeys.hold": "按住",
+    "hotkeys.unbound": "未綁定",
+    "hotkeys.key-code": "按鍵 {0}",
+    "hotkeys.mouse": "滑鼠 {0}",
+    "settings.enabled": "啟用無敵",
+    "log.save": "無敵模式設定儲存失敗"
+  }
+}

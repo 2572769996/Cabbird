@@ -224,6 +224,7 @@ void ReconcileAsyncInput(EmbeddedState& state, EmbeddedInputMailbox& mailbox) no
     // game window owns the foreground.
     const bool foreground =
         state.window != nullptr && GetForegroundWindow() == state.window;
+    mailbox.frame.window_focused = foreground;
     if (!foreground) {
         mailbox.frame.keys.fill(false);
         mailbox.frame.mouse_buttons.fill(false);

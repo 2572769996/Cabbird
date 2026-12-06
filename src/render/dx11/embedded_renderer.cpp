@@ -774,7 +774,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
             phase_started = phase_completed;
         }
         if (!cabbird::HostUiPluginDrawSuppressed()) {
-            state->plugins->Draw(ImGui::GetCurrentContext());
+            state->plugins->Draw(ImGui::GetCurrentContext(), cabbird::HostUiAllHidden());
         }
         if (sampled) {
             const auto phase_completed = std::chrono::steady_clock::now();

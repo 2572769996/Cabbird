@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "hotkeys.unavailable": "請選擇其他快捷鍵",
+    "plugin.description": "解鎖 Unity 幀率：啟用時設定 Application.targetFrameRate 並關閉 QualitySettings.vSyncCount，目標幀率與開關狀態重啟後保留",
+    "window.title": "幀率解鎖",
+    "settings.enabled": "解鎖幀率",
+    "settings.fps": "目標幀率（0 表示無限）",
+    "settings.reset": "重置為正常",
+    "log.apply_failed": "幀率解鎖設定目標幀率失敗",
+    "log.restore_failed": "幀率解鎖恢復正常幀率失敗",
+    "log.save_failed": "幀率解鎖設定無法排隊儲存",
+    "log.draw_failed": "幀率解鎖視窗更新失敗",
+    "hotkeys.title": "快捷鍵",
+    "hotkeys.listening": "按下按鍵",
+    "hotkeys.clear": "清除",
+    "hotkeys.control": "Ctrl",
+    "hotkeys.shift": "Shift",
+    "hotkeys.alt": "Alt",
+    "hotkeys.super": "Win",
+    "hotkeys.hold": "按住",
+    "hotkeys.unbound": "未綁定",
+    "hotkeys.key-code": "按鍵 {0}",
+    "hotkeys.mouse": "滑鼠 {0}",
+    "settings.unlimited": "無限幀率"
+  }
+}

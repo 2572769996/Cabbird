@@ -1,4 +1,6 @@
 #include "cabbird/sdk/il2cpp.hpp"
+#include "cabbird/plugin_support/feature_hotkeys.hpp"
+#include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/profile.hpp"
 #include "cabbird/sdk/services/unity_metadata.h"
@@ -49,7 +51,13 @@ bool Enabled(std::uint64_t value) noexcept { return (value & (std::uint64_t{1} <
 bool IncludeOtherPlayers(std::uint64_t value) noexcept { return (value & (std::uint64_t{1} << 33U)) != 0; }
 bool SelfEnabled(std::uint64_t value) noexcept { return (value & (std::uint64_t{1} << 34U)) != 0; }
 std::uint32_t Count(std::uint64_t value) noexcept { return static_cast<std::uint32_t>(value); }
-std::atomic<std::uint64_t> g_settings{Settings(false, kDefaultCount)};
+std::atomic<std::uint64_t> g_settings{Settings(false, kDefaultCount)}; // Desired settings only.
+std::atomic<std::uint64_t> g_effective_settings{Settings(false,kDefaultCount)};
+std::mutex g_settings_mutex;
+std::unique_ptr<cabbird::plugins::FeatureHotkeys> g_hotkeys;
+const CabbirdGameLifecycleServiceV1* g_lifecycle{};
+CabbirdGenerationHandleV1 g_cleanup{};
+bool g_previous_enabled{}; // Game domain only.
 std::atomic_bool g_running{};
 std::atomic<int> g_intent{};
 std::mutex g_status_mutex;
@@ -879,7 +887,7 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
         if (!lease) return;
         const auto original = reinterpret_cast<DamageFunction>(g_hook_slot.original);
         if (!original) return;
-        const auto settings = g_settings.load();
+        const auto settings = g_effective_settings.load();
         if (!g_running.load() || !Enabled(settings) || GetCurrentThreadId() != g_game_thread.load() ||
             method_info != reinterpret_cast<std::uintptr_t>(g_method_identity) || g_applying || Count(settings) == 1) {
             original(receiver, element, method_info); return;
@@ -935,7 +943,7 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
             }
             // Entering battle can run game story/lifecycle work. The loop reads
             // player and element identities again after that call before damage.
-            for (std::uint32_t repeat = 1; repeat < Count(settings) && g_running.load() && Enabled(g_settings.load()); ++repeat) {
+            for (std::uint32_t repeat = 1; repeat < Count(settings) && g_running.load() && Enabled(g_effective_settings.load()); ++repeat) {
                 phase = "before_repeat"; repeat_index = repeat;
                 Controlled current;
                 if (!ControlledNow(current) || !(current == controlled)) { Refuse(Refusal::PlayerChanged, source, before, controlled, phase, repeat); break; }
@@ -1036,6 +1044,16 @@ bool RemoveHook() {
     return true;
 }
 
+CabbirdStatusV1 CABBIRD_CALL Cleanup(void*) noexcept {
+    try {
+        const bool holds=g_hotkeys->ReleaseHolds();
+        g_effective_settings.store(Settings(false,Count(g_settings.load())));
+        g_running.store(false);
+        const bool removed=RemoveHook();
+        return holds && removed ? Ok() : Error(CABBIRD_STATUS_V1_FAILED,"damage multiplier Game cleanup failed");
+    } catch (...) {return {CABBIRD_STATUS_V1_FAILED,0,{}};}
+}
+
 CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) {
     if (!host || !context) return Error(CABBIRD_STATUS_V1_INVALID_ARGUMENT, "host/context is missing");
     *context = nullptr;
@@ -1061,6 +1079,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
             !g_metadata || g_metadata->struct_size < sizeof(*g_metadata) || !g_metadata->resolve_method || !g_metadata->resolve_instance_field ||
             !g_player || g_player->struct_size < offsetof(CabbirdUnityPlayerServiceV1, snapshot) + sizeof(g_player->snapshot) || !g_player->snapshot)
             return Error(CABBIRD_STATUS_V1_UNAVAILABLE, "required damage multiplier service is unavailable");
+        g_lifecycle=services.Query<CabbirdGameLifecycleServiceV1>(CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
+        if (!g_lifecycle || g_lifecycle->struct_size<sizeof(*g_lifecycle) || !g_lifecycle->register_stop_cleanup || !g_lifecycle->unregister_stop_cleanup)
+            return Error(CABBIRD_STATUS_V1_UNAVAILABLE,"Game cleanup service is unavailable");
+        g_hotkeys=std::make_unique<cabbird::plugins::FeatureHotkeys>();
+        g_cleanup={};g_previous_enabled=false;
         g_text = cabbird::sdk::Localizer(host);
         g_save.Bind(host, g_config, kSettingsId, 1);
         g_settings.store(Settings(false, kDefaultCount));
@@ -1081,6 +1104,24 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         }
         try { PrepareCompatibility(services); }
         catch (const std::exception& error) { Publish("status.profile", "Compatibility profile unavailable: {0}", error.what()); }
+        g_effective_settings.store(g_settings.load());
+        status=g_hotkeys->Bind(host,g_text,{{
+            "enabled", "settings.enabled", "Enabled",
+            [] {return Enabled(g_settings.load());},
+            [](bool value,bool transient) {
+                constexpr auto mask=std::uint64_t{1}<<32U;
+                if (!transient) {
+                    std::scoped_lock lock(g_settings_mutex);
+                    const auto desired=(g_settings.load()&~mask)|(value?mask:0);
+                    g_settings.store(desired);Persist(desired);
+                }
+                auto effective=g_effective_settings.load();
+                g_effective_settings.store((effective&~mask)|(value?mask:0));
+            }, {}, {}
+        }});
+        if (!cabbird::sdk::Succeeded(status)) return status;
+        status=g_lifecycle->register_stop_cleanup(g_lifecycle->user,Cleanup,nullptr,&g_cleanup);
+        if (!cabbird::sdk::Succeeded(status)) return status;
         *context = &g_settings;
         return Ok();
     } catch (...) { return Error(CABBIRD_STATUS_V1_FAILED, "damage multiplier load failed"); }
@@ -1094,12 +1135,19 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void*, std::uint32_t) {
     try {
         g_running.store(false); g_intent.store(0);
         const bool removed = RemoveHook();
-        const bool saved = g_save.Flush(); // Lifecycle, after the host drains Worker callbacks.
+        const bool hotkeys_saved=g_hotkeys->Stop();
+        const bool settings_saved=g_save.Flush(); // Lifecycle, after the host drains Worker callbacks.
+        const bool saved=hotkeys_saved && settings_saved;
         if (!removed) return Error(CABBIRD_STATUS_V1_FAILED, "damage multiplier hook did not drain");
         if (g_type_handle) {
             const auto status = g_il2cpp->release_handles(g_il2cpp->user, &g_type_handle, 1);
             if (status.code != CABBIRD_STATUS_V1_OK) return status;
             g_type_handle = nullptr; g_damage_class = nullptr; g_hurt_class = nullptr; g_buff_class = nullptr; g_damage_runtime_type = nullptr;
+        }
+        if(g_cleanup.id) {
+            const auto status=g_lifecycle->unregister_stop_cleanup(g_lifecycle->user,g_cleanup);
+            if(status.code!=CABBIRD_STATUS_V1_OK && status.code!=CABBIRD_STATUS_V1_NOT_FOUND)return status;
+            g_cleanup={};
         }
         return saved ? Ok() : Error(CABBIRD_STATUS_V1_FAILED, "damage multiplier settings did not save");
     } catch (...) { return Error(CABBIRD_STATUS_V1_FAILED, "damage multiplier stop failed"); }
@@ -1107,6 +1155,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void*, std::uint32_t) {
 void CABBIRD_CALL Unload(void*) {
     try {
         g_save.Reset();
+        g_hotkeys.reset();g_lifecycle=nullptr;g_cleanup={};
         g_core = nullptr; g_ui = nullptr; g_hook = nullptr; g_config = nullptr;
         g_json = nullptr; g_il2cpp = nullptr; g_metadata = nullptr; g_player = nullptr;
         g_compatibility = {}; g_text = {}; g_status.clear();
@@ -1115,10 +1164,14 @@ void CABBIRD_CALL Unload(void*) {
 void CABBIRD_CALL Update(void*, double) {
     try {
         if (!g_running.load()) return;
+        g_effective_settings.store(g_settings.load());
+        static_cast<void>(g_hotkeys->Update());
+        const bool enabled=Enabled(g_effective_settings.load());
+        if (enabled!=g_previous_enabled) {g_previous_enabled=enabled;g_intent.store(enabled?1:2);}
         if (g_compatibility.ready) RefreshRoster(std::chrono::steady_clock::now());
         const auto intent = g_intent.exchange(0);
         if (intent == 1) { g_reported_refusals = 0; g_reported_other_player_reports = 0; g_next_bind = {}; }
-        if (!Enabled(g_settings.load())) {
+        if (!Enabled(g_effective_settings.load())) {
             if (g_hook_slot.handle.id || g_hurt_slot.handle.id || g_buff_slot.handle.id) static_cast<void>(RemoveHook());
             return;
         }
@@ -1134,11 +1187,12 @@ void CABBIRD_CALL Update(void*, double) {
 }
 void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
     try {
-        if (!ui || !g_running.load()) return;
+        if (!ui || !g_running.load()) {g_hotkeys->CancelCapture();return;}
         const auto title = g_text.Label("window.title", "Damage Multiplier", "cabbird.damage-replay");
         int open = 1;
         const cabbird::sdk::UiWindow window(ui, title, &open);
-        if (!window) return;
+        if (!window) {g_hotkeys->CancelCapture();return;}
+        std::scoped_lock settings_lock(g_settings_mutex);
         auto settings = g_settings.load();
         int enabled = Enabled(settings) ? 1 : 0;
         const auto enabled_label = g_text.Text("settings.enabled", "Enabled");
@@ -1173,7 +1227,8 @@ void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
             Persist(settings);
             if (toggled) g_intent.store(enabled ? 1 : 2);
         }
-    } catch (...) {}
+        g_hotkeys->Draw(ui);
+    } catch (...) {if(g_hotkeys)g_hotkeys->CancelCapture();}
 }
 } // namespace
 

@@ -165,6 +165,10 @@ typedef struct CabbirdEspCameraV1 {
 
 `CabbirdInputModifiersV1`：`NONE` / `SHIFT` / `CTRL` / `ALT` / `SUPER`（见头文件）。
 
+`snapshot` 可在 Game 或 Draw 回调读取，`capture_state` 仍只在 Draw 可用。
+`was_pressed` / `register_hotkey` 对 `VK_LBUTTON`、`VK_RBUTTON`、`VK_MBUTTON`、
+`VK_XBUTTON1`、`VK_XBUTTON2` 使用鼠标控制与鼠标捕获规则。
+
 ## 9. 实现位置
 
 | 项 | 位置 |

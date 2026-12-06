@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "hotkeys.unavailable": "請選擇其他快捷鍵",
+    "plugin.description": "透過設定 UnityEngine.Time.timeScale 縮放全域性遊戲速度，倍率與開關狀態重啟後保留",
+    "window.title": "全域性速度",
+    "settings.enabled": "縮放全域性速度",
+    "settings.factor": "速度倍率",
+    "settings.reset": "重置為正常",
+    "log.apply_failed": "全域性速度設定時間縮放失敗",
+    "log.restore_failed": "全域性速度恢復正常時間縮放失敗",
+    "log.save_failed": "全域性速度設定無法排隊儲存",
+    "log.draw_failed": "全域性速度視窗更新失敗",
+    "hotkeys.title": "快捷鍵",
+    "hotkeys.listening": "按下按鍵",
+    "hotkeys.clear": "清除",
+    "hotkeys.control": "Ctrl",
+    "hotkeys.shift": "Shift",
+    "hotkeys.alt": "Alt",
+    "hotkeys.super": "Win",
+    "hotkeys.hold": "按住",
+    "hotkeys.unbound": "未綁定",
+    "hotkeys.key-code": "按鍵 {0}",
+    "hotkeys.mouse": "滑鼠 {0}"
+  }
+}

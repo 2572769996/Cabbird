@@ -51,6 +51,22 @@
     {
       "id": "cabbird.localization",
       "minVersion": 1
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.input",
+      "minVersion": 1
     }
   ],
   "capabilities": [
@@ -59,6 +75,9 @@
     "json",
     "unity-il2cpp",
     "unity-metadata",
-    "unity-player-snapshot"
+    "unity-player-snapshot",
+    "configuration",
+    "scheduler",
+    "input"
   ]
 }

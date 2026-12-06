@@ -18,8 +18,8 @@ void SetHostUiMenusCollapsed(bool collapsed) noexcept;
 [[nodiscard]] bool HostUiMenusCollapsed() noexcept;
 void SetHostUiPluginDrawSuppressed(bool suppressed) noexcept;
 [[nodiscard]] bool HostUiPluginDrawSuppressed() noexcept;
-// Independent from menu collapse: hide all host/plugin surfaces and overlays
-// without changing window visibility, locks, or the saved menu state.
+// Independent from menu collapse: hide host/plugin windows and ordinary overlays.
+// Persistent overlays remain visible; saved window and menu states are unchanged.
 void SetHostUiAllHidden(bool hidden) noexcept;
 [[nodiscard]] bool HostUiAllHidden() noexcept;
 void RequestHostUiManagementExpansion() noexcept;

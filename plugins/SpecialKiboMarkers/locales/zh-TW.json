@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "特殊奇波標記",
+    "plugin.description": "自動掃描地圖中的特殊奇波並顯示原生引導圖示，可設定距離、時長和快捷鍵",
+    "log.binding": "特殊奇波標記：遊戲標記後設資料不可用或不相容",
+    "log.apply": "特殊奇波標記：無法更新原生標記範圍",
+    "log.restore": "特殊奇波標記：無法恢復原生標記範圍",
+    "log.save": "特殊奇波標記：設定無法排隊儲存",
+    "log.settings": "特殊奇波標記：儲存的設定無效，已使用預設值",
+    "log.hotkey": "特殊奇波標記：快捷鍵回撥失敗",
+    "log.draw": "特殊奇波標記：設定視窗更新失敗",
+    "settings.range": "掃描距離（米）",
+    "settings.scan-seconds": "單次掃描時長（秒）",
+    "settings.scan-on-enter": "進入大世界時自動掃描 3 秒",
+    "settings.always-on": "預設常駐顯示",
+    "settings.scan-hotkey": "掃描快捷鍵：{0}",
+    "settings.always-hotkey": "常駐顯示快捷鍵：{0}",
+    "hotkey.none": "未繫結",
+    "hotkey.control": "Ctrl + ",
+    "hotkey.alt": "Alt + ",
+    "hotkey.shift": "Shift + ",
+    "hotkey.capture": "請按一個按鍵……",
+    "hotkey.key": "按鍵 {0}",
+    "hotkey.hint": "Backspace 清除；Esc 取消",
+    "hotkey.error": "無法繫結此快捷鍵，可能已被其他插件使用",
+    "log.scan-failed": "特殊奇波全圖定位失敗：{0}",
+    "log.scan-started": "特殊奇波全圖定位開始：地圖 {0}，{1} 個區域",
+    "log.scan-complete": "特殊奇波全圖定位完成：地圖 {0}，{1} 個區域"
+  }
+}
