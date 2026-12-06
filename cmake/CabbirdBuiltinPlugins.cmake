@@ -168,11 +168,11 @@ target_link_libraries(MapMarkers PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(MapMarkers PRIVATE /utf-8)
 
 cabbird_add_plugin(RarityScan
-    SOURCES plugins/RarityScan/plugin.cpp
+    SOURCES plugins/RarityScan/plugin.cpp plugins/RarityScan/pet_catch.cpp
     MANIFEST plugins/RarityScan/manifest.json
     PACKAGE_NAME RarityScan)
 target_link_libraries(RarityScan PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(RarityScan PRIVATE /utf-8)
+target_compile_options(RarityScan PRIVATE /utf-8 /EHa)
 
 cabbird_add_plugin(Collectibles
     SOURCES plugins/Collectibles/plugin.cpp

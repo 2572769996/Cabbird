@@ -8,8 +8,9 @@
     "log.method_missing": "技能无冷却：未找到冷却重置方法",
     "log.pet_method_missing": "技能无冷却：奇波连携技冷却元数据不可用",
     "log.mount_method_missing": "技能无冷却：骑乘冲刺冷却元数据不可用",
+    "log.entities_missing": "技能无冷却：游戏活体实体列表不可用，{0} 缺失或类型不符",
     "log.ready": "技能无冷却：元数据已就绪",
-    "log.filled": "技能无冷却：已补充 {0} 个实体，已清除 {1} 个实体的冷却",
+    "log.filled": "技能无冷却：{0} 个活体，已补充 {1} 个实体，已清除 {2} 个实体的冷却",
     "log.runtime_failed": "技能无冷却：运行时访问失败（{0}）"
   }
 }

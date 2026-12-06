@@ -18,6 +18,8 @@
     "controlledObjectIndexOffset": 576,
     "controlledVersionOffset": 580,
     "objectClassOffset": 0,
+    "entityDataOffset": 24,
+    "entityTypeOffset": 320,
     "elementPoolIndexOffset": 548,
     "collisionInfoOffset": 728,
     "criticalRandomOffset": 724,

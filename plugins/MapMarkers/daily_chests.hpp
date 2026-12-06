@@ -92,7 +92,8 @@ void StartDailyPickup(Context& c, std::int32_t requested, std::int32_t scene) {
     next.chests = next.daily = true;
     next.all = requested < 0;
     for (const auto& chest : c.dailyChests_)
-        if (chest.live) next.dailyListedScenes.insert(chest.sceneId);
+        if (chest.objectId > 0) next.dailyListedScenes.insert(chest.sceneId);
+    const bool listed = !next.dailyListedScenes.empty();
     std::scoped_lock lock(c.settingsMutex);
     for (const auto& chest : c.dailyChests_) {
         if (!chest.hasPosition || chest.complete || chest.objectType == kMimicObjectType ||
@@ -101,7 +102,7 @@ void StartDailyPickup(Context& c, std::int32_t requested, std::int32_t scene) {
             (requested >= 0 && chest.objectId != requested && chest.id != requested) ||
             (!c.scanMapIds_.empty() && std::find(c.scanMapIds_.begin(), c.scanMapIds_.end(),
                 chest.sceneId) == c.scanMapIds_.end()) ||
-            (next.dailyListedScenes.contains(chest.sceneId) && !chest.live)) continue;
+            (listed && !chest.live)) continue;
         next.queue.push_back(chest);
         if (requested >= 0) break;
     }
@@ -110,8 +111,8 @@ void StartDailyPickup(Context& c, std::int32_t requested, std::int32_t scene) {
     c.pickup = std::move(next);
 }
 
-// Once the map lists this round's objects, empty places need no visit. Keep
-// completed entries and the current target so progress remains meaningful.
+// Once the map lists this round's objects, replace its pending coordinates
+// before moving. Only the completed prefix and other maps remain queued.
 bool RebuildDailyQueue(Context& c, const std::vector<Egg>& live, std::int32_t scene) {
     auto& pickup = c.pickup;
     if (!pickup.daily || pickup.index >= pickup.queue.size()) return false;
@@ -128,7 +129,7 @@ bool RebuildDailyQueue(Context& c, const std::vector<Egg>& live, std::int32_t sc
             break;
         }
     if (!pickup.all) return true;
-    std::vector<Egg> queue(pickup.queue.begin(), pickup.queue.begin() + pickup.index + 1);
+    std::vector<Egg> queue(pickup.queue.begin(), pickup.queue.begin() + pickup.index);
     std::set<std::pair<std::int32_t, std::int32_t>> seen;
     for (const auto& item : queue)
         if (item.objectId > 0) seen.emplace(item.sceneId, item.objectId);
@@ -137,9 +138,18 @@ bool RebuildDailyQueue(Context& c, const std::vector<Egg>& live, std::int32_t sc
             !seen.emplace(object.sceneId, object.objectId).second) continue;
         queue.push_back(object);
     }
-    for (auto i = pickup.index + 1; i < pickup.queue.size(); ++i)
+    for (auto i = pickup.index; i < pickup.queue.size(); ++i)
         if (pickup.queue[i].sceneId != scene) queue.push_back(pickup.queue[i]);
-    pickup.queue = std::move(queue);
+    PickupState next;
+    next.queue = std::move(queue);
+    next.index = pickup.index;
+    next.success = pickup.success;
+    next.skipped = pickup.skipped;
+    next.chests = next.daily = next.all = true;
+    next.active = next.index < next.queue.size();
+    next.started = c.elapsed;
+    next.dailyListedScenes = std::move(pickup.dailyListedScenes);
+    pickup = std::move(next);
     return true;
 }
 

@@ -6,6 +6,10 @@ local okOwner, owner = pcall(function() return tostring(L_PlayerStore:getPlayerI
 if not okOwner or owner == "" or owner == "0" then return "no-player" end
 -- release_scan.lua -- the pets of the warehouse, as the rules need to see them.
 --
+-- The comments of this script are written in Chinese, for they speak of the
+-- things of the game, and the names of those things are the names of the
+-- game.
+--
 -- The script reads the pets of the player from the store of the game and the
 -- tables the rules need, and it gives them back as JSON.  It does not change
 -- anything in the game.
@@ -17,7 +21,7 @@ if not okOwner or owner == "" or owner == "0" then return "no-player" end
 local function json_str(s)
   s = tostring(s or "")
   s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", "\\r"):gsub("\n", "\\n"):gsub("\t", "\\t")
-  s = s:gsub("[%z\1-\31]", function(c) return string.format("\\u%04x", string.byte(c)) end)
+  s = s:gsub("[%z\1-\31]", function(c) return string.format("\\u%04X", string.byte(c)) end)
   return '"' .. s .. '"'
 end
 
@@ -236,6 +240,8 @@ end
 
 -- 牧场与家园的驻扎：牧场的数据在家园的数据里，建筑的数据在建筑表里
 local ranch_of, build_of, build_info = {}, {}, {}
+-- 家园的数据读到了没有。这个名字是脚本自己的，不能留在游戏的里面。
+local home_known = false
 if type(L_HomeStore) == "table" then
   local okCs, cs = pcall(function() return L_HomeStore:getCsHomeStore() end)
   if okCs and cs ~= nil then
@@ -243,6 +249,8 @@ if type(L_HomeStore) == "table" then
     if okB and dict ~= nil then
       local okE, e = pcall(function() return dict:GetEnumerator() end)
       if okE and e ~= nil then
+        -- 建筑的数据读出来了，家园里驻扎的奇波是知道的。
+        home_known = true
         while e:MoveNext() do
           local b = e.Current.Value
           local bid, blk, bgid = 0, 0, "0"
@@ -333,15 +341,24 @@ if type(L_PetStore) == "table" then
       local okN2, n2 = pcall(function() return L_PetStore:getPetBoxName(bi) end)
       if okN2 and type(n2) == "string" and #n2 > 0 then bname = n2 end
     end
+    -- The name of the house of the game, as it is written there, so
+    -- it is written as the numbers of its characters.
+    -- The name of the house of the game, as it is written there.  It is
+    -- the data of the game and not a text of the plugin.
+    -- 游戏数据：小屋的名字，必须与游戏里的写法逐字一致，改了会对不上。
     box_names[bi] = bname or ("奇波小屋" .. bi .. "号")
   end
 end
 
 -- 家园中心的奇波
+--
+-- 家园中心的那几只也要读到，读不到的时候，中心里的奇波也是空的。
 local home_hub_set = {}
+local home_hub_known = false
 if type(L_HomeStore) == "table" then
   local okHub, hubList = pcall(function() return L_HomeStore:getHomeHubStationedPetGuidList() end)
   if okHub and hubList ~= nil then
+    home_hub_known = true
     if type(hubList) == "table" then
       for _, hg in pairs(hubList) do
         if hg ~= nil and tostring(hg) ~= "0" then home_hub_set[tostring(hg)] = true end
@@ -359,21 +376,56 @@ if type(L_HomeStore) == "table" then
 end
 
 -- 奇波本身
+--
+-- 管用的那个函数和管用的那个参数形式是记着的，在奇波之前。
 local pets = {}
+local grade_fn, grade_by_guid = nil, nil
+-- 品质三个记号各记各的参数形式
+local flash_form, color_form, special_form = nil, nil, nil
 for pet_index, p in ipairs(raw_pets) do
   if type(p) == "table" then
     local guid = tostring(p.guid or "")
     local pid = tonumber(p.petId or p.id) or 0
     if tonumber(guid) and tonumber(guid) > 0 then
       -- 总评的档位：它和面板的值一起给，只有面板的函数给得出它
+      --
+      -- 管用的那个函数和管用的那个参数形式是记着的：每一只奇波都要问
+      -- 一次，问八次和问一次是一样的答案，可是慢得多。
       local grade_rank = 0
-      for _, fn_name in ipairs({ "getPetProperty", "getPetProperty_New", "getPetPropertyMap", "getPetOriginalProperty_New" }) do
-        if grade_rank == 0 and type(L_PetStore[fn_name]) == "function" then
-          local ok1, r1 = pcall(L_PetStore[fn_name], L_PetStore, p)
-          if not ok1 and p.guid then ok1, r1 = pcall(L_PetStore[fn_name], L_PetStore, p.guid) end
+      do
+        local fn = grade_fn
+        local by_guid = grade_by_guid
+        if fn == nil or type(L_PetStore[fn]) ~= "function" then
+          fn = nil
+          by_guid = false
+        end
+        if fn ~= nil then
+          local ok1, r1
+          if by_guid then ok1, r1 = pcall(L_PetStore[fn], L_PetStore, p.guid)
+          else ok1, r1 = pcall(L_PetStore[fn], L_PetStore, p) end
           if ok1 and type(r1) == "table" then
             local gr = tonumber(r1.gradeRank)
             if gr and gr > 0 then grade_rank = gr end
+          end
+        end
+        if grade_rank == 0 then
+          for _, fn_name in ipairs({ "getPetProperty", "getPetProperty_New", "getPetPropertyMap", "getPetOriginalProperty_New" }) do
+            if grade_rank == 0 and type(L_PetStore[fn_name]) == "function" then
+              local ok1, r1 = pcall(L_PetStore[fn_name], L_PetStore, p)
+              local used_guid = false
+              if not ok1 and p.guid then
+                ok1, r1 = pcall(L_PetStore[fn_name], L_PetStore, p.guid)
+                used_guid = true
+              end
+              if ok1 and type(r1) == "table" then
+                local gr = tonumber(r1.gradeRank)
+                if gr and gr > 0 then
+                  grade_rank = gr
+                  grade_fn = fn_name
+                  grade_by_guid = used_guid
+                end
+              end
+            end
           end
         end
       end
@@ -381,24 +433,81 @@ for pet_index, p in ipairs(raw_pets) do
       -- 异色、闪光与星彩：游戏的仓库自己知道
       local special_val = tonumber(p.special) or 0
       local color_val = tonumber(p.color) or 0
+      --
+      -- 认不出品质的时候不能当它是普通的。游戏是允许放掉一只闪光的，
+      -- 而认错了的闪光就跟着普通的奇波一起没了，找不回来。
       local is_flash, is_color, is_special = false, false, false
-      for _, arg in ipairs({ p.guid, p }) do
-        if not is_flash then
-          local okF, vf = pcall(function() return L_PetStore:getIsFlash(arg) end)
-          if okF and vf == true then is_flash = true end
-        end
-        if not is_color then
-          local okC, vc = pcall(function() return L_PetStore:getIsColor(arg) end)
-          if okC and vc == true then is_color = true end
-        end
-        if not is_special then
-          local okS, vs = pcall(function() return L_PetStore:getIsSpecial(arg) end)
-          if okS and vs == true then is_special = true end
-        end
+      -- 三个记号要是一个一个都知道，品质才是知道的。问不出来闪光，
+      -- 却问出来了颜色，那只奇波还是可能是个闪光的。
+      local flash_known, color_known, special_known = false, false, false
+      -- 仓库里的奇波自己带着这三个记号。带着的时候品质是知道的，
+      -- 不用去问仓库的行不行。
+      if type(p.is_flash) == "boolean" then
+        flash_known = true
+        if p.is_flash then is_flash = true end
       end
-      if not is_flash and (special_val == 2 or special_val == 3) then is_flash = true end
-      if not is_color and (color_val > 0 or special_val == 1 or special_val == 3) then is_color = true end
-      if not is_special and (special_val > 0 or color_val > 0 or is_flash or is_color) then is_special = true end
+      if type(p.is_color) == "boolean" then
+        color_known = true
+        if p.is_color then is_color = true end
+      end
+      if type(p.is_special) == "boolean" then
+        special_known = true
+        if p.is_special then is_special = true end
+      end
+      -- 品质也是一样的：管用的那个参数形式是记着的，记着的那个先试，
+      -- 不行再试另一个。三个记号各记各的，因为它们不是同一个东西。
+      --
+      -- 一个形式答「不是」的时候不算数，要两个形式都答「不是」才算是
+      -- 不是。这跟导出用的脚本是一个写法，不然记错了一次形式，闪光
+      -- 就被读成普通的，跟着一块儿没了。
+      local function ask_quality(fn_name, form)
+        local order
+        if form == false then order = { p, p.guid } else order = { p.guid, p } end
+        local answered = false
+        local used = form
+        for _, arg in ipairs(order) do
+          local ok, value = pcall(function() return L_PetStore[fn_name](L_PetStore, arg) end)
+          if ok and type(value) == "boolean" then
+            if not answered then
+              answered = true
+              used = (arg == p.guid) and true or false
+            end
+            if value == true then return true, answered, used end
+          end
+        end
+        return false, answered, used
+      end
+      if not flash_known then
+        local found, answered, used = ask_quality("getIsFlash", flash_form)
+        is_flash = found
+        flash_known = answered
+        flash_form = used
+      end
+      if not color_known then
+        local found, answered, used = ask_quality("getIsColor", color_form)
+        is_color = found
+        color_known = answered
+        color_form = used
+      end
+      if not special_known then
+        local found, answered, used = ask_quality("getIsSpecial", special_form)
+        is_special = found
+        special_known = answered
+        special_form = used
+      end
+      -- 仓库自己的数据说得清楚的时候，那一个记号是知道的。
+      if not flash_known and (special_val == 2 or special_val == 3) then
+        flash_known = true
+        is_flash = true
+      end
+      if not color_known and (color_val > 0 or special_val == 1 or special_val == 3) then
+        color_known = true
+        is_color = true
+      end
+      if not special_known and (special_val > 0 or color_val > 0 or is_flash or is_color) then
+        special_known = true
+        is_special = true
+      end
 
       -- 资质
       local comp_raw = type(p.comprehension) == "table" and p.comprehension or nil
@@ -454,7 +563,7 @@ for pet_index, p in ipairs(raw_pets) do
         if tonumber(t) then talents[#talents + 1] = tonumber(t) end
       end
 
-      -- 小屋：盒子编的前两位是小屋的编，后两位是格位
+      -- 小屋：盒子编号的前两位是小屋的编号，后两位是格位
       local box_raw = tonumber(p.box_id) or 0
       local box_idx = (box_raw > 0) and math.floor(box_raw / 100) or 0
       local box_name = (box_idx > 0 and box_names[box_idx]) or ""
@@ -462,7 +571,7 @@ for pet_index, p in ipairs(raw_pets) do
       -- 家园与牧场
       -- 建筑里驻扎的奇波是家园里的奇波。  建筑的数据来自建筑表，游戏的
       -- 函数 getWorkBuildingGuid 对不在建筑里的奇波也给得出一个数，所以
-      -- 它只用来找建筑，真正的编是从建筑表里来的。
+      -- 它只用来找建筑，真正的编号是从建筑表里来的。
       local work_build_id = 0
       local work_guid = "0"
       local bi = build_of[guid]
@@ -490,8 +599,27 @@ for pet_index, p in ipairs(raw_pets) do
         if okMs and type(ms) == "number" and ms > 0 then mount_speed = ms end
       end
 
+      -- 品质是不是特殊：仓库自己的 special 与 color 就够了。游戏里
+      -- 特殊的那几只，正是 special 与 color 不是零的那几只，一只不差。
+      -- 问不出来的时候才是不知道，而不知道的奇波不能放：游戏是允许
+      -- 放掉一只闪光的，认错了的闪光就跟着普通的奇波一起没了。
+      local raw_quality_known =
+          (type(p.special) == "number") and (type(p.color) == "number")
+      local special_any = (special_val > 0) or (color_val > 0) or
+                           is_flash or is_color or is_special
+      local all_answered = flash_known and color_known and special_known
+      local quality_is_known = raw_quality_known or all_answered or special_any
+      -- 家园读不到的时候不是不放的理由：家园里干活的奇波，游戏自己
+      -- 会不肯放，而放掉了也只是那只奇波不干活了，它还在。
+      -- 读不到这件事写进日志。
+      local uncertain = not quality_is_known
+
       pets[#pets + 1] = {
+        -- The id of a pet is sixty-four bits and it must not go through a
+        -- float, for the id of the game and the id here have to be the
+        -- same word for word.  It is given as a text, as the game gives it.
         guid = guid,
+        uncertain = uncertain,
         pet_id = pid,
         name = tostring(p.pet_name or ""),
         lv = tonumber(p.lv or p.base_lv) or 0,
@@ -512,6 +640,8 @@ for pet_index, p in ipairs(raw_pets) do
         box_name = box_name,
         ranch_block_id = ranch_of[guid] or 0,
         work_build_id = work_build_id,
+        -- The id of a building is sixty-four bits as well, and it is given
+        -- as a text for the same reason.
         show_build_guid = tostring(p.show_build_guid or "0"),
         in_home_hub = in_home_hub,
         pet_talent_id = tonumber(p.petTalentId) or 0,
@@ -528,6 +658,7 @@ end
 local okCurrent, current = pcall(function() return tostring(L_PlayerStore:getPlayerId()) end)
 if not okCurrent or current ~= owner then return "account-changed" end
 package.loaded["__cabbird_home_inventory_release_owner"] = owner
+
 local out = {}
 out[#out + 1] = "{"
 out[#out + 1] = '  "pets": ' .. json_val(pets) .. ','
@@ -535,10 +666,12 @@ out[#out + 1] = '  "gene_rarity": ' .. json_val(gene_rarity) .. ','
 out[#out + 1] = '  "talent_names": ' .. json_val(talent_names) .. ','
 out[#out + 1] = '  "talent_level": ' .. json_val(talent_level) .. ','
 out[#out + 1] = '  "labor_names": ' .. json_val(labor_names) .. ','
-out[#out + 1] = '  "rank_names": ' .. json_val(rank_names)
+out[#out + 1] = '  "rank_names": ' .. json_val(rank_names) .. ','
+-- 家园的数据读到了没有。读不到的时候，驻扎在家的奇波是看不出来的，
+-- 而放掉它们不碍着什么，所以这件事是写进日志的，不是挡住的。
+out[#out + 1] = '  "home_read": ' .. ((home_known and home_hub_known) and "true" or "false")
 out[#out + 1] = "}"
 return table.concat(out, "\n")
-
   end)
   package.loaded[KEY] = scan
 end

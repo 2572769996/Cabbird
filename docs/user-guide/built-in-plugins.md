@@ -15,7 +15,7 @@
 | FakeUID | `cabbird.fake-uid` | 替换本地 UID 水印文本 |
 | 试用奇波（Trial Kibo） | `cabbird.trial-kibo` | 本地生成试用奇波、配置属性及编队、骑乘 |
 | 奇波家园（Home Inventory） | `cabbird.home-inventory` | 背包、种子、家园建筑和奇波 JSON 导出，放生分类与二次确认 |
-| Damage Multiplier（倍攻） | `cabbird.damage-replay` | 分别选择自己与两名联机队友的伤害倍攻 |
+| Damage Multiplier（伤害重放） | `cabbird.damage-replay` | 按玩家设置伤害事件执行次数，并单独选择怪物攻击对象 |
 | Entity Teleport | `cabbird.entity-teleport` | 筛选实体、指定坐标或带到玩家身边 |
 | Move Speed | `cabbird.move-speed` | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
 | 全局速度（Global Speed） | `cabbird.global-speed` | 缩放全局时间速度 |
@@ -25,6 +25,7 @@
 | 必定暴击（Always Crit） | `cabbird.always-crit` | 调整受控玩家伤害的暴击随机值 |
 | 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
 | Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
+| 稀有度扫描（Rarity Scan） | `cabbird.rarity-scan` | 全图与夜间点位扫描、六类稀有度与捕捉进度筛选、传送和协议捕捉 |
 | 地图标记（Map Markers） | `cabbird.map-markers` | 地图与探索标记、完成状态筛选、传送、奇波蛋拾取和宝箱交互 |
 | Auto Puzzle | `cabbird.auto-puzzle` | 原生解谜完成流程与可选的附近修理确认 |
 | Auto Loot | `cabbird.auto-loot` | 按距离与 Action 白名单执行附近原生交互 |
@@ -49,7 +50,7 @@
 | FakeUID | `config-fake-uid-settings-v1.json` |
 | 试用奇波（Trial Kibo） | `config-trial-kibo-settings-v1.json` |
 | 奇波家园（Home Inventory） | `config-settings.json` |
-| Damage Multiplier（倍攻） | `config-damage-replay-settings.json` |
+| Damage Replay（伤害重放） | `config-damage-replay-settings.json` |
 | Entity Teleport | `config-entity-teleport-settings.json` |
 | Move Speed | `config-movement-settings.json` |
 | 全局速度（Global Speed） | `config-global-speed-settings.json` |
@@ -57,6 +58,7 @@
 | Story Tools | `config-settings.json` |
 | Free Flight | `config-free-flight-settings.json` |
 | Collectibles | `config-settings.json` |
+| 稀有度扫描（Rarity Scan） | `config-settings.json` |
 | 地图标记（Map Markers） | `config-settings.json` |
 | Auto Puzzle | `config-auto-puzzle-settings.json` |
 | Auto Loot | `config-auto-loot-settings.json` |
@@ -125,6 +127,8 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 成功回执及仓库移除均确认后才更新列表；放生不可撤销。
 
 自动导出间隔、总评档位、工种和天赋保留数量、坐骑速度、御四家保护、物种保底、同种最快坐骑、分类筛选与搜索词会保存并恢复。
+SS/SSS 资质、双 S+ 资质和对口 Lv.3 天赋分别提供保护开关，列表按选择、名称、分类和理由四列显示。
+未能确认品质或使用状态的个体进入硬保护；单金词条及关闭对口天赋保护后的分类沿用上游规则。
 免检小屋、关键词和物种白名单等规则也保存在同一设置文档的 `release` 对象中。
 游戏数据沿用客户端原文，兼容资料由宿主选择；日服使用完整类型名称解析 LuaManager，不内置日服固定地址。
 
@@ -218,24 +222,25 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 保存项：替换启用状态、显示 UID、隐藏前缀及窗口尺寸。有效输入和窗口尺寸变化会后台保存。
 停止插件时通过 Game 线程恢复仍由插件替换的水印文字，再释放对象引用。
 
-## 倍攻（Damage Multiplier）
+## 伤害重放（Damage Replay）
 
-通过游戏完整伤害流程重放玩家的普通伤害，不修改原始伤害数值。
-界面提供总开关、自己与最多两名在场队友的独立开关，以及每次命中的总调用次数（1–1024，默认 10）；1 只保留原调用。
-队友开关显示游戏内名字和显示 UID，按实际玩家 ID 保存选择；切换角色或名单重排不改变选择。离线玩家不显示为占位行，最近两名设置过开关的队友会保留选择；设置新队友时可替换离场玩家的记录。
-新配置默认选择自己和两名队友，只重放已选择玩家同步到本机伤害流程的命中。名单尚未识别的玩家不会重放，本机未执行的远端命中无法重放。
+通过游戏完整伤害流程重复执行同一个伤害事件，不修改公式算出的伤害数值。次数表示整次游戏事件的执行次数，事件中的副作用也会一起重复。
+界面提供总开关、自己与最多两名在场队友的独立开关和每次命中的事件执行次数：0 抑制已识别的事件，1 保留一次原始执行，2 及以上重复执行。玩家伤害默认 10 次。
+队友开关和执行次数显示游戏内名字与显示 UID，按实际玩家 ID 保存；切换角色或名单重排不改变设置。离线玩家不显示为占位行，最近两名设置过的队友会保留设置；设置新队友时可替换离场玩家的记录。
+日服兼容资料通过运行时实体字段校验后，会显示怪物事件次数和受击对象选项。怪物来源识别只接受经实体元数据确认的 Monster、KiBoBoss、KiBoMonster；受击对象可分别选择自己和两名当前队友。怪物伤害默认 1 次，未识别的来源或目标继续走游戏原始流程。
+队友玩家设置按 player ID 保存；切换角色或名单重排不改变设置。名单尚未识别的玩家不会重放。未配置的旧队友次数沿用旧全局次数，明确保存的 0 会继续保持为 0。
 队友命中时先通过游戏原生 `WorldHelper.RequestEnterBattle` 请求把本机玩家登记为该目标的战斗参与者，沿用游戏的战斗关系、阵营与冷却检查。额外副本通过游戏 setter 清除复制继承的 `isRemote`，原始命中保留远端属性与来源归属。
 额外副本按目标的实际结算归属处理：本机结算时进入完整伤害流程；远端结算时先恢复复制方法遗漏的原命中战斗记录，再为每份副本通过 `CreateRelatedVerifyInfo` 生成独立的子记录，再交给游戏的 `BuffService.AddRemoteElement` 序列化并排队转发，保留队友的攻击来源。远端队友攻击无法通过常规 `BeforeExecute` 的本机攻击者检查，因此这些已收到的命中直接进入原生转发入口。
 每次启用后只读观察游戏的 `BattleService.AddHurtInfo` 和 `BattleService.AddBuffInfo`，分别记录本机扣血上报和副本远端转发请求的首次缺失、首次匹配，以及目标结算状态和入战请求状态。远端请求进入队列不代表服务器已经确认扣血。
-持续伤害等未校验元素类型、范围外来源和当前受控玩家自身受到的伤害只执行原调用。
+持续伤害等未校验元素类型和范围外来源只执行原调用。玩家来源对本机当前角色的伤害保留原始流程，怪物来源按受击对象选择处理。
 
-原伤害调用恰好一次。每份额外伤害都使用游戏对象池租借、游戏复制方法生成的新 uniqueId 与独立池身份，
+执行次数大于 0 时原伤害调用恰好一次；次数为 0 且身份与生命周期校验通过时抑制原事件。每份额外伤害都使用游戏对象池租借、游戏复制方法生成的新 uniqueId 与独立池身份，
 并保留当前碰撞、暴击随机值和攻击者位置输入；每次消费前先准备下一份，最多同时持有两份未消费副本。
 不会重用已经执行结束的元素，也不通过直接改 HP 或只制造飘字实现效果。受控玩家、接收者或副本生命周期变化时停止额外调用，
 交给伤害流程的副本由游戏回收，远端转发仅保留序列化协议对象，输入副本序列化后回池。兼容资料和元数据任一失配即停止绑定，元数据就绪后自动重试。
 
-设置继续通过 `damage-replay-settings` schema 1 保存，新增 `selfEnabled` 和最多两条 `playerSelections`（玩家 ID、开关），Worker 落盘、停止补写、加载恢复。
-旧配置的 `includeOtherPlayers` 保留为未设置过的队友的默认值；旧配置缺少此字段时默认开启，自己默认开启，已有倍率与总开关继续保留。
+设置继续通过 `damage-replay-settings` schema 1 保存，包含总开关、自己的开关与次数、最多两条按玩家 ID 关联的队友开关与次数，以及怪物事件次数和三名玩家各自的受击选择；Worker 落盘、停止补写、加载恢复。
+旧配置的 `replayCount` 作为尚未单独设置倍数的队友默认值，旧配置缺少 `selfReplayCount` 时沿用原倍数；`includeOtherPlayers` 仍作为新队友的开关默认值，自己默认开启。
 关闭窗口不关闭功能，可从管理页重新打开。窗口不显示说明、状态和统计；正常等待安静，真实故障分类去重写日志。
 停止会撤销 Hook、排空回调并释放 RuntimeType 的 GC handle。原生回归不代表当前游戏或服务器已经接受额外伤害。
 
@@ -404,6 +409,22 @@ Delete 收起界面后仍显示已开启的骨骼点，便于检查姿态；再�
 ## No Skill Cooldown
 
 清除角色、奇波连携、骑乘技能与冲刺的冷却并补满充能，在插件管理器中加载即生效，由宿主开关控制。
+每 100 ms 从游戏 EntityManager 的活体句柄列表重新查找角色、奇波和坐骑，不受宿主实体快照数量限制；无效句柄不参与处理。
+
+## 稀有度扫描（Rarity Scan）
+
+读取当前地图的野生奇波，按普通、异色、闪光、闪光异色、星彩和闪光星彩六类显示，可一键切换全部、普通或稀有奇波，并重置筛选。
+支持名字搜索与名字按钮、地图、来源、存活／已捕获状态和图鉴捕捉进度筛选，可优先列出尚未抓满的物种；没有结果的稀有度分类仍保留选项。
+
+“扫描全图奇波”按区块传送并等待区域加载，另有夜间点位扫描、停止和清空当前地图记录。
+传送忙碌时等待当前请求，收到宿主的到达结果后才开始加载等待与扫描；完成或停止走图后请求返回起点，切图后取消旧地图任务。
+普通、夜间和 Boss 点位随包提供，地图记录保存于插件状态目录的 `rarity-scan-cache.json`。
+
+列表提供传送与捕捉，捕捉前重新寻找目标个体，使用当前选择的星结卡并走游戏的申请卡、捕捉、结束三段协议。
+只有服务器确认捕捉且结束协议成功才显示成功；捕捉失败、结束协议错误和背包已满分别处理。
+收集物目录扫描独立可选，默认关闭；扫描快捷键默认未绑定，可在插件窗口改绑。
+
+保存项：关键字、收集物扫描、稀有度与列筛选、名字搜索、地图显示范围、已捕获显示、捕捉进度排序、页码和扫描快捷键。
 
 ## 地图标记（Map Markers）
 
@@ -413,7 +434,8 @@ Delete 收起界面后仍显示已开启的骨骼点，便于检查姿态；再�
 
 空闲时复用列表快照，标记每页最多绘制 100 项，拾取状态每秒最多轮询 4 次，背包每秒观察一次。筛选和页码通过宿主保存，扫描诊断在 Worker 写入 `map-markers-dump.json`。
 
-移植以提供的 6270 行源码为准；作者 README 提到的 7241 行“每日宝箱第四版”源码未随目录提供，该版每日宝箱名单与队列功能暂未移植。
+每日宝箱支持全表候选点与当前轮次的动态宝箱；已有动态记录时优先使用实际名单，切图就绪后以该地图本轮名单替换尚未执行的坐标队列。
+跳过空点、已完成目标和宝箱怪，保留已完成进度与其他地图的队列；观景点使用独立分类。
 
 ## 试用奇波（Trial Kibo）
 

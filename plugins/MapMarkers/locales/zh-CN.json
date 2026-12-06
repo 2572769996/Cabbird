@@ -31,6 +31,7 @@
     "settings.current_map": "只显示我所在的地图",
     "table.action": "操作",
     "kind.npc": "NPC",
+    "kind.tasknpc": "任务 NPC",
     "window.title": "地图标记",
     "kind.wumi": "乌咪",
     "kind.starlaw": "星律",

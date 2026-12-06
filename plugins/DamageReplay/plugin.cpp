@@ -19,8 +19,9 @@ using cabbird::sdk::Host;
 using cabbird::sdk::Ok;
 using cabbird::sdk::StringView;
 constexpr std::uint32_t kDefaultCount = 10, kMaximumCount = 1024;
+constexpr std::uint32_t kUnsupportedLayoutOffset = 4096;
 constexpr const char* kSettingsId = "damage-replay-settings";
-constexpr const char* kSettingsSchema = R"({"type":"object","additionalProperties":false,"required":["enabled","replayCount"],"properties":{"enabled":{"type":"boolean"},"replayCount":{"type":"integer","minimum":1,"maximum":1024},"includeOtherPlayers":{"type":"boolean"},"selfEnabled":{"type":"boolean"},"playerSelections":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["playerId","enabled"],"properties":{"playerId":{"type":"integer","minimum":1,"maximum":4294967295},"enabled":{"type":"boolean"}}}}}})";
+constexpr const char* kSettingsSchema = R"({"type":"object","additionalProperties":false,"required":["enabled","replayCount"],"properties":{"enabled":{"type":"boolean"},"replayCount":{"type":"integer","minimum":1,"maximum":1024},"selfReplayCount":{"type":"integer","minimum":0,"maximum":1024},"monsterReplayCount":{"type":"integer","minimum":0,"maximum":1024},"includeOtherPlayers":{"type":"boolean"},"selfEnabled":{"type":"boolean"},"selfMonsterTargetEnabled":{"type":"boolean"},"playerSelections":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["playerId","enabled"],"properties":{"playerId":{"type":"integer","minimum":1,"maximum":4294967295},"enabled":{"type":"boolean"},"replayCount":{"type":"integer","minimum":0,"maximum":1024},"monsterTargetEnabled":{"type":"boolean"}}}}}})";
 // These are metadata identities, not version-specific addresses or layouts.
 constexpr const char* kAssembly = "Assembly-CSharp.dll";
 constexpr const char* kNamespace = "Lens.Gameplay.Modules.BigWorld";
@@ -50,6 +51,10 @@ bool IncludeOtherPlayers(std::uint64_t value) noexcept { return (value & (std::u
 bool SelfEnabled(std::uint64_t value) noexcept { return (value & (std::uint64_t{1} << 34U)) != 0; }
 std::uint32_t Count(std::uint64_t value) noexcept { return static_cast<std::uint32_t>(value); }
 std::atomic<std::uint64_t> g_settings{Settings(false, kDefaultCount)};
+std::atomic<std::uint32_t> g_self_replay_count{kDefaultCount};
+std::atomic<std::uint32_t> g_monster_replay_count{1};
+std::atomic_bool g_self_monster_target{};
+std::atomic_bool g_monster_metadata_ready{};
 std::atomic_bool g_running{};
 std::atomic<int> g_intent{};
 std::mutex g_status_mutex;
@@ -69,6 +74,8 @@ struct Layout {
     std::uint32_t receiver_entity{}, receiver_version{}, receiver_data{};
     std::uint32_t controlled_entity{}, controlled_player{}, controlled_index{}, controlled_version{};
     std::uint32_t object_class{}, pool_index{}, collision{}, critical{}, cache_enabled{}, cache_position{}, cache_forward{}, performance{};
+    std::uint32_t entity_data{}, entity_type{};
+    bool monster_metadata_configured{};
 };
 struct Vector3 { float x{}, y{}, z{}; };
 struct CollisionInfo { alignas(8) std::array<std::uint8_t, 48> bytes{}; };
@@ -78,7 +85,7 @@ struct CollisionInfo { alignas(8) std::array<std::uint8_t, 48> bytes{}; };
 struct FightSetInfo { alignas(8) std::array<std::uint8_t, 24> bytes{}; };
 struct VerifyInfo { alignas(8) std::array<std::uint8_t, 40> bytes{}; };
 static_assert(sizeof(Vector3) == 12 && sizeof(CollisionInfo) == 48 && sizeof(FightSetInfo) == 24 && sizeof(VerifyInfo) == 40);
-enum Native : std::size_t { Rent, Free, Copy, Collision, Critical, Cache, Performance, SetRemote, AddHurt, HurtUnique, HurtChange, FindEntity, FightInfo, EnterBattle, ValueSize, MainControl, RemoteAdd, RelatedVerify, SetVerify, AddBuff, BuffUnique, GetVerify, NativeCount };
+enum Native : std::size_t { Rent, Free, Copy, Collision, Critical, Cache, Performance, SetRemote, AddHurt, HurtUnique, HurtChange, FindEntity, FightInfo, EnterBattle, ValueSize, MainControl, RemoteAdd, RelatedVerify, SetVerify, AddBuff, BuffUnique, GetVerify, EntityFromHandle, NativeCount };
 struct NativeMethod {
     const char* assembly; const char* namespaze; const char* type; const char* name; const char* result;
     std::uint32_t flags; std::array<const char*, 2> parameters; std::size_t count;
@@ -105,7 +112,8 @@ const std::array<NativeMethod, NativeCount> kNativeMethods{{
     {kAssembly, kNamespace, "BaseElement", "set_elementVerifyInfo", "System.Void", CABBIRD_UNITY_METHOD_V1_INSTANCE, {"CustomBattleVerifyInfo"}, 1},
     {kAssembly, "", "BattleService", "AddBuffInfo", "System.Void", CABBIRD_UNITY_METHOD_V1_STATIC, {"Protocal.Cs.BufChgInfo"}, 1},
     {"AzurProto.dll", "Protocal.Cs", "BufChgInfo", "get_uniqueId", "System.UInt64", CABBIRD_UNITY_METHOD_V1_INSTANCE, {}, 0},
-    {kAssembly, kNamespace, "BaseElement", "get_elementVerifyInfo", "CustomBattleVerifyInfo", CABBIRD_UNITY_METHOD_V1_INSTANCE, {}, 0}
+    {kAssembly, kNamespace, "BaseElement", "get_elementVerifyInfo", "CustomBattleVerifyInfo", CABBIRD_UNITY_METHOD_V1_INSTANCE, {}, 0},
+    {kAssembly, kNamespace, "EntityHandle", "get_entity", "Lens.Gameplay.Modules.BigWorld.Entity", CABBIRD_UNITY_METHOD_V1_INSTANCE, {}, 0}
 }};
 struct Compatibility {
     cabbird::sdk::Profile profile;
@@ -193,6 +201,24 @@ void RestoreSettings() {
         g_json->number_value(g_json->user, count.handle, &count_value).code != CABBIRD_STATUS_V1_OK ||
         !std::isfinite(count_value) || std::floor(count_value) != count_value || count_value < 1 || count_value > kMaximumCount)
         throw std::runtime_error("enabled/replayCount failed the registered settings contract");
+    JsonNode self_replay_count;
+    double self_replay_count_value = count_value;
+    status = g_json->object_find(g_json->user, document.handle, StringView("selfReplayCount"), &self_replay_count.handle);
+    if (status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+        (status.code != CABBIRD_STATUS_V1_OK ||
+         g_json->number_value(g_json->user, self_replay_count.handle, &self_replay_count_value).code != CABBIRD_STATUS_V1_OK ||
+         !std::isfinite(self_replay_count_value) || std::floor(self_replay_count_value) != self_replay_count_value ||
+          self_replay_count_value < 0 || self_replay_count_value > kMaximumCount))
+        throw std::runtime_error("selfReplayCount failed the registered settings contract");
+    JsonNode monster_replay_count;
+    double monster_replay_count_value{1};
+    status = g_json->object_find(g_json->user, document.handle, StringView("monsterReplayCount"), &monster_replay_count.handle);
+    if (status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+        (status.code != CABBIRD_STATUS_V1_OK ||
+         g_json->number_value(g_json->user, monster_replay_count.handle, &monster_replay_count_value).code != CABBIRD_STATUS_V1_OK ||
+         !std::isfinite(monster_replay_count_value) || std::floor(monster_replay_count_value) != monster_replay_count_value ||
+         monster_replay_count_value < 0 || monster_replay_count_value > kMaximumCount))
+        throw std::runtime_error("monsterReplayCount failed the registered settings contract");
     // Schema 1 documents written before this option use the default player scope.
     JsonNode other_players;
     std::int32_t other_players_value{1};
@@ -207,6 +233,12 @@ void RestoreSettings() {
     if (status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
         (status.code != CABBIRD_STATUS_V1_OK || g_json->boolean_value(g_json->user, self.handle, &self_value).code != CABBIRD_STATUS_V1_OK))
         throw std::runtime_error("selfEnabled failed the registered settings contract");
+    JsonNode self_monster;
+    std::int32_t self_monster_value{};
+    status = g_json->object_find(g_json->user, document.handle, StringView("selfMonsterTargetEnabled"), &self_monster.handle);
+    if (status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+        (status.code != CABBIRD_STATUS_V1_OK || g_json->boolean_value(g_json->user, self_monster.handle, &self_monster_value).code != CABBIRD_STATUS_V1_OK))
+        throw std::runtime_error("selfMonsterTargetEnabled failed the registered settings contract");
     std::array<damage_replay::PlayerSelection, 2> restored;
     status = g_json->object_find(g_json->user, document.handle, StringView("playerSelections"), &selections.handle);
     if (status.code != CABBIRD_STATUS_V1_NOT_FOUND) {
@@ -214,8 +246,8 @@ void RestoreSettings() {
         if (status.code != CABBIRD_STATUS_V1_OK || g_json->array_size(g_json->user, selections.handle, &selection_count).code != CABBIRD_STATUS_V1_OK || selection_count > restored.size())
             throw std::runtime_error("playerSelections failed the registered settings contract");
         for (std::size_t i{}; i < selection_count; ++i) {
-            JsonNode item, id, selected;
-            double id_value{};
+            JsonNode item, id, selected, replay_count, monster_target;
+            double id_value{}, replay_count_value{};
             std::int32_t selected_value{};
             if (g_json->array_item(g_json->user, selections.handle, i, &item.handle).code != CABBIRD_STATUS_V1_OK ||
                 g_json->object_find(g_json->user, item.handle, StringView("playerId"), &id.handle).code != CABBIRD_STATUS_V1_OK ||
@@ -224,16 +256,33 @@ void RestoreSettings() {
                 g_json->boolean_value(g_json->user, selected.handle, &selected_value).code != CABBIRD_STATUS_V1_OK ||
                 !std::isfinite(id_value) || std::floor(id_value) != id_value || id_value < 1 || id_value > 4294967295.0)
                 throw std::runtime_error("player selection failed the registered settings contract");
-            restored[i] = {static_cast<std::uint32_t>(id_value), selected_value != 0};
+            status = g_json->object_find(g_json->user, item.handle, StringView("replayCount"), &replay_count.handle);
+            const bool has_replay_count = status.code == CABBIRD_STATUS_V1_OK;
+            if (status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+                (status.code != CABBIRD_STATUS_V1_OK ||
+                 g_json->number_value(g_json->user, replay_count.handle, &replay_count_value).code != CABBIRD_STATUS_V1_OK ||
+                 !std::isfinite(replay_count_value) || std::floor(replay_count_value) != replay_count_value ||
+                  replay_count_value < 0 || replay_count_value > kMaximumCount))
+                throw std::runtime_error("player replayCount failed the registered settings contract");
+            std::int32_t monster_target_value{};
+            status = g_json->object_find(g_json->user, item.handle, StringView("monsterTargetEnabled"), &monster_target.handle);
+            if (status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+                (status.code != CABBIRD_STATUS_V1_OK || g_json->boolean_value(g_json->user, monster_target.handle, &monster_target_value).code != CABBIRD_STATUS_V1_OK))
+                throw std::runtime_error("player monsterTargetEnabled failed the registered settings contract");
+            restored[i] = {static_cast<std::uint32_t>(id_value), selected_value != 0,
+                static_cast<std::uint32_t>(replay_count_value), has_replay_count, monster_target_value != 0};
             if (i && restored[0].id == restored[i].id) throw std::runtime_error("player selection identities must be distinct");
         }
     }
     { std::scoped_lock lock(g_selection_mutex); g_selections = restored; }
     g_settings.store(Settings(enabled_value != 0, static_cast<std::uint32_t>(count_value), other_players_value != 0, self_value != 0));
+    g_self_replay_count.store(static_cast<std::uint32_t>(self_replay_count_value));
+    g_monster_replay_count.store(static_cast<std::uint32_t>(monster_replay_count_value));
+    g_self_monster_target.store(self_monster_value != 0);
 }
-bool PeerEnabledLocked(std::uint32_t id, std::uint64_t settings) {
-    for (const auto& choice : g_selections) if (choice.id == id) return choice.enabled;
-    return IncludeOtherPlayers(settings); // Preserve the old scope for new peers.
+damage_replay::PlayerReplaySettings PeerSettingsLocked(std::uint32_t id, std::uint64_t settings) {
+    return damage_replay::ResolvePlayerReplaySettings(
+        g_selections, id, IncludeOtherPlayers(settings), Count(settings));
 }
 bool SetPeerEnabled(std::uint32_t id, bool enabled) {
     std::scoped_lock lock(g_selection_mutex);
@@ -250,18 +299,54 @@ bool SetPeerEnabled(std::uint32_t id, bool enabled) {
     }
     return false;
 }
+bool SetPeerReplayCount(std::uint32_t id, bool enabled_by_default, std::uint32_t replay_count) {
+    std::scoped_lock lock(g_selection_mutex);
+    const auto present = [&](std::uint32_t value) {
+        return std::any_of(g_roster.peers.begin(), g_roster.peers.begin() + g_roster.count,
+            [&](const auto& row) { return row.id == value; });
+    };
+    if (!present(id) || replay_count > kMaximumCount) return false;
+    for (auto& choice : g_selections) {
+        if (choice.id == id) { choice.replay_count = replay_count; choice.has_replay_count = true; return true; }
+    }
+    for (auto& choice : g_selections) {
+        if (!choice.id || !present(choice.id)) { choice = {id, enabled_by_default, replay_count, true}; return true; }
+    }
+    return false;
+}
+bool SetPeerMonsterTarget(std::uint32_t id, bool enabled) {
+    std::scoped_lock lock(g_selection_mutex);
+    const auto present = [&](std::uint32_t value) {
+        return std::any_of(g_roster.peers.begin(), g_roster.peers.begin() + g_roster.count,
+            [&](const auto& row) { return row.id == value; });
+    };
+    if (!present(id)) return false;
+    for (auto& choice : g_selections) {
+        if (choice.id == id) { choice.monster_target_enabled = enabled; return true; }
+    }
+    for (auto& choice : g_selections) {
+        if (!choice.id || !present(choice.id)) { choice = {id, IncludeOtherPlayers(g_settings.load()), 0, false, enabled}; return true; }
+    }
+    return false;
+}
 void Persist(std::uint64_t settings) {
     std::array<damage_replay::PlayerSelection, 2> choices;
     { std::scoped_lock lock(g_selection_mutex); choices = g_selections; }
     auto document = std::string("{\"enabled\":") + (Enabled(settings) ? "true" : "false") +
         ",\"replayCount\":" + std::to_string(Count(settings)) +
+        ",\"selfReplayCount\":" + std::to_string(g_self_replay_count.load()) +
+        ",\"monsterReplayCount\":" + std::to_string(g_monster_replay_count.load()) +
         ",\"includeOtherPlayers\":" + (IncludeOtherPlayers(settings) ? "true" : "false") +
-        ",\"selfEnabled\":" + (SelfEnabled(settings) ? "true" : "false") + ",\"playerSelections\":[";
+        ",\"selfEnabled\":" + (SelfEnabled(settings) ? "true" : "false") +
+        ",\"selfMonsterTargetEnabled\":" + (g_self_monster_target.load() ? "true" : "false") + ",\"playerSelections\":[";
     bool separator{};
     for (const auto& choice : choices) {
         if (!choice.id) continue;
         if (separator) document += ',';
-        document += "{\"playerId\":" + std::to_string(choice.id) + ",\"enabled\":" + (choice.enabled ? "true" : "false") + "}";
+        document += "{\"playerId\":" + std::to_string(choice.id) + ",\"enabled\":" + (choice.enabled ? "true" : "false");
+        if (choice.has_replay_count) document += ",\"replayCount\":" + std::to_string(choice.replay_count);
+        document += ",\"monsterTargetEnabled\":" + std::string(choice.monster_target_enabled ? "true" : "false");
+        document += "}";
         separator = true;
     }
     document += "]}";
@@ -301,6 +386,19 @@ void PrepareCompatibility(const Host& services) {
     layout.cache_position = profile.Value("attackerPositionOffset", 4096, alignof(float));
     layout.cache_forward = profile.Value("attackerForwardOffset", 4096, alignof(float));
     layout.performance = profile.Value("performanceCollisionsOffset", 4096, alignof(std::uintptr_t));
+    const bool has_entity_data = profile.layout.contains("entityDataOffset");
+    const bool has_entity_type = profile.layout.contains("entityTypeOffset");
+    if (has_entity_data && has_entity_type) {
+        try {
+            layout.entity_data = profile.Value("entityDataOffset", kUnsupportedLayoutOffset, alignof(std::uintptr_t));
+            layout.entity_type = profile.Value("entityTypeOffset", kUnsupportedLayoutOffset, alignof(std::int32_t));
+            layout.monster_metadata_configured = true;
+        } catch (const std::exception& error) {
+            Publish("status.monster-profile", "Monster damage controls unavailable: {0}", error.what());
+        }
+    } else if (has_entity_data || has_entity_type) {
+        Publish("status.monster-profile", "Monster damage controls unavailable: JP entity metadata is incomplete.");
+    }
     std::array<std::uintptr_t, NativeCount> native{};
     const char* symbols[]{"rent", "free", "copy", "collision", "critical", "cache", "performance"};
     for (std::size_t i{}; i < std::size(symbols); ++i) {
@@ -320,6 +418,7 @@ struct IdentityResult {
     CabbirdIl2CppObjectV1* runtime_type{};
     CabbirdIl2CppGCHandleV1 handle{};
     std::string error;
+    std::string monster_error;
 };
 CabbirdStatusV1 Error(std::uint32_t code, std::string_view message) noexcept {
     return {code, 0, {message.data(), message.size()}};
@@ -370,9 +469,17 @@ CabbirdStatusV1 CABBIRD_CALL ResolveIdentity(void* user, const CabbirdIl2CppApiV
         auto& result = *static_cast<IdentityResult*>(user);
         result.method = selected;
         for (std::size_t i{}; i < NativeCount; ++i) {
+            const bool optional_entity_lookup = i == EntityFromHandle;
+            if (optional_entity_lookup && !g_compatibility.layout.monster_metadata_configured) continue;
             const auto& spec = kNativeMethods[i];
             auto* owner = runtime.FindClass(spec.assembly, spec.namespaze, spec.type);
-            if (!owner) return Error(CABBIRD_STATUS_V1_NOT_FOUND, "fresh replay declaring type was not found in its assembly");
+            if (!owner) {
+                if (optional_entity_lookup) {
+                    result.monster_error = "EntityHandle type was not found";
+                    continue;
+                }
+                return Error(CABBIRD_STATUS_V1_NOT_FOUND, "fresh replay declaring type was not found in its assembly");
+            }
             if (i == HurtUnique) result.hurt_class = owner;
             if (i == BuffUnique) result.buff_class = owner;
             const CabbirdMethodInfoV1* found{};
@@ -387,7 +494,13 @@ CabbirdStatusV1 CABBIRD_CALL ResolveIdentity(void* user, const CabbirdIl2CppApiV
                 if (found && found != method) return Error(CABBIRD_STATUS_V1_CONFLICT, "fresh replay method identity is ambiguous");
                 found = method;
             }
-            if (!found) return Error(CABBIRD_STATUS_V1_NOT_FOUND, "fresh replay method identity was not found");
+            if (!found) {
+                if (optional_entity_lookup) {
+                    result.monster_error = "EntityHandle.get_entity method identity was not found";
+                    continue;
+                }
+                return Error(CABBIRD_STATUS_V1_NOT_FOUND, "fresh replay method identity was not found");
+            }
             result.native[i] = found;
         }
         struct Aggregate { const char* namespaze; const char* name; std::size_t capacity; };
@@ -436,7 +549,9 @@ bool ValidateLiveMetadata() {
         Publish("status.method", "Damage method shape unavailable: {0}", StatusDetail(status));
         return false;
     }
+    bool monster_method_live{};
     for (std::size_t i{}; i < NativeCount; ++i) {
+        if (i == EntityFromHandle && !g_compatibility.layout.monster_metadata_configured) continue;
         const auto& spec = kNativeMethods[i];
         const auto owner = spec.namespaze[0] ? std::string(spec.namespaze) + "." + spec.type : std::string(spec.type);
         const CabbirdStringViewV1 args[]{spec.count ? StringView(spec.parameters[0]) : CabbirdStringViewV1{},
@@ -446,6 +561,11 @@ bool ValidateLiveMetadata() {
             StringView(spec.result), args, spec.count};
         CabbirdUnityMethodResultV1 native_result{sizeof(native_result)};
         status = g_metadata->resolve_method(g_metadata->user, &native_request, &native_result);
+        if (i == EntityFromHandle && status.code != CABBIRD_STATUS_V1_OK) {
+            g_monster_metadata_ready.store(false);
+            Publish("status.monster-method", "Monster damage controls unavailable: {0}", StatusDetail(status));
+            continue;
+        }
         // Existing profile entries retain their byte/RVA checks. Added methods
         // use the unique, complete live metadata shape and executable address.
         if (status.code != CABBIRD_STATUS_V1_OK ||
@@ -454,6 +574,7 @@ bool ValidateLiveMetadata() {
             return false;
         }
         g_compatibility.native[i] = native_result.address;
+        if (i == EntityFromHandle) monster_method_live = true;
     }
     if (method.address != g_compatibility.address) {
         Publish("status.entry", "Damage method entry disagrees with the validated profile.");
@@ -492,6 +613,24 @@ bool ValidateLiveMetadata() {
             return false;
         }
     }
+    bool monster_fields_valid = layout.monster_metadata_configured;
+    if (monster_fields_valid) {
+        const Field entity_fields[]{
+            {"Lens.Gameplay.Modules.BigWorld.Entity", "data", "Lens.Gameplay.Modules.BigWorld.BaseData", sizeof(std::uintptr_t), layout.entity_data},
+            {"Lens.Gameplay.Modules.BigWorld.BaseData", "<entityType>k__BackingField", "Lens.Gameplay.Modules.BigWorld.EEntityType", sizeof(std::int32_t), layout.entity_type}};
+        for (const auto& field : entity_fields) {
+            const CabbirdUnityFieldRequestV1 field_request{sizeof(field_request), field.size,
+                StringView(field.owner), StringView(field.name), StringView(field.type)};
+            CabbirdUnityFieldResultV1 result{sizeof(result)};
+            status = g_metadata->resolve_instance_field(g_metadata->user, &field_request, &result);
+            if (status.code != CABBIRD_STATUS_V1_OK || result.offset != field.offset) {
+                const auto detail = std::string(field.owner) + "." + field.name + "; " + StatusDetail(status);
+                Publish("status.monster-field", "Monster damage controls unavailable: {0}", detail);
+                monster_fields_valid = false;
+                break;
+            }
+        }
+    }
     // Read this field through its complete live metadata contract, with no
     // fixed offset. It is diagnostic evidence only, never an admission gate.
     const CabbirdUnityFieldRequestV1 receiver_data_request{sizeof(receiver_data_request), sizeof(std::uintptr_t),
@@ -515,6 +654,9 @@ bool ValidateLiveMetadata() {
     g_damage_runtime_type = identity.runtime_type;
     g_type_handle = identity.handle;
     g_game_thread.store(GetCurrentThreadId());
+    g_monster_metadata_ready.store(monster_fields_valid && monster_method_live && g_native_identity[EntityFromHandle] != nullptr);
+    if (layout.monster_metadata_configured && !monster_method_live)
+        Publish("status.monster-method", "Monster damage controls unavailable: {0}", identity.monster_error);
     return true;
 }
 
@@ -558,7 +700,7 @@ struct Lifetime {
     std::int32_t element_version{}, receiver_entity{}, receiver_version{};
     bool operator==(const Lifetime&) const = default;
 };
-struct Source { std::int32_t entity{}, player{}, attacker{}; };
+struct Source { std::int32_t entity{}, player{}, attacker{}; bool operator==(const Source&) const = default; };
 enum class Refusal : unsigned { SourceRead, ForeignSource, ElementRead, ElementFree, ReceiverRead, SelfTarget, Changed, PlayerChanged, CallbackFailed,
     Unsupported, PayloadRead, RentFailed, CopyFailed };
 void Refuse(Refusal reason, const Source& source, const Lifetime& lifetime, const Controlled& controlled,
@@ -610,12 +752,6 @@ bool Snapshot(std::uintptr_t receiver, std::uintptr_t element, Lifetime& lifetim
     return Read(receiver, layout.receiver_entity, lifetime.receiver_entity) && lifetime.receiver_entity != 0 &&
         Read(receiver, layout.receiver_version, lifetime.receiver_version);
 }
-bool OwnedSource(const Source& source, const Controlled& controlled) noexcept {
-    if (source.player != 0)
-        return source.player == controlled.entity ||
-            (controlled.player != 0 && source.player == controlled.player);
-    return source.entity == controlled.entity || source.attacker == controlled.entity;
-}
 struct RosterJob {
     damage_replay::PlayerRoster value;
     std::string error;
@@ -665,13 +801,27 @@ void RefreshRoster(std::chrono::steady_clock::time_point now) {
     if (status.code == CABBIRD_STATUS_V1_FAILED)
         Publish("status.players", "Player selection unavailable: {0}", StatusDetail(status));
 }
-bool SelectedPeer(std::int32_t source_player, const Controlled& controlled, std::uint64_t settings) {
+bool PlayerSourceStillEnabled(damage_replay::DamageSourceSlot source, const Controlled& controlled,
+                              std::uint32_t peer_id, const Source& source_identity,
+                              std::uint64_t settings, std::uint32_t& replay_count) {
+    if (source == damage_replay::DamageSourceSlot::Self) {
+        replay_count = g_self_replay_count.load();
+        return SelfEnabled(settings) && damage_replay::MatchesDamagePlayerIdentity(
+            source_identity.player, source_identity.entity, source_identity.attacker,
+            controlled.player, controlled.entity);
+    }
+    if (source != damage_replay::DamageSourceSlot::Peer0 && source != damage_replay::DamageSourceSlot::Peer1)
+        return false;
     std::scoped_lock lock(g_selection_mutex);
-    if (g_roster_generation != controlled.generation || g_roster_owner != controlled.player) return false;
+    if (g_roster_generation != controlled.generation || g_roster_owner != controlled.player || !peer_id) return false;
     for (std::size_t i{}; i < g_roster.count; ++i) {
         const auto& row = g_roster.peers[i];
-        if (source_player == row.player_entity || source_player == row.controlled_entity)
-            return PeerEnabledLocked(row.id, settings);
+        if (row.id != peer_id) continue;
+        if (!damage_replay::MatchesDamagePlayerIdentity(source_identity.player, source_identity.entity,
+                source_identity.attacker, row.player_entity, row.controlled_entity)) return false;
+        const auto selection = PeerSettingsLocked(row.id, settings);
+        replay_count = selection.replay_count;
+        return selection.enabled;
     }
     return false;
 }
@@ -680,6 +830,60 @@ template<class Function> Function NativeCall(Native method) noexcept {
     return reinterpret_cast<Function>(g_compatibility.native[method]);
 }
 std::uintptr_t MethodIdentity(Native method) noexcept { return reinterpret_cast<std::uintptr_t>(g_native_identity[method]); }
+bool AttackerEntityType(std::int32_t entity_id, std::int32_t& entity_type) noexcept {
+    if (!g_monster_metadata_ready.load() || entity_id <= 0) return false;
+    using FindEntityFn = std::uintptr_t(CABBIRD_CALL*)(std::int32_t, std::uintptr_t);
+    using EntityFromHandleFn = std::uintptr_t(CABBIRD_CALL*)(std::uintptr_t, std::uintptr_t);
+    const auto handle = NativeCall<FindEntityFn>(FindEntity)(entity_id, MethodIdentity(FindEntity));
+    if (!handle) return false;
+    const auto entity = NativeCall<EntityFromHandleFn>(EntityFromHandle)(handle, MethodIdentity(EntityFromHandle));
+    std::uintptr_t data{};
+    std::int32_t actual_entity_id{};
+    return entity && Read(entity, g_compatibility.layout.entity_data, data) && data &&
+        Read(data, g_compatibility.layout.controlled_entity, actual_entity_id) && actual_entity_id == entity_id &&
+        Read(data, g_compatibility.layout.entity_type, entity_type);
+}
+bool CurrentRoster(const Controlled& controlled, damage_replay::PlayerRoster& roster) {
+    std::scoped_lock lock(g_selection_mutex);
+    if (g_roster_generation != controlled.generation || g_roster_owner != controlled.player ||
+        g_roster.count > roster.peers.size()) return false;
+    roster = g_roster;
+    return true;
+}
+bool SameRoster(const damage_replay::PlayerRoster& left, const damage_replay::PlayerRoster& right) noexcept {
+    if (left.count != right.count || left.count > left.peers.size()) return false;
+    for (std::size_t i{}; i < left.count; ++i) {
+        const auto& a = left.peers[i];
+        const auto& b = right.peers[i];
+        if (a.id != b.id || a.player_entity != b.player_entity || a.controlled_entity != b.controlled_entity) return false;
+    }
+    return true;
+}
+bool MonsterRecipientEnabled(damage_replay::RecipientSlot recipient, const Controlled& controlled,
+                             std::uint32_t& replay_count) {
+    replay_count = g_monster_replay_count.load();
+    if (recipient == damage_replay::RecipientSlot::Self) return g_self_monster_target.load();
+    if (recipient != damage_replay::RecipientSlot::Peer0 && recipient != damage_replay::RecipientSlot::Peer1)
+        return false;
+    std::scoped_lock lock(g_selection_mutex);
+    const auto index = recipient == damage_replay::RecipientSlot::Peer0 ? 0U : 1U;
+    if (g_roster_generation != controlled.generation || g_roster_owner != controlled.player ||
+        index >= g_roster.count) return false;
+    const auto id = g_roster.peers[index].id;
+    for (const auto& selection : g_selections)
+        if (selection.id == id) return selection.monster_target_enabled;
+    return false;
+}
+bool AnyMonsterTargetEnabled() {
+    if (g_self_monster_target.load()) return true;
+    std::scoped_lock lock(g_selection_mutex);
+    for (std::size_t i{}; i < g_roster.count; ++i) {
+        const auto id = g_roster.peers[i].id;
+        for (const auto& selection : g_selections)
+            if (selection.id == id && selection.monster_target_enabled) return true;
+    }
+    return false;
+}
 // Observe existing local-settlement and remote-request queues without changing
 // any report. Native non-generic callers may pass a null hidden MethodInfo.
 void ObserveQueue(HookSlot& slot, Native entry, Native unique_getter, CabbirdIl2CppClassV1* expected_class,
@@ -881,7 +1085,7 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
         if (!original) return;
         const auto settings = g_settings.load();
         if (!g_running.load() || !Enabled(settings) || GetCurrentThreadId() != g_game_thread.load() ||
-            method_info != reinterpret_cast<std::uintptr_t>(g_method_identity) || g_applying || Count(settings) == 1) {
+            method_info != reinterpret_cast<std::uintptr_t>(g_method_identity) || g_applying) {
             original(receiver, element, method_info); return;
         }
         struct Guard { Guard() { g_applying = true; } ~Guard() { g_applying = false; } } guard;
@@ -892,30 +1096,120 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
             if (!ControlledNow(controlled)) { original_called = true; original(receiver, element, method_info); return; }
             Refusal refusal = Refusal::SourceRead;
             const auto& layout = g_compatibility.layout;
-            bool replayable = Read(element, layout.source_entity, source.entity) &&
-                Read(element, layout.source_player, source.player) && Read(element, layout.attacker_entity, source.attacker);
-            const bool other_player = replayable && !OwnedSource(source, controlled);
-            if (replayable && (other_player ? !source.player || !SelectedPeer(source.player, controlled, settings) : !SelfEnabled(settings))) {
-                refusal = Refusal::ForeignSource; replayable = false;
+            if (!Read(element, layout.source_entity, source.entity) ||
+                !Read(element, layout.source_player, source.player) || !Read(element, layout.attacker_entity, source.attacker)) {
+                original_called = true; original(receiver, element, method_info); return;
             }
-            if (replayable) replayable = Snapshot(receiver, element, before, refusal);
-            if (replayable && before.receiver_entity == controlled.entity) { refusal = Refusal::SelfTarget; replayable = false; }
+            damage_replay::PlayerRoster roster;
+            if (!CurrentRoster(controlled, roster)) {
+                original_called = true; original(receiver, element, method_info); return;
+            }
+            const auto classify = [&](bool type_known, std::int32_t type) {
+                return damage_replay::ResolveDamageSourceSlot(source.player, source.entity, source.attacker,
+                    type_known, type, controlled.entity, controlled.player, roster);
+            };
+            auto source_slot = classify(false, 0);
+            if (source_slot == damage_replay::DamageSourceSlot::Unknown && source.player == 0 &&
+                AnyMonsterTargetEnabled()) {
+                std::int32_t attacker_type{};
+                const auto attacker_identity = source.attacker > 0 ? source.attacker : source.entity;
+                if (AttackerEntityType(attacker_identity, attacker_type)) source_slot = classify(true, attacker_type);
+            }
+            const bool other_player = source_slot == damage_replay::DamageSourceSlot::Peer0 ||
+                source_slot == damage_replay::DamageSourceSlot::Peer1;
+            const bool monster = source_slot == damage_replay::DamageSourceSlot::Monster;
+            if (source_slot == damage_replay::DamageSourceSlot::Unknown) {
+                original_called = true; original(receiver, element, method_info); return;
+            }
+
+            std::uint32_t replay_count = Count(settings);
+            bool source_enabled = true;
+            std::uint32_t source_peer_id{};
+            if (other_player) {
+                const auto peer_index = source_slot == damage_replay::DamageSourceSlot::Peer0 ? 0U : 1U;
+                if (peer_index >= roster.count) {
+                    original_called = true; original(receiver, element, method_info); return;
+                }
+                source_peer_id = roster.peers[peer_index].id;
+                source_enabled = PlayerSourceStillEnabled(source_slot, controlled, source_peer_id, source,
+                    settings, replay_count);
+            } else if (source_slot == damage_replay::DamageSourceSlot::Self) {
+                source_enabled = PlayerSourceStillEnabled(source_slot, controlled, 0, source, settings, replay_count);
+            }
+
+            if (!Snapshot(receiver, element, before, refusal)) {
+                original_called = true; original(receiver, element, method_info); return;
+            }
             CabbirdIl2CppClassV1* klass{};
-            if (replayable && (!Read(element, layout.object_class, klass) || klass != g_damage_class)) {
-                refusal = Refusal::Unsupported; replayable = false;
+            if (!Read(element, layout.object_class, klass) || klass != g_damage_class) {
+                original_called = true; original(receiver, element, method_info); return;
             }
+
+            auto recipient = damage_replay::RecipientSlot::Unknown;
+            if (monster) {
+                recipient = damage_replay::ResolveRecipientSlot(before.receiver_entity, controlled.entity, roster);
+                if (recipient == damage_replay::RecipientSlot::Unknown ||
+                    !MonsterRecipientEnabled(recipient, controlled, replay_count)) {
+                    original_called = true; original(receiver, element, method_info); return;
+                }
+            } else if (!source_enabled || before.receiver_entity == controlled.entity) {
+                original_called = true; original(receiver, element, method_info); return;
+            }
+
+            if (replay_count == 1) {
+                original_called = true; phase = "original";
+                original(receiver, element, method_info);
+                return;
+            }
+            if (replay_count == 0) {
+                Controlled current;
+                Lifetime current_lifetime;
+                damage_replay::PlayerRoster current_roster;
+                Source current_source;
+                std::uint32_t current_count{};
+                std::int32_t current_attacker_type{};
+                if (!ControlledNow(current) || !(current == controlled) ||
+                    !Snapshot(receiver, element, current_lifetime, refusal) || !(current_lifetime == before) ||
+                    !CurrentRoster(current, current_roster) || !SameRoster(current_roster, roster) ||
+                    !Read(element, layout.source_entity, current_source.entity) ||
+                    !Read(element, layout.source_player, current_source.player) ||
+                    !Read(element, layout.attacker_entity, current_source.attacker) || !(current_source == source) ||
+                    !Enabled(g_settings.load()) ||
+                    (source_slot != damage_replay::DamageSourceSlot::Monster &&
+                     (!PlayerSourceStillEnabled(source_slot, current, source_peer_id, current_source,
+                          g_settings.load(), current_count) || current_count != 0)) ||
+                    (monster && (!AttackerEntityType(current_source.attacker > 0 ? current_source.attacker : current_source.entity,
+                                      current_attacker_type) || !damage_replay::IsMonsterEntityType(current_attacker_type) ||
+                                  damage_replay::ResolveRecipientSlot(current_lifetime.receiver_entity, current.entity,
+                                      current_roster) != recipient ||
+                                  !MonsterRecipientEnabled(recipient, current, current_count) || current_count != 0))) {
+                    original_called = true; original(receiver, element, method_info); return;
+                }
+                original_called = true;
+                return;
+            }
+
             HitPayload payload;
-            if (replayable && !ReadPayload(element, payload)) { refusal = Refusal::PayloadRead; replayable = false; }
-            if (replayable && other_player) {
+            if (!ReadPayload(element, payload)) {
+                original_called = true; original(receiver, element, method_info); return;
+            }
+            const auto receiver_main_control = (other_player || monster) ? ReceiverMainControl(receiver) : 1;
+            if (receiver_main_control < 0) {
+                original_called = true; original(receiver, element, method_info); return;
+            }
+            const bool remote_target = (other_player || monster) && receiver_main_control == 0;
+            if (remote_target) {
                 using Get = VerifyInfo*(CABBIRD_CALL*)(VerifyInfo*, std::uintptr_t, std::uintptr_t);
                 NativeCall<Get>(GetVerify)(&payload.verify, element, MethodIdentity(GetVerify));
             }
             Lifetime pending_lifetime;
-            auto pending = replayable ? CopyFresh(receiver, element, payload, before, pending_lifetime, refusal, other_player) : PendingElement{};
-            if (replayable && !pending.Get()) replayable = false;
-            const auto receiver_main_control = replayable && other_player ? ReceiverMainControl(receiver) : -1;
+            auto pending = CopyFresh(receiver, element, payload, before, pending_lifetime, refusal,
+                other_player || (monster && !remote_target));
+            if (!pending.Get()) {
+                original_called = true; original(receiver, element, method_info); return;
+            }
             const auto complete_category = receiver_main_control == 0 ? 8U : 2U;
-            const bool observe = replayable && other_player && !(g_reported_other_player_reports & complete_category);
+            const bool observe = other_player && !(g_reported_other_player_reports & complete_category);
             ReportObservation original_report, extra_report;
             original_report.expected_unique = before.unique_id;
             std::uint32_t extra_calls{};
@@ -924,7 +1218,6 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
                 const ReportScope report_scope(observe ? &original_report : nullptr);
                 original(receiver, element, method_info);
             }
-            if (!replayable) { Refuse(refusal, source, before, controlled, "before_original", 0); return; }
             bool entry_requested{};
             if (other_player) {
                 Controlled current;
@@ -933,27 +1226,47 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
                     Snapshot(receiver, pending.Get(), waiting, refusal) && waiting == pending_lifetime)
                     entry_requested = RequestLocalBattle(controlled, before);
             }
-            // Entering battle can run game story/lifecycle work. The loop reads
-            // player and element identities again after that call before damage.
-            for (std::uint32_t repeat = 1; repeat < Count(settings) && g_running.load() && Enabled(g_settings.load()); ++repeat) {
+            for (std::uint32_t repeat = 1; repeat < replay_count && g_running.load() && Enabled(g_settings.load()); ++repeat) {
                 phase = "before_repeat"; repeat_index = repeat;
                 Controlled current;
                 if (!ControlledNow(current) || !(current == controlled)) { Refuse(Refusal::PlayerChanged, source, before, controlled, phase, repeat); break; }
                 Lifetime after;
                 if (!Snapshot(receiver, pending.Get(), after, refusal)) { Refuse(refusal, source, after, controlled, phase, repeat); break; }
                 if (!(after == pending_lifetime)) { Refuse(Refusal::Changed, source, after, controlled, phase, repeat); break; }
-                const auto settlement = other_player ? ReceiverMainControl(receiver) : 1;
+                if (monster) {
+                    damage_replay::PlayerRoster current_roster;
+                    std::int32_t current_type{};
+                    const auto current_attacker = source.attacker > 0 ? source.attacker : source.entity;
+                    std::uint32_t current_count{};
+                    Source current_source;
+                    if (!CurrentRoster(current, current_roster) || !SameRoster(current_roster, roster) ||
+                        !Read(pending.Get(), layout.source_entity, current_source.entity) ||
+                        !Read(pending.Get(), layout.source_player, current_source.player) ||
+                        !Read(pending.Get(), layout.attacker_entity, current_source.attacker) || !(current_source == source) ||
+                        !AttackerEntityType(current_attacker, current_type) || !damage_replay::IsMonsterEntityType(current_type) ||
+                        damage_replay::ResolveRecipientSlot(after.receiver_entity, current.entity, current_roster) != recipient ||
+                        !MonsterRecipientEnabled(recipient, current, current_count) || current_count != replay_count) {
+                        Refuse(Refusal::Changed, source, after, controlled, phase, repeat); break;
+                    }
+                } else {
+                    Source current_source;
+                    std::uint32_t current_count{};
+                    if (!Read(pending.Get(), layout.source_entity, current_source.entity) ||
+                        !Read(pending.Get(), layout.source_player, current_source.player) ||
+                        !Read(pending.Get(), layout.attacker_entity, current_source.attacker) ||
+                        !(current_source == source) ||
+                        !PlayerSourceStillEnabled(source_slot, current, source_peer_id, current_source,
+                            g_settings.load(), current_count) || current_count != replay_count) {
+                        Refuse(Refusal::PlayerChanged, source, after, controlled, phase, repeat); break;
+                    }
+                }
+                const auto settlement = (other_player || monster) ? ReceiverMainControl(receiver) : 1;
                 if (settlement < 0) { Refuse(Refusal::ReceiverRead, source, after, controlled, phase, repeat); break; }
-                const bool forward = other_player && settlement == 0;
-                // Remote serialization skips ExecuteDamageElement, so it does
-                // not allocate that path's fresh battle index. Use the game's
-                // related-record builder for every extra remote request.
+                const bool forward = (other_player || monster) && settlement == 0;
                 if (forward) PrepareRemoteReplay(pending.Get(), payload.verify);
-                // Copy the next input while the current input is still active.
-                // No damage call or copy consumes an element after ExecuteEnd.
                 Lifetime next_lifetime;
-                auto next = repeat + 1 < Count(settings) ? CopyFresh(receiver, pending.Get(), payload, after, next_lifetime, refusal, false) : PendingElement{};
-                const bool copy_failed = repeat + 1 < Count(settings) && !next.Get();
+                auto next = repeat + 1 < replay_count ? CopyFresh(receiver, pending.Get(), payload, after, next_lifetime, refusal, false) : PendingElement{};
+                const bool copy_failed = repeat + 1 < replay_count && !next.Get();
                 phase = "repeat";
                 extra_report.expected_unique = after.unique_id;
                 extra_report.remote_dispatch = forward;
@@ -963,8 +1276,6 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
                         NativeCall<void(CABBIRD_CALL*)(std::uintptr_t, std::uintptr_t)>(RemoteAdd)(pending.Get(), MethodIdentity(RemoteAdd));
                     else original(receiver, pending.Release(), method_info);
                 }
-                // AddRemoteElement retains protocol objects, not this input.
-                // pending recycles the serialized pool input when advancing.
                 ++extra_calls;
                 if (copy_failed) { Refuse(refusal, source, after, controlled, "before_repeat", repeat + 1); break; }
                 pending = std::move(next); pending_lifetime = next_lifetime;
@@ -1064,6 +1375,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         g_text = cabbird::sdk::Localizer(host);
         g_save.Bind(host, g_config, kSettingsId, 1);
         g_settings.store(Settings(false, kDefaultCount));
+        g_self_replay_count.store(kDefaultCount);
+        g_monster_replay_count.store(1);
+        g_self_monster_target.store(false);
+        g_monster_metadata_ready.store(false);
         g_running.store(false); g_intent.store(0);
         g_hook_slot = {}; g_hurt_slot = {}; g_buff_slot = {}; g_active_report = nullptr;
         g_compatibility = {}; g_method_identity = nullptr; g_native_identity = {};
@@ -1135,7 +1450,7 @@ void CABBIRD_CALL Update(void*, double) {
 void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
     try {
         if (!ui || !g_running.load()) return;
-        const auto title = g_text.Label("window.title", "Damage Multiplier", "cabbird.damage-replay");
+        const auto title = g_text.Label("window.title", "Damage Replay", "cabbird.damage-replay");
         int open = 1;
         const cabbird::sdk::UiWindow window(ui, title, &open);
         if (!window) return;
@@ -1146,12 +1461,35 @@ void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
         int self_enabled = SelfEnabled(settings) ? 1 : 0;
         const auto self_label = g_text.Text("settings.self", "Self");
         bool scope_edited = ui->checkbox(ui->user, StringView(self_label), &self_enabled) != 0;
+        auto self_replay_count = g_self_replay_count.load();
+        const auto self_count_label = g_text.Text("settings.self-count", "Self damage event calls per hit (0 suppresses)");
+        const bool self_count_edited = ui->input_uint32(
+            ui->user, StringView(self_count_label), &self_replay_count, 0, kMaximumCount) != 0;
+        const bool monster_controls = g_monster_metadata_ready.load();
+        auto monster_replay_count = g_monster_replay_count.load();
+        int self_monster_enabled = g_self_monster_target.load() ? 1 : 0;
+        bool monster_edited{};
+        if (monster_controls) {
+            const auto monster_label = g_text.Text("settings.monster-count", "Monster damage event calls per hit (0 suppresses)");
+            monster_edited = ui->input_uint32(ui->user, StringView(monster_label), &monster_replay_count, 0, kMaximumCount) != 0;
+            const auto self_monster_label = g_text.Text("settings.self-monster-target", "Apply monster damage to self");
+            monster_edited = (ui->checkbox(ui->user, StringView(self_monster_label), &self_monster_enabled) != 0) || monster_edited;
+        }
         damage_replay::PlayerRoster roster;
         std::array<int, 2> selected{};
+        std::array<int, 2> monster_targets{};
+        std::array<std::uint32_t, 2> replay_counts{};
         {
             std::scoped_lock lock(g_selection_mutex);
             roster = g_roster;
-            for (std::size_t i{}; i < roster.count; ++i) selected[i] = PeerEnabledLocked(roster.peers[i].id, settings) ? 1 : 0;
+            for (std::size_t i{}; i < roster.count; ++i) {
+                const auto selection = PeerSettingsLocked(roster.peers[i].id, settings);
+                selected[i] = selection.enabled ? 1 : 0;
+                monster_targets[i] = std::any_of(g_selections.begin(), g_selections.end(), [&](const auto& choice) {
+                    return choice.id == roster.peers[i].id && choice.monster_target_enabled;
+                }) ? 1 : 0;
+                replay_counts[i] = selection.replay_count;
+            }
         }
         for (std::size_t i{}; i < roster.count; ++i) {
             const auto& row = roster.peers[i];
@@ -1162,13 +1500,24 @@ void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
             const auto label = g_text.Format("settings.player", "{0} ({1})", values) + "###damage-player-" + std::to_string(row.id);
             if (ui->checkbox(ui->user, StringView(label), &selected[i]))
                 scope_edited = SetPeerEnabled(row.id, selected[i] != 0) || scope_edited;
+            const auto peer_count_label = g_text.Format(
+                "settings.player-count", "{0} ({1}) damage event calls per hit (0 suppresses)", values) + "###damage-count-" + std::to_string(row.id);
+            if (ui->input_uint32(ui->user, StringView(peer_count_label), &replay_counts[i], 0, kMaximumCount))
+                scope_edited = SetPeerReplayCount(row.id, IncludeOtherPlayers(settings), replay_counts[i]) || scope_edited;
+            if (monster_controls) {
+                const auto monster_target_label = g_text.Format(
+                    "settings.player-monster-target", "Apply monster damage to {0} ({1})", values) + "###damage-monster-" + std::to_string(row.id);
+                if (ui->checkbox(ui->user, StringView(monster_target_label), &monster_targets[i]))
+                    scope_edited = SetPeerMonsterTarget(row.id, monster_targets[i] != 0) || scope_edited;
+            }
         }
-        auto count = Count(settings);
-        const auto count_label = g_text.Text("settings.count", "Total calls per damage event");
-        const bool edited = ui->input_uint32(ui->user, StringView(count_label), &count, 1, 10) != 0;
-        if (toggled || scope_edited || edited) {
-            count = (std::max)(1U, (std::min)(count, kMaximumCount));
-            settings = Settings(enabled != 0, count, IncludeOtherPlayers(settings), self_enabled != 0);
+        if (toggled || scope_edited || self_count_edited || monster_edited) {
+            self_replay_count = (std::min)(self_replay_count, kMaximumCount);
+            monster_replay_count = (std::min)(monster_replay_count, kMaximumCount);
+            g_self_replay_count.store(self_replay_count);
+            g_monster_replay_count.store(monster_replay_count);
+            g_self_monster_target.store(self_monster_enabled != 0);
+            settings = Settings(enabled != 0, Count(settings), IncludeOtherPlayers(settings), self_enabled != 0);
             g_settings.store(settings);
             Persist(settings);
             if (toggled) g_intent.store(enabled ? 1 : 2);
@@ -1181,7 +1530,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor))
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("cabbird.damage-replay"), StringView("Damage Multiplier"), StringView("Cabbird"),
-        StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("cabbird.damage-replay"), StringView("Damage Replay"), StringView("Cabbird"),
+        StringView("1.2.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -358,6 +358,11 @@ void TickPickup(const Runtime& runtime, Context& c) {
         }
         if (travel != TravelResult::Ready) return;
         c.worldId_ = egg.sceneId;
+        if (pickup.daily && pickup.all && !pickup.dailyListedScenes.contains(egg.sceneId)) {
+            Root map(runtime, EggMapService(runtime));
+            if (map.get() && RebuildDailyQueue(c, ListedDailyObjects(runtime, c, map.get()), egg.sceneId))
+                return; // The round replaces the current target before its first move.
+        }
         pickup.phase = PickupPhase::Move;
         pickup.started = c.elapsed;
         pickup.teleportRequested = false;

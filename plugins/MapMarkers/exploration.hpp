@@ -1,7 +1,7 @@
 #pragma once
 
 // Community MapMarkers completion/viewpoint discovery, using the current
-// client's named metadata rather than icon-frequency guesses.
+// client's named metadata before falling back to icon completion hints.
 void ReadCityName(const Runtime& runtime, Context& c, std::int32_t scene) {
     if (c.mapNames_.contains(scene)) return;
     Object* row{};
@@ -33,7 +33,9 @@ Object* ReadReference(const Runtime& runtime, Object* object, const char* name,
     return result;
 }
 
-bool NodeComplete(const Runtime& runtime, Object* row, std::int32_t id, bool currentScene) {
+bool NodeComplete(const Runtime& runtime, Object* row, std::int32_t id, bool currentScene,
+    bool* known = nullptr) {
+    if (known) *known = false;
     const Method* method{};
     for (const auto* owner : {"MiniMapTraceNodeOverlayFeature", "ModuleMainMiniMap"}) {
         method = Static(runtime, runtime.FindClassAnyImage("Lens.Gameplay.UI", owner),
@@ -45,7 +47,9 @@ bool NodeComplete(const Runtime& runtime, Object* row, std::int32_t id, bool cur
     if (!method || !data) return false;
     void* args[]{data, &id, &currentScene};
     bool complete{};
-    return Value(runtime, method, nullptr, args, complete) && complete;
+    const bool read = Value(runtime, method, nullptr, args, complete);
+    if (known) *known = read;
+    return read && complete;
 }
 
 // Called once per scene during the existing incremental node scan. The row
@@ -84,8 +88,7 @@ void ReadMapDetails(const Runtime& runtime, Context& c, std::int32_t scene) {
         StructValue(runtime, Member(runtime, rowRoot.get(), "get_expandId", {}, "System.Int32"),
             rowRoot.get(), expand);
         auto found = nodes.find(id);
-        if (found == nodes.end()) {
-            if (!expand || !getPlay) continue;
+        if (expand > 0 && getPlay) {
             if (!viewpoints.contains(expand)) {
                 Object* play{};
                 void* playArgs[]{&expand};
@@ -98,28 +101,58 @@ void ReadMapDetails(const Runtime& runtime, Context& c, std::int32_t scene) {
                 }
                 viewpoints.emplace(expand, viewpoint);
             }
-            if (!viewpoints.at(expand)) continue;
-            Marker marker;
-            marker.id = marker.worldMapId = id;
-            marker.kind = marker.type = 34;
-            marker.mapId = marker.sceneId = scene;
-            marker.hasPosition = StructValue(runtime, Member(runtime, rowRoot.get(), "get_Position", {},
-                "UnityEngine.Vector3"), rowRoot.get(), marker.position);
-            if (!marker.hasPosition) continue;
-            const auto number = std::to_string(expand);
-            const std::string_view values[]{number};
-            marker.name = c.text.Format("name.viewpoint", "Viewpoint {0}", values);
-            auto& indices = nodes[id];
-            indices.push_back(c.markers_.size());
-            c.markers_.push_back(std::move(marker));
-            found = nodes.find(id);
+            const bool listed = found != nodes.end() &&
+                std::any_of(found->second.begin(), found->second.end(), [&](std::size_t index) {
+                    return c.markers_[index].kind == kPhotoKind;
+                });
+            if (viewpoints.at(expand) && !listed) {
+                Marker marker;
+                marker.id = marker.worldMapId = id;
+                marker.kind = marker.type = kPhotoKind;
+                marker.mapId = marker.sceneId = scene;
+                marker.hasPosition = StructValue(runtime, Member(runtime, rowRoot.get(), "get_Position", {},
+                    "UnityEngine.Vector3"), rowRoot.get(), marker.position);
+                if (marker.hasPosition) {
+                    const auto number = std::to_string(expand);
+                    const std::string_view values[]{number};
+                    marker.name = c.text.Format("name.viewpoint", "Viewpoint {0}", values);
+                    nodes[id].push_back(c.markers_.size());
+                    c.markers_.push_back(std::move(marker));
+                    found = nodes.find(id);
+                }
+            }
         }
-        const bool complete = NodeComplete(runtime, rowRoot.get(), id, scene == c.worldId_);
+        if (found == nodes.end()) continue;
+        bool known{};
+        const bool complete = NodeComplete(runtime, rowRoot.get(), id, scene == c.worldId_, &known);
         for (const auto index : found->second) {
             auto& marker = c.markers_[index];
             marker.expandId = expand;
+            marker.hasProgress = marker.hasProgress || known;
             if (complete) { marker.complete = true; marker.hasProgress = true; }
         }
+    }
+}
+
+// The original plugin recognizes a changed icon when a kind overwhelmingly
+// shares one icon. A named completion answer takes precedence over that hint.
+void MarkFinished(Context& c) {
+    constexpr std::int32_t kinds[]{23, 22, 25, 90, 2, 9, 26};
+    std::map<std::int32_t, std::map<std::string, std::uint32_t>> counts;
+    std::map<std::int32_t, std::uint32_t> totals;
+    for (const auto& marker : c.markers_) {
+        if (std::find(std::begin(kinds), std::end(kinds), marker.kind) == std::end(kinds)) continue;
+        ++counts[marker.kind][marker.icon];
+        ++totals[marker.kind];
+    }
+    for (auto& marker : c.markers_) {
+        if (marker.hasProgress || marker.complete) continue;
+        const auto found = counts.find(marker.kind);
+        if (found == counts.end() || found->second.size() < 2) continue;
+        const auto usual = std::max_element(found->second.begin(), found->second.end(),
+            [](const auto& left, const auto& right) { return left.second < right.second; });
+        if (usual->second * 5 < totals.at(marker.kind) * 4 || marker.icon == usual->first) continue;
+        marker.complete = marker.hasProgress = true;
     }
 }
 

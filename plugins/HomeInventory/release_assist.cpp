@@ -2,11 +2,11 @@
 
 #include "release_assist.hpp"
 
-#include <algorithm>
-#include <map>
-#include <set>
 #include <nlohmann/json.hpp>
-#include <unordered_map>
+
+#include <algorithm>
+#include <array>
+#include <map>
 #include <unordered_set>
 
 namespace homeinventory::release {
@@ -14,18 +14,18 @@ namespace {
 
 // The work of the home, by the first four digits of the talent.
 const std::map<int, int> kLaborOfTalentPrefix = {
-    {1001, 5},  // 耕作
-    {1002, 6},  // 浇水
-    {2001, 3},  // 伐木
-    {2003, 7},  // 采矿
-    {2004, 9},  // 照料（投食点 / 狩猎）
-    {2005, 4},  // 元素（元素祭坛）
-    {3003, 1},  // 燃火（熔炉 / 熔炼铺）
-    {3004, 2},  // 手工（制革）
-    {3005, 4},  // 元素（元素石炉）
-    {3006, 2},  // 手工（纺织）
-    {3007, 2},  // 手工（磨坊）
-    {8008, 11}, // 锻造
+    {1001, 5},  // tilling
+    {1002, 6},  // watering
+    {2001, 3},  // logging
+    {2003, 7},  // mining
+    {2004, 9},  // feeding and hunting
+    {2005, 4},  // element at the altar
+    {3003, 1},  // fire at the forge
+    {3004, 2},  // work of leather
+    {3005, 4},  // element at the stone oven
+    {3006, 2},  // work of weaving
+    {3007, 2},  // work of the mill
+    {8008, 11}, // smithing
 };
 
 // The talents that do a work of their own and are no sign of a work that
@@ -116,21 +116,24 @@ std::map<int, const Pet*> FastestMounts(const std::vector<Pet>& pets) {
 // The first pets are the seeds of the lines of the evolution, and the whole
 // line of a seed is kept.  The lines are the ones of the wiki of the game,
 // and the forms of a line are one after the other.
-const std::set<int>& StarterForms() {
-    static const std::set<int> kForms = {
-        500020, 500021, 500022,   // the little snow wolf
-        500244, 500245, 500246,   // the fire ox
-        500258, 500259, 500260,   // the sprout fox
-        500261, 500262, 500263,   // the beaver
-        500072,                   // the wolf, which has no line of its own
-        500356,                   // the wolf that came down, which has none either
-    };
-    return kForms;
-}
+//
+// The list is a constant of the program and not a thing that is made the
+// first time it is asked for, for the program is made without the guard of
+// the threads and a thing that is made then is made twice at once.
+constexpr std::array<int, 14> kStarterForms = {
+    500020, 500021, 500022,   // the little snow wolf
+    500244, 500245, 500246,   // the fire ox
+    500258, 500259, 500260,   // the sprout fox
+    500261, 500262, 500263,   // the beaver
+    500072,                   // the wolf, which has no line of its own
+    500356,                   // the wolf that came down, which has none either
+};
 
 // Whether the pet is of a line of the first pets of the game.
 bool IsStarter(const Pet& pet) {
-    return StarterForms().count(pet.petId) > 0;
+    for (const auto form : kStarterForms)
+        if (form == pet.petId) return true;
+    return false;
 }
 
 }  // namespace
@@ -163,22 +166,84 @@ int LaborOfTalent(int talentId) {
 const int kStarterIds[] = {500258, 500244, 500261, 500020, 500072, 500356};
 const std::size_t kStarterCount = sizeof(kStarterIds) / sizeof(kStarterIds[0]);
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Config,
-    exemptBoxes, exemptByKeyword, exemptKeywords, protectStarters, minGradeRank,
-    protectSSDim, protectDoubleS, minNonInnateGoldGenes, laborTopN,
-    protectMatchedLv3Talent, matchedTalentLaborTopN, minMountSpeedCoeff,
-    protectFastestPerMount, keepOnePerSpecies, whitelistSpeciesIds, protectedPetIds)
-
-std::string Config::to_json() const { return nlohmann::json(*this).dump(); }
+std::string Config::to_json() const {
+    nlohmann::json document;
+    document["exemptBoxes"] = exemptBoxes;
+    document["exemptByKeyword"] = exemptByKeyword;
+    document["exemptKeywords"] = exemptKeywords;
+    document["protectStarters"] = protectStarters;
+    document["minGradeRank"] = minGradeRank;
+    document["protectSSDim"] = protectSSDim;
+    document["protectDoubleS"] = protectDoubleS;
+    document["minNonInnateGoldGenes"] = minNonInnateGoldGenes;
+    document["laborTopN"] = laborTopN;
+    document["protectMatchedLv3Talent"] = protectMatchedLv3Talent;
+    document["matchedTalentLaborTopN"] = matchedTalentLaborTopN;
+    document["minMountSpeedCoeff"] = minMountSpeedCoeff;
+    document["protectFastestPerMount"] = protectFastestPerMount;
+    document["keepOnePerSpecies"] = keepOnePerSpecies;
+    document["whitelistSpeciesIds"] = whitelistSpeciesIds;
+    document["protectedPetIds"] = protectedPetIds;
+    return document.dump();
+}
 
 void Config::from_json(const std::string& text) {
-    auto restored = nlohmann::json::parse(text).get<Config>();
-    restored.minGradeRank = std::clamp(restored.minGradeRank, 1, 9);
-    restored.minNonInnateGoldGenes = std::clamp(restored.minNonInnateGoldGenes, 1, 6);
-    restored.laborTopN = std::clamp(restored.laborTopN, 1, 50);
-    restored.matchedTalentLaborTopN = std::clamp(restored.matchedTalentLaborTopN, 1, 50);
-    restored.minMountSpeedCoeff = std::clamp(restored.minMountSpeedCoeff, 100, 20000);
-    *this = std::move(restored);
+    // The document is small and of a known shape, so a document that is not
+    // of that shape leaves the rules as they are.
+    nlohmann::json document;
+    try {
+        document = nlohmann::json::parse(text);
+    } catch (...) {
+        return;
+    }
+    if (!document.is_object()) return;
+    const auto readList = [&document](const char* key, auto& out) {
+        const auto found = document.find(key);
+        if (found == document.end() || !found->is_array()) return;
+        out.clear();
+        for (const auto& item : *found) {
+            if (item.is_string()) out.push_back(item.get<std::string>());
+            else if (item.is_number_integer()) out.push_back(std::to_string(item.get<int>()));
+        }
+    };
+    const auto readNumbers = [&document](const char* key, auto& out) {
+        const auto found = document.find(key);
+        if (found == document.end() || !found->is_array()) return;
+        out.clear();
+        for (const auto& item : *found)
+            if (item.is_number_integer()) out.push_back(item.get<int>());
+    };
+    const auto readNumber = [&document](const char* key, int& out) {
+        const auto found = document.find(key);
+        if (found == document.end() || !found->is_number_integer()) return;
+        out = found->get<int>();
+    };
+    const auto readBool = [&document](const char* key, bool& out) {
+        const auto found = document.find(key);
+        if (found == document.end() || !found->is_boolean()) return;
+        out = found->get<bool>();
+    };
+    readList("exemptBoxes", exemptBoxes);
+    readBool("exemptByKeyword", exemptByKeyword);
+    readList("exemptKeywords", exemptKeywords);
+    readBool("protectStarters", protectStarters);
+    readNumber("minGradeRank", minGradeRank);
+    readBool("protectSSDim", protectSSDim);
+    readBool("protectDoubleS", protectDoubleS);
+    readNumber("minNonInnateGoldGenes", minNonInnateGoldGenes);
+    readNumber("laborTopN", laborTopN);
+    readBool("protectMatchedLv3Talent", protectMatchedLv3Talent);
+    readNumber("matchedTalentLaborTopN", matchedTalentLaborTopN);
+    readNumber("minMountSpeedCoeff", minMountSpeedCoeff);
+    readBool("protectFastestPerMount", protectFastestPerMount);
+    readBool("keepOnePerSpecies", keepOnePerSpecies);
+    readNumbers("whitelistSpeciesIds", whitelistSpeciesIds);
+    readNumbers("protectedPetIds", protectedPetIds);
+    minGradeRank = std::clamp(minGradeRank, 1, 9);
+    minNonInnateGoldGenes = std::clamp(minNonInnateGoldGenes, 1, 6);
+    laborTopN = std::clamp(laborTopN, 1, 50);
+    matchedTalentLaborTopN = std::clamp(matchedTalentLaborTopN, 1, 50);
+    minMountSpeedCoeff = std::clamp(minMountSpeedCoeff, 100, 20000);
 }
 
 namespace {
@@ -212,6 +277,14 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     // The game itself says that the pet cannot be given away, and the game
     // is the one who knows.
     if (pet.canNotRelease) reasons.push_back({"release.reason.game_says_no", {}});
+    // Something about the pet could not be read.  A pet that may be in use
+    // or may be of a rare kind is not given away, for the game is the one
+    // that lets a rare kind go and nothing brings it back.
+    if (pet.uncertain) reasons.push_back({"release.reason.uncertain", {}});
+    // The forms the player has said to keep.  The number of the form is
+    // the one that tells, for the name of a pet of the game is written with
+    // the mark of its quality before it, and the same form is the same
+    // number whatever quality it is of.
     if (std::find(config.protectedPetIds.begin(), config.protectedPetIds.end(), pet.petId) !=
         config.protectedPetIds.end())
         reasons.push_back({"release.reason.protected_name", {}});
@@ -271,6 +344,12 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
                                 {std::to_string(config.matchedTalentLaborTopN), label}});
         else if (config.protectMatchedLv3Talent)
             reasons.push_back({"release.reason.talent", {label}});
+        else
+            // The protection of the talent is off: the pet is not free of
+            // the talent, it is still a good fodder, and it goes to the
+            // fodder and not to the pets that are free to go away.
+            optional.push_back({"release.reason.talent_unprotected",
+                                {std::to_string(config.matchedTalentLaborTopN), label}});
     }
     if (pet.mountSpeed > 0) {
         if (pet.speed >= config.minMountSpeedCoeff)
@@ -287,7 +366,6 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     }
 
     // The third level: the pet may be given away, but it is of some use.
-    if (gold.size() == 1) reasons.push_back({"release.reason.one_gold", {}});
     for (const auto level : pet.comprehensionLevels)
         if (level == 7) { reasons.push_back({"release.reason.one_s", {}}); break; }
     for (const auto& text : optional) reasons.emplace_back(text);
@@ -296,6 +374,12 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
         return verdict;
     }
 
+    // The fourth level: the pet is of no use and may be given away.
+    //
+    // A pet with a single gold word is of no use, for the words that are
+    // worth keeping come in more than one, and one is not worth keeping.
+    // The note of it is kept, for the player is to see why the pet is here.
+    if (gold.size() == 1) reasons.push_back({"release.reason.one_gold", {}});
     verdict.tier = Tier::SafeRelease;
     return verdict;
 }
@@ -330,6 +414,8 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                 if (left.grade != right.grade) return left.grade > right.grade;
                 return left.lv > right.lv;
             };
+            // The best one of the species is the one that is kept, so the
+            // one that is better than the one that is kept takes its place.
             std::size_t best = group.second.front();
             for (const auto index : group.second)
                 if (better(pets[index], pets[best])) best = index;

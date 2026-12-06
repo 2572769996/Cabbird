@@ -104,6 +104,8 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
         pet.isFlash = Bool(row.value("is_flash", Json(false)));
         pet.isSpecial = Bool(row.value("is_special", Json(false)));
         pet.canNotRelease = Bool(row.value("can_not_release", Json(false)));
+        // The scan says when it could not tell everything about a pet.
+        pet.uncertain = Bool(row.value("uncertain", Json(false)));
         pet.special = Int(row.value("special", Json(0)));
         pet.mountSpeed = Int(row.value("mount_speed", Json(0)));
         pet.speed = Int(row.value("speed", Json(0)));
@@ -111,6 +113,8 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
         pet.boxName = Text(row.value("box_name", Json("")));
         pet.ranchBlockId = Int(row.value("ranch_block_id", Json(0)));
         pet.workBuildId = Int(row.value("work_build_id", Json(0)));
+        // The id of a building is sixty-four bits, for it is the id of
+        // a building of the game, and it must not be cut down.
         pet.showBuildGuid = Number(row.value("show_build_guid", Json(0)));
         pet.inHomeHub = Bool(row.value("in_home_hub", Json(false)));
         pet.petTalentId = Int(row.value("pet_talent_id", Json(0)));

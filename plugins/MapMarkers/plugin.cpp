@@ -58,6 +58,7 @@ struct Vector3 {
 
 constexpr std::int32_t kChestKind = 1002;
 constexpr std::int32_t kEggKind = 1001;
+constexpr std::int32_t kPhotoKind = 1003;
 constexpr std::int32_t kChestObjectTypes[] = {11, 18, 30, 32, 33, 34, 35, 52};
 
 bool OpenableChest(std::int32_t type) {
@@ -145,7 +146,7 @@ const Kind kKinds[] = {
     {"build", "Bonus building", 9},
     {"elite", "Elite enemy", 26},
     {"elite2", "Enemy challenge", 28},
-    {"photo", "Photo spot", 34},
+    {"photo", "Photo spot", kPhotoKind},
     {"chest", "Chest", kChestKind},
     {"egg", "Kibo egg", kEggKind},
     {"specialpet", "Special kibo", 44},
@@ -153,6 +154,7 @@ const Kind kKinds[] = {
     {"kiboduel", "Kibo duel", 5},
     {"duelcenter", "Kibo duel centre", 40},
     {"npc", "NPC", 3},
+    {"tasknpc", "Task NPC", 34},
     {"entrust", "Entrust", 19},
 };
 
@@ -167,13 +169,14 @@ constexpr std::int32_t kWanted[] = {
     9,   // 建造增效设施
     26,  // 强敌挑战
     28,  // 强敌挑战
-    34,  // 拍照点
+    kPhotoKind,  // 拍照点
     kChestKind, // 宝箱
     44,  // 特殊奇波
     96,  // 神话奇波
     5,   // 奇波对决
     40,  // 奇波对决中心
     3,   // NPC
+    34,  // Task NPC
     19,  // 委托
 };
 
@@ -517,6 +520,9 @@ struct Settings {
             for (const auto& entry : found->items())
                 if (entry.value().is_number_integer())
                     s.enabled[std::stoi(entry.key())] = entry.value().get<int>();
+        // Older local settings shared the photo switch with native type 34.
+        if (!s.enabled.contains(kPhotoKind) && s.enabled.contains(34))
+            s.enabled[kPhotoKind] = s.enabled.at(34);
         return s;
     }
 };
@@ -1129,173 +1135,7 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
     Object* mapData{};
     if (mapDataField) api.il2cpp_field_get_value(table, mapDataField, &mapData);
     if (!mapData) return;
-    const auto read = [&](Object* row, const char* getter) {
-        auto* method = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row), getter, {});
-        std::int32_t value{};
-        if (!method) return value;
-        StructValue(runtime, method, row, value);
-        return value;
-    };
-    // Every area and every kind of goal in it.
-    std::map<std::int32_t, std::map<std::int32_t, std::array<std::uint32_t, 5>>> perArea;
-    Json sample = Json::array();
-    ForEachIntObjectDictionary(runtime, mapData, [&](std::int32_t, Object* list) -> bool {
-        if (!list) return true;
-        Root listRoot(runtime, list);
-        const auto* countMethod = Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32");
-        std::int32_t count{};
-        if (!countMethod || !Value(runtime, countMethod, listRoot.get(), nullptr, count)) return true;
-        const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"},
-            "Azur.Gameplay.Table.TDExplore");
-        if (!item) return true;
-        for (std::int32_t index = 0; index < count; ++index) {
-            Object* row{};
-            void* rowArgs[]{&index};
-            if (!Invoke(runtime, item, listRoot.get(), rowArgs, row) || !row) continue;
-            const auto id = read(row, "get_id");
-            const auto area = read(row, "get_areaid");
-            const auto type = read(row, "get_exploreType");
-            // The pictures of the goal. They are the pictures the map shows
-            // for this kind of goal.
-            std::string icon;
-            {
-                auto* method = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row),
-                    "get_exploreIcon", {});
-                Object* array{};
-                if (method && Invoke(runtime, method, row, nullptr, array) && array) {
-                    const auto length = api.il2cpp_array_length(array);
-                    if (length) {
-                        const auto header = api.il2cpp_array_object_header_size();
-                        auto* base = reinterpret_cast<Object**>(
-                            reinterpret_cast<char*>(array) + header);
-                        for (std::uint32_t iconIndex = 0; iconIndex < length; ++iconIndex) {
-                            Object* text = base[iconIndex];
-                            if (!text) continue;
-                            const auto held = runtime.ReadString(text, 256);
-                            if (!held) continue;
-                            if (!icon.empty()) icon += ",";
-                            icon += *held;
-                        }
-                    }
-                }
-            }
-            // The kibo of the goal. Their numbers are the numbers of the map
-            // nodes, so a goal can be tied to the place it stands in.
-            Json kibo = Json::array();
-            {
-                auto* method = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row),
-                    "get_kibo", {});
-                Object* kiboList{};
-                if (method && Invoke(runtime, method, row, nullptr, kiboList) && kiboList) {
-                    Root kiboRoot(runtime, kiboList);
-                    const auto* kiboCountMethod = Member(runtime, kiboRoot.get(), "get_Count", {},
-                        "System.Int32");
-                    std::int32_t kiboCount{};
-                    if (kiboCountMethod) {
-                        Value(runtime, kiboCountMethod, kiboRoot.get(), nullptr, kiboCount);
-                    }
-                    const auto* kiboItem = Member(runtime, kiboRoot.get(), "get_Item", {"System.Int32"},
-                        "System.Int32");
-                    if (kiboItem) {
-                        for (std::int32_t kiboIndex = 0; kiboIndex < kiboCount && kiboIndex < 40;
-                             ++kiboIndex) {
-                            Object* number{};
-                            void* numberArgs[]{&kiboIndex};
-                            if (!Invoke(runtime, kiboItem, kiboRoot.get(), numberArgs, number)) continue;
-                            std::int32_t value{};
-                            if (!StructValue(runtime, kiboItem, kiboRoot.get(), value)) continue;
-                            if (kibo.size() < 40) kibo.push_back(value);
-                        }
-                    }
-                }
-            }
-            auto& entry = perArea[area][type];
-            ++entry[0];
-            entry[4] += static_cast<std::uint32_t>(kibo.size());
-            const auto found = c.progress_.find(id);
-            if (found != c.progress_.end()) {
-                entry[1] += static_cast<std::uint32_t>(found->second.first);
-                if (found->second.second) ++entry[2];
-                ++entry[3];
-            }
-            if (sample.size() < 12)
-                sample.push_back({id, area, type, found != c.progress_.end()
-                    ? found->second.first : -1,
-                    found != c.progress_.end() && found->second.second, kibo, icon});
-        }
-        return true;
-    });
-    Json summary = Json::object();
-    for (const auto& [area, types] : perArea) {
-        Json entry = Json::object();
-        for (const auto& [type, counts] : types) {
-            entry[std::to_string(type)] = {counts[0], counts[1], counts[2], counts[3], counts[4]};
-        }
-        summary[std::to_string(area)] = std::move(entry);
-    }
-    c.probeJson["explorePerArea"] = std::move(summary);
-    c.probeJson["exploreSample"] = std::move(sample);
-    c.probeJson["progressCount"] = c.progress_.size();
-    // The template of the goals. The template knows the name and the picture
-    // of every kind of goal.
-    {
-        Json templates = Json::array();
-        auto* kindClass = runtime.FindClassAnyImage("Azur.Gameplay.Table", "TDExploreTable");
-        const auto* tpl = kindClass ? runtime.FindMethodBySignature(kindClass,
-            "GetExploreTplByMapId", {"System.Int32", "System.Nullable<System.Int32>"}) : nullptr;
-        if (tpl) {
-            for (std::int32_t mapId = 0; mapId < 320; mapId += 1) {
-                if (mapId != 100 && mapId != 101) continue;
-                std::int32_t area = 100003;
-                void* args[]{&mapId, &area};
-                Object* list{};
-                if (!Invoke(runtime, tpl, nullptr, args, list) || !list) continue;
-                Root listRoot(runtime, list);
-                const auto* countMethod = Member(runtime, listRoot.get(), "get_Count", {},
-                    "System.Int32");
-                std::int32_t count{};
-                if (!countMethod || !Value(runtime, countMethod, listRoot.get(), nullptr, count)) continue;
-                const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"},
-                    "Azur.Gameplay.Table.TDExplore");
-                if (!item) continue;
-                for (std::int32_t index = 0; index < count && index < 6; ++index) {
-                    Object* row{};
-                    void* rowArgs[]{&index};
-                    if (!Invoke(runtime, item, listRoot.get(), rowArgs, row) || !row) continue;
-                    std::int32_t id{};
-                    StructValue(runtime, runtime.FindMethodBySignature(
-                        api.il2cpp_object_get_class(row), "get_id", {}), row, id);
-                    std::string name;
-                    {
-                        auto* method = runtime.FindMethodBySignature(
-                            api.il2cpp_object_get_class(row), "get_exploreName", {});
-                        Object* lang{};
-                        if (method && Invoke(runtime, method, row, nullptr, lang) && lang) {
-                            auto* value = runtime.FindMethodBySignature(
-                                api.il2cpp_object_get_class(lang), "get_value", {});
-                            Object* text{};
-                            if (value && Invoke(runtime, value, lang, nullptr, text) && text) {
-                                const auto held = runtime.ReadString(text, 256);
-                                if (held) name = *held;
-                            }
-                        }
-                    }
-                    std::string icon;
-                    {
-                        auto* method = runtime.FindMethodBySignature(
-                            api.il2cpp_object_get_class(row), "get_exploreIcon", {});
-                        Object* text{};
-                        if (method && Invoke(runtime, method, row, nullptr, text) && text) {
-                            const auto held = runtime.ReadString(text, 256);
-                            if (held) icon = *held;
-                        }
-                    }
-                    templates.push_back({id, name, icon});
-                }
-            }
-        }
-        c.probeJson["goalTemplates"] = std::move(templates);
-    }
+
     // The kinds of goals. Every kind has a picture, and the picture is the
     // one the map shows for that kind.
     {
@@ -1308,11 +1148,8 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
         const auto* petOf = helperClass ? runtime.FindMethodBySignature(helperClass,
             "TryGetExploreConditionPetId",
             {"Azur.Gameplay.Table.TDExplore", "System.Int32&"}) : nullptr;
-        c.probeJson["worldMapOf"] = worldMapOf != nullptr;
-        c.probeJson["petOf"] = petOf != nullptr;
-        Json joins = Json::array();
         if (worldMapOf) {
-            ForEachIntObjectDictionary(runtime, mapData, [&](std::int32_t mapId, Object* list) -> bool {
+            ForEachIntObjectDictionary(runtime, mapData, [&](std::int32_t, Object* list) -> bool {
                 if (!list) return true;
                 Root listRoot(runtime, list);
                 const auto* countMethod = Member(runtime, listRoot.get(), "get_Count", {},
@@ -1348,83 +1185,21 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
                     }
                     if (!nodeId) continue;
                     const auto found2 = c.progress_.find(id);
-                    const bool done = found2 != c.progress_.end() && found2->second.second;
-                    if (joins.size() < 400) joins.push_back({id, nodeId, done});
                     c.goalNode_[id] = nodeId;
-                    c.nodeDone_[nodeId] = done;
+                    if (found2 != c.progress_.end()) c.nodeDone_[nodeId] = found2->second.second;
                 }
                 return true;
             });
         }
-        c.probeJson["goalNodes"] = std::move(joins);
         // The markers that are finished. The game names the node of every
         // goal, and the account says which goals are finished.
-        std::uint32_t matched = 0;
-        std::uint32_t finished = 0;
         for (auto& marker : c.markers_) {
             if (!marker.worldMapId) continue;
             const auto found = c.nodeDone_.find(marker.worldMapId);
             if (found == c.nodeDone_.end()) continue;
-            ++matched;
             marker.hasProgress = true;
             marker.complete = marker.complete || found->second;
-            if (found->second) ++finished;
         }
-        c.probeJson["nodeMatched"] = matched;
-        c.probeJson["nodeFinished"] = finished;
-    }
-    {
-        Json kinds = Json::array();
-        auto* kindClass = runtime.FindClassAnyImage("Azur.Gameplay.Table", "TDExploreTypeTable");
-        Object* kindTable{};
-        if (kindClass) {
-            auto* field = runtime.FindField(kindClass, "s_Instance");
-            if (field) api.il2cpp_field_static_get_value(field, &kindTable);
-        }
-        if (!kindTable && kindClass) {
-            const auto* get = runtime.FindMethodBySignature(kindClass, "GetInstance",
-                {"System.Boolean"});
-            bool force{};
-            void* args[]{&force};
-            if (get) Invoke(runtime, get, nullptr, args, kindTable);
-        }
-        if (kindTable) {
-            Object* enumeratorObject{};
-            if (Invoke(runtime, Member(runtime, kindTable, "GetEnumerator", {}), kindTable, nullptr,
-                    enumeratorObject) && enumeratorObject) {
-                Root root(runtime, enumeratorObject);
-                const auto* moveNext = Member(runtime, root.get(), "MoveNext", {}, "System.Boolean");
-                const auto* current = Member(runtime, root.get(), "get_Current", {},
-                    "System.Collections.Generic.KeyValuePair<System.Int32,Azur.Gameplay.Table.TDExploreType>");
-                for (std::uint32_t guard = 0; guard < 100 && moveNext && current; ++guard) {
-                    bool more{};
-                    if (!StructValue(runtime, moveNext, root.get(), more) || !more) break;
-                    Object* pair{};
-                    if (!StructInvoke(runtime, current, root.get(), pair) || !pair) break;
-                    Root pairRoot(runtime, pair);
-                    const auto* value = Member(runtime, pairRoot.get(), "get_Value", {},
-                        "Azur.Gameplay.Table.TDExploreType");
-                    if (!value) break;
-                    Object* row{};
-                    if (!StructInvoke(runtime, value, pairRoot.get(), row) || !row) break;
-                    std::string icon;
-                    {
-                        auto* method = runtime.FindMethodBySignature(
-                            api.il2cpp_object_get_class(row), "get_exploreIcon", {});
-                        Object* text{};
-                        if (method && Invoke(runtime, method, row, nullptr, text) && text) {
-                            const auto held = runtime.ReadString(text, 256);
-                            if (held) icon = *held;
-                        }
-                    }
-                    std::int32_t id{};
-                    StructValue(runtime, runtime.FindMethodBySignature(
-                        api.il2cpp_object_get_class(row), "get_id", {}), row, id);
-                    kinds.push_back({id, icon});
-                }
-            }
-        }
-        c.probeJson["goalKinds"] = std::move(kinds);
     }
 }
 
@@ -2117,6 +1892,9 @@ Walk Scan(const Runtime& runtime, Context& c) {
         c.scanInitialized_ = true;
         c.markers_.clear();
         c.kinds_.clear();
+        c.progress_.clear();
+        c.goalNode_.clear();
+        c.nodeDone_.clear();
         c.broken_.clear();
         Json ids = Json::array();
         for (const auto id : c.scanMapIds_) ids.push_back(id);
@@ -2183,6 +1961,7 @@ Walk Scan(const Runtime& runtime, Context& c) {
     ReadEggs(runtime, c);
     ReadChests(runtime, c);
     ReadMarkerServerCompletion(runtime, c);
+    MarkFinished(c);
     QueueDump(c);
     if (c.core && c.core->log) {
         std::string detail = "MapMarkers: read " + std::to_string(c.markers_.size()) + " markers";

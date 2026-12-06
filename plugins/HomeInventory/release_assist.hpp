@@ -1,21 +1,20 @@
 // release_assist.hpp -- the release assistant of the pets of the player.
 //
-// The rules are the ones of the "release assistant" of KiboBox, a program of
-// another author: a pet of the warehouse is put into one of four tiers, and
-// the tier says whether it may be given away.
+// The rules that tell of every pet of the warehouse whether it may be given
+// away.  A pet is put into one of four tiers, and the tier says whether it
+// may be given away.
 //
 //   hard_protect    it is in use, or the player has put something into it
 //   value_protect   it is worth keeping
 //   fodder_optional it may be given away, but it is of some use
 //   safe_release    it may be given away
 //
-// The rules are written out here as they were measured, and the code is ours.
 // The game says of every pet whether it may be given away at all, and that
 // answer has the last word: a pet the game protects is never given away.
 //
 // DOMAIN: the pets are read in the game domain, through the runtime callback
 // of the host.  The window is another thread and it reads the list the scan
-// left, which is held under a lock.
+// left, which is published as an immutable snapshot.
 
 #pragma once
 
@@ -40,8 +39,7 @@ std::string_view TierName(Tier tier);
 // The key of the text of a tier.
 std::string_view TierKey(Tier tier);
 
-// The knobs of the rules.  The defaults are the ones of the program the
-// rules were measured on.
+// The knobs of the rules, and the defaults of them.
 struct Config final {
     // The names of the houses whose pets are never given away.  When the list
     // is empty the names are matched by the keywords below.
@@ -78,6 +76,14 @@ struct Config final {
     bool keepOnePerSpecies{true};
     // The species that are never given away.
     std::vector<int> whitelistSpeciesIds;
+    // The forms of the pets that are never given away, for the player has
+    // said so.  The whole line of the evolution of a pet is in the list,
+    // for the forms of it are pets of their own.
+    //
+    // A form is held by its number and not by its name, for the name of a
+    // pet of the game is written with the mark of its quality before it,
+    // and the same form is the same number whether it is of one quality or
+    // of another.
     std::vector<int> protectedPetIds{
         500258, 500259, 500260, 500244, 500245, 500246, 500261, 500262,
         500263, 500020, 500021, 500022, 500319, 500320, 500321, 500167,
@@ -107,6 +113,10 @@ struct Pet final {
     bool isSpecial{};
     // The game itself says that the pet cannot be given away.
     bool canNotRelease{};
+    // Whether something about the pet could not be read.  A pet of which
+    // something is not known may be in use or may be of a rare kind, and
+    // such a pet is never given away.
+    bool uncertain{};
     int special{};
     int mountSpeed{};
     int speed{};
@@ -114,6 +124,8 @@ struct Pet final {
     std::string boxName;
     int ranchBlockId{};
     int workBuildId{};
+    // The id of the building a pet is shown on is sixty-four bits, for
+    // it is the id of a building of the game.
     std::uint64_t showBuildGuid{};
     bool inHomeHub{};
     // The level of every comprehension of the pet.
