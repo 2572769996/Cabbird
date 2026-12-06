@@ -118,7 +118,7 @@ Game=ap
 ```
 
 新安装默认启用并预置 Cabbird 插件源，目录由主仓库的 [`pluginmaster.json`](../../pluginmaster.json) 维护。
-目录初始为空，收录已发布插件后才会出现可安装项；启用源不会自动安装或启用插件。
+预置目录提供已发布的插件模板示例；启用源不会自动安装或启用插件。
 在 **插件 → 第三方插件** 中管理源，地址必须是返回 JSON 数组的 **HTTPS 直链**，不能填写 GitHub 仓库首页。
 
 升级保留已有的 `Cabbird\plugin-repositories.json`，不会覆盖用户的总开关或源列表。

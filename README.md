@@ -94,7 +94,7 @@
 | **已安装** | 启用、停用、重载或卸载插件 |
 | **第三方插件** | 添加、停用或移除插件源 |
 
-新安装默认启用第三方插件目录，并预置 [Cabbird 插件源](https://raw.githubusercontent.com/CabbirdAP/Cabbird/main/pluginmaster.json)。目录初始为空，发布并收录插件后才会显示可安装项。在 **插件 > 第三方插件** 中可以添加、停用或移除 HTTPS 插件源，配置保存在 `Cabbird\plugin-repositories.json`。升级会保留已有配置；旧安装需要手动启用并添加上述直链。详见[配置参考](docs/user-guide/configuration.md#4-plugin-repositoriesjson)。
+新安装默认启用第三方插件目录，并预置 [Cabbird 插件源](https://raw.githubusercontent.com/CabbirdAP/Cabbird/main/pluginmaster.json)，其中包含可安装的插件模板示例。在 **插件 > 第三方插件** 中可以添加、停用或移除 HTTPS 插件源，配置保存在 `Cabbird\plugin-repositories.json`。升级会保留已有配置；旧安装需要手动启用并添加上述直链。详见[配置参考](docs/user-guide/configuration.md#4-plugin-repositoriesjson)。
 
 > [!WARNING]
 > 第三方插件是运行在游戏进程中的原生 DLL。插件列表和插件包目前没有发布者签名；包结构与兼容性校验不能证明插件本身安全。只安装你信任的来源和作者提供的插件。
@@ -150,7 +150,7 @@
 
 仓库 [`examples/`](examples/README.md) 提供四个独立 SDK 示例：C 界面插件、Tick 计数、配置持久化和 Unity 实体检查。插件还可使用[本机网页 API](docs/api-reference/web.md)与 [WebSocket](docs/api-reference/websocket.md)连接外部界面。
 
-新插件可以从 [PluginTemplate](https://github.com/CabbirdAP/PluginTemplate) 的 **Use this template** 创建独立仓库，模板包含 SDK 构建、本地化与发布流程。
+新插件可以从 [CabbirdPluginTemplate](https://github.com/CabbirdAP/CabbirdPluginTemplate) 的 **Use this template** 创建独立仓库，模板包含 SDK 构建、本地化与发布流程。
 
 ## ❤️ 鸣谢
 

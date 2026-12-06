@@ -4,7 +4,7 @@
 [API 参考：约定与总览](../api-reference/README.md) 与
 [生命周期与 Core 服务](../api-reference/lifecycle-and-core.md)，本文只讲怎么把它组装起来。
 
-独立插件仓库可从 [CabbirdAP/PluginTemplate](https://github.com/CabbirdAP/PluginTemplate) 的
+独立插件仓库可从 [CabbirdAP/CabbirdPluginTemplate](https://github.com/CabbirdAP/CabbirdPluginTemplate) 的
 **Use this template** 创建，包含公开 SDK 消费、中文本地化、宿主管理窗口和 GitHub Actions 打包发布。
 
 ## 1. 最小包结构
@@ -333,4 +333,4 @@ write_atomic(...)  /* 校验后原子替换 */
 `https://github.com/OWNER/REPOSITORY/releases/latest/download/pluginmaster.json`
 作为独立源；这条目录链接稳定，目录中的 ZIP 链接仍指向固定版本。
 需要进入预置目录时，提交主仓库 `pluginmaster.json` 的 PR，附上已发布的条目；更新时替换相同
-`InternalName` 的条目。尚未发布的插件与模板示例不进入预置目录。
+`InternalName` 的条目。尚未发布的插件不进入预置目录；模板仓库提供已发布的示例插件供验证完整安装流程。
