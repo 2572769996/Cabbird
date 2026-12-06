@@ -106,15 +106,23 @@ Game=ap
 ```json
 {
   "schemaVersion": 1,
-  "enabled": false,
+  "enabled": true,
   "allowInsecureSources": false,
-  "repositories": []
+  "repositories": [
+    {
+      "url": "https://raw.githubusercontent.com/CabbirdAP/Cabbird/main/pluginmaster.json",
+      "enabled": true
+    }
+  ]
 }
 ```
 
-随包默认**关闭且没有任何源**，所以界面里的 **插件 → 可用** 初始是空的。
-在 **设置 → 第三方插件** 里启用并添加插件源；界面只接受 **HTTPS** 链接
-（`settings.repositories.invalid_url`：插件源链接必须使用 HTTPS）。
+新安装默认启用并预置 Cabbird 插件源，目录由主仓库的 [`pluginmaster.json`](../../pluginmaster.json) 维护。
+目录初始为空，收录已发布插件后才会出现可安装项；启用源不会自动安装或启用插件。
+在 **插件 → 第三方插件** 中管理源，地址必须是返回 JSON 数组的 **HTTPS 直链**，不能填写 GitHub 仓库首页。
+
+升级保留已有的 `Cabbird\plugin-repositories.json`，不会覆盖用户的总开关或源列表。
+旧安装若仍为空，请手动启用第三方插件，添加上述 `raw.githubusercontent.com` 地址并刷新目录。
 
 ## 5. `unity-build-profiles.json`
 

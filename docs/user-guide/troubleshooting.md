@@ -58,8 +58,8 @@
 ## 5. 「可用」页签是空的 / 第三方插件装不上
 
 1. 随包的 [`config/plugin-repositories.json`](../../config/plugin-repositories.json)
-   **默认 `enabled: false` 且没有源**——先到 **设置 → 第三方插件** 启用并添加源；
-2. 链接必须是 **HTTPS**，否则界面直接拒绝（`插件源链接必须使用 HTTPS。`）；
+   默认启用并预置 [Cabbird 插件源](https://raw.githubusercontent.com/CabbirdAP/Cabbird/main/pluginmaster.json)；升级保留旧配置，需在 **插件 → 第三方插件** 检查总开关、源开关和地址，再刷新目录；
+2. 链接必须是返回 JSON 数组的 **HTTPS 直链**，不能使用 GitHub 仓库首页；源尚未收录插件时列表也会为空；
 3. 出现 `第三方插件服务尚未就绪` / `提供者不可用` 时，是宿主侧的仓储服务没有发布，
    不是链接写错；
 4. 缓存目录只能浏览（`缓存目录仅供浏览`），刷新失败时界面会显示失败原因。

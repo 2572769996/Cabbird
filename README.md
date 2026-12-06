@@ -94,7 +94,7 @@
 | **已安装** | 启用、停用、重载或卸载插件 |
 | **第三方插件** | 添加、停用或移除插件源 |
 
-第三方插件默认关闭，运行包不预置插件源。在 **插件 > 第三方插件** 中启用并添加可信的 HTTPS 插件源，配置保存在 `Cabbird\plugin-repositories.json`。详见[配置参考](docs/user-guide/configuration.md#4-plugin-repositoriesjson)。
+新安装默认启用第三方插件目录，并预置 [Cabbird 插件源](https://raw.githubusercontent.com/CabbirdAP/Cabbird/main/pluginmaster.json)。目录初始为空，发布并收录插件后才会显示可安装项。在 **插件 > 第三方插件** 中可以添加、停用或移除 HTTPS 插件源，配置保存在 `Cabbird\plugin-repositories.json`。升级会保留已有配置；旧安装需要手动启用并添加上述直链。详见[配置参考](docs/user-guide/configuration.md#4-plugin-repositoriesjson)。
 
 > [!WARNING]
 > 第三方插件是运行在游戏进程中的原生 DLL。插件列表和插件包目前没有发布者签名；包结构与兼容性校验不能证明插件本身安全。只安装你信任的来源和作者提供的插件。
@@ -137,7 +137,7 @@
 
 - **按 `Insert` 没反应？** 在启动器 **设置 > 启动设置** 修改主窗口快捷键；若用 `Delete` 隐藏过全部界面，再按一次恢复。
 - **找不到 IL2CPP 导出？** 在游戏内 **设置 > 高级** 开启开发者模式。
-- **“可用”里没有插件？** 到 **插件 > 第三方插件** 启用并添加可信插件源，再刷新目录。
+- **“可用”里没有插件？** 到 **插件 > 第三方插件** 检查总开关和源地址，再刷新目录；源尚未收录插件时列表也会为空。
 - **插件加载失败？** 确认插件目录包含 `manifest.json` 和 `plugin.dll`；游戏更新后，依赖的 Profile 或服务可能需要重新适配，可在 **诊断** 中查看原因。
 - **日志在哪？** 运行包的 `Cabbird\logs\cabbird-runtime.jsonl` 记录宿主与插件日志，`Cabbird\cabbird-platform.log` 记录界面与渲染问题。
 
@@ -149,6 +149,8 @@
 - [贡献指南](docs/developer-guide/contributing.md) — 工作流、ABI 约定与验证要求
 
 仓库 [`examples/`](examples/README.md) 提供四个独立 SDK 示例：C 界面插件、Tick 计数、配置持久化和 Unity 实体检查。插件还可使用[本机网页 API](docs/api-reference/web.md)与 [WebSocket](docs/api-reference/websocket.md)连接外部界面。
+
+新插件可以从 [PluginTemplate](https://github.com/CabbirdAP/PluginTemplate) 的 **Use this template** 创建独立仓库，模板包含 SDK 构建、本地化与发布流程。
 
 ## ❤️ 鸣谢
 
