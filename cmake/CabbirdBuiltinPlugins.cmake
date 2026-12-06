@@ -1,6 +1,44 @@
 # Built-in package declarations. cabbird_add_plugin owns staging and installation.
 
 if(CABBIRD_BUILD_BUILTIN_PLUGINS)
+cabbird_add_plugin(RouteCapture
+    SOURCES plugins/RouteCapture/plugin.cpp
+        plugins/RouteCapture/common/src/kibo_points.cpp
+        plugins/RouteCapture/common/src/lua_bridge.cpp
+        plugins/RouteCapture/common/src/lua_modules.cpp
+        plugins/RouteCapture/common/src/managed.cpp
+        plugins/RouteCapture/common/src/teleport.cpp
+    MANIFEST plugins/RouteCapture/manifest.json
+    PACKAGE_NAME RouteCapture)
+target_include_directories(RouteCapture PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/RouteCapture")
+target_link_libraries(RouteCapture PRIVATE nlohmann_json::nlohmann_json advapi32)
+target_compile_options(RouteCapture PRIVATE /utf-8)
+
+# Embed the very same source assets shipped in the package. A clone builds without
+# an external dump, data checkout, Python installation or another CMake project.
+foreach(route_source IN ITEMS lua data)
+    if(route_source STREQUAL "lua")
+        set(route_pattern "*.lua")
+        set(route_namespace lua_sources)
+    else()
+        set(route_pattern "*.tsv")
+        set(route_namespace data_sources)
+    endif()
+    set(route_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/assets/${route_source}")
+    file(GLOB route_assets CONFIGURE_DEPENDS "${route_directory}/${route_pattern}")
+    set(route_header "${CMAKE_CURRENT_BINARY_DIR}/generated/RouteCapture/azur/embedded_${route_source}.hpp")
+    add_custom_command(OUTPUT "${route_header}"
+        COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${route_directory}"
+            "-DPATTERN=${route_pattern}" "-DNAMESPACE=${route_namespace}"
+            "-DOUTPUT=${route_header}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+        DEPENDS ${route_assets} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+        VERBATIM)
+    target_sources(RouteCapture PRIVATE "${route_header}")
+endforeach()
+
 cabbird_add_plugin(HomeInventory
     SOURCES plugins/HomeInventory/plugin.cpp plugins/HomeInventory/release_assist.cpp
         plugins/HomeInventory/release_scan.cpp

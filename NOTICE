@@ -53,3 +53,8 @@ source components by this repository.
 The bundled StatusBar plugin is ported from Anomaly's StatusBar by b1ank under
 AGPL-3.0-only. Its Material Symbols Rounded font subset is redistributed under
 Apache-2.0, with the full license in the plugin's assets/MaterialSymbols-LICENSE.txt.
+
+The bundled RouteCapture plugin is ported from LA-Sakuya/Cabbird's AzurPlugins,
+commit 097f60f4c5228c42ec6f83b9bbf930ca4fac15ba, by Azur under AGPL-3.0-only.
+Its Kibo-derived capture logic, managed bridge, teleport implementation and spawn
+catalog are included in plugins/RouteCapture with Japanese client adaptations.
