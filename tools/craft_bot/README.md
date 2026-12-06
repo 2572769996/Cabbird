@@ -1,8 +1,8 @@
 # 星结卡自动制作
 
-Kibo PR20 的图像识别制作工具。Release 已附带 Kibo/tools/automation/KiboAutomation.exe，使用集成菜单时不需要安装 Python。
+由 Kibo PR20 移植的图像识别制作工具。Cabbird 运行包附带 `Cabbird/tools/automation/CabbirdAutomation.exe`，使用集成菜单时不需要安装 Python。
 
-## 在 Kibo 中使用
+## 在 RouteCapture 中使用
 
 在捕捉页开启自动制作并设置星结卡数量阈值，命令框留空即可使用随包程序。每轮结束且卡片数量低于阈值时，打开制作界面，选择精美的星结卡、MAX，点击开始生产四次后退出。
 
@@ -10,7 +10,7 @@ Kibo PR20 的图像识别制作工具。Release 已附带 Kibo/tools/automation/
 
 自定义命令可包含 {result}（结果文件路径）。示例：
 
-    "Kibo/tools/automation/KiboAutomation.exe" --task craft --once --pid 1234 --result result.txt
+    "Cabbird/tools/automation/CabbirdAutomation.exe" --task craft --once --pid 1234 --result result.txt
 
 ## 从源码运行
 
