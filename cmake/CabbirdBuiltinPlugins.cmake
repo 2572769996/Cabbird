@@ -104,6 +104,12 @@ cabbird_add_plugin(GodMode
     MANIFEST plugins/GodMode/manifest.json
     PACKAGE_NAME GodMode)
 
+cabbird_add_plugin(BuffTools
+    SOURCES plugins/BuffTools/plugin.cpp
+    MANIFEST plugins/BuffTools/manifest.json
+    PACKAGE_NAME BuffTools)
+target_link_libraries(BuffTools PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(NoCameraFade
     SOURCES plugins/NoCameraFade/plugin.cpp
     MANIFEST plugins/NoCameraFade/manifest.json

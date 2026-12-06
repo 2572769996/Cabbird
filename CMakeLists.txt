@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-set(CABBIRD_RELEASE_VERSION "1.4.1" CACHE STRING "Release version used to configure Cabbird")
+set(CABBIRD_RELEASE_VERSION "1.5.0" CACHE STRING "Release version used to configure Cabbird")
 include(cmake/cabbird_version.cmake)
 cabbird_resolve_version("${CABBIRD_RELEASE_VERSION}" CABBIRD_PROJECT_VERSION CABBIRD_VERSION_STRING)
 project(Cabbird VERSION "${CABBIRD_PROJECT_VERSION}" LANGUAGES C CXX ASM_MASM)

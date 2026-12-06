@@ -1,5 +1,5 @@
 [remote.github]
-owner = "1bananachicken"
+owner = "2572769996"
 repo = "Cabbird"
 
 [changelog]
@@ -59,10 +59,7 @@ body = """
 """
 
 footer = """
-## 国内下载源
-
-- [夸克网盘](https://pan.quark.cn/s/3316cb4a25e0?pwd=G4SC) 提取码: G4SC
-- [百度网盘](https://pan.baidu.com/s/1TsfvjgpcgGa0neNu1DlwUQ?pwd=24kt) 提取码: 24kt
+项目地址：https://github.com/2572769996/Cabbird
 """
 
 [git]
