@@ -60,7 +60,7 @@ std::atomic<int> g_intent{};
 std::mutex g_status_mutex;
 std::string g_status;
 std::uint64_t g_reported_refusals{}; // Game only, once per category and phase/enable cycle.
-std::uint32_t g_reported_other_player_reports{}; // Game only: first missing/present local report and remote request per enable cycle.
+std::uint32_t g_reported_replay_reports{}; // Game only: player/monster report categories per enable cycle.
 std::chrono::steady_clock::time_point g_next_bind{}, g_next_roster{};
 std::mutex g_selection_mutex;
 damage_replay::PlayerRosterReader g_roster_reader;
@@ -769,12 +769,16 @@ CabbirdStatusV1 CABBIRD_CALL ReadRoster(void* raw, const CabbirdIl2CppApiV1* api
     } catch (...) { return Error(CABBIRD_STATUS_V1_FAILED, "player roster query failed"); }
 }
 void RefreshRoster(std::chrono::steady_clock::time_point now) {
+    // snapshot() keeps the host's on-demand player sampler alive for 250 ms.
+    // Poll on Game ticks; only the expensive IL2CPP roster query is throttled.
+    // Polling both every 500 ms expires demand and clears the sample each time.
+    Controlled controlled;
+    const bool player_ready = ControlledNow(controlled);
     if (now < g_next_roster) return;
     g_next_roster = now + std::chrono::milliseconds(500);
-    Controlled controlled;
     RosterJob job;
     auto status = Ok();
-    if (ControlledNow(controlled)) status = g_il2cpp->with_runtime(g_il2cpp->user, ReadRoster, &job);
+    if (player_ready) status = g_il2cpp->with_runtime(g_il2cpp->user, ReadRoster, &job);
     bool changed{};
     const auto peer_count = job.value.count;
     std::string entities;
@@ -958,7 +962,7 @@ std::int32_t ReceiverMainControl(std::uintptr_t receiver) {
     if (!Read(receiver, g_compatibility.layout.receiver_data, data) || !data) return -1;
     return NativeCall<bool(CABBIRD_CALL*)(std::uintptr_t, std::uintptr_t)>(MainControl)(data, MethodIdentity(MainControl)) ? 1 : 0;
 }
-void ReportEvidence(const Source& source, const Lifetime& lifetime, std::uint32_t extra_calls, bool entry_requested, std::int32_t receiver_main_control,
+void ReportEvidence(bool monster, const Source& source, const Lifetime& lifetime, std::uint32_t extra_calls, bool entry_requested, std::int32_t receiver_main_control,
                     const ReportObservation& original, const ReportObservation& extra) {
     const auto detail = std::string("originalUniqueId=") + std::to_string(original.expected_unique) +
         "; originalMatched=" + std::to_string(original.matched) + "; lastReportUniqueId=" + std::to_string(extra.last_unique) +
@@ -970,7 +974,9 @@ void ReportEvidence(const Source& source, const Lifetime& lifetime, std::uint32_
         std::to_string(extra_calls), std::to_string(original.reports), std::to_string(extra.reports),
         std::to_string(extra.matched), std::to_string(extra.hp_change)};
     const std::string_view values[]{numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5], numbers[6], detail};
-    const auto message = g_text.Format("diagnostic.other-player-reports",
+    const auto message = monster ? g_text.Format("diagnostic.monster-reports",
+        "Monster replay evidence: sourcePlayer={0}, receiver={1}, extraCalls={2}, originalReports={3}, extraReports={4}, matchingReports={5}, extraHpChange={6}; {7}", values) :
+        g_text.Format("diagnostic.other-player-reports",
         "Other-player replay evidence: sourcePlayer={0}, receiver={1}, extraCalls={2}, originalReports={3}, extraReports={4}, matchingReports={5}, extraHpChange={6}; {7}", values);
     g_core->log(g_core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
 }
@@ -1093,15 +1099,20 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
         Source source; Lifetime before; Controlled controlled;
         const char* phase = "before_original"; std::uint32_t repeat_index{};
         try {
-            if (!ControlledNow(controlled)) { original_called = true; original(receiver, element, method_info); return; }
+            if (!ControlledNow(controlled)) {
+                Refuse(Refusal::PlayerChanged, source, before, controlled, phase, 0);
+                original_called = true; original(receiver, element, method_info); return;
+            }
             Refusal refusal = Refusal::SourceRead;
             const auto& layout = g_compatibility.layout;
             if (!Read(element, layout.source_entity, source.entity) ||
                 !Read(element, layout.source_player, source.player) || !Read(element, layout.attacker_entity, source.attacker)) {
+                Refuse(Refusal::SourceRead, source, before, controlled, phase, 0);
                 original_called = true; original(receiver, element, method_info); return;
             }
             damage_replay::PlayerRoster roster;
             if (!CurrentRoster(controlled, roster)) {
+                Refuse(Refusal::PlayerChanged, source, before, controlled, "roster", 0);
                 original_called = true; original(receiver, element, method_info); return;
             }
             const auto classify = [&](bool type_known, std::int32_t type) {
@@ -1138,10 +1149,12 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
             }
 
             if (!Snapshot(receiver, element, before, refusal)) {
+                Refuse(refusal, source, before, controlled, phase, 0);
                 original_called = true; original(receiver, element, method_info); return;
             }
             CabbirdIl2CppClassV1* klass{};
             if (!Read(element, layout.object_class, klass) || klass != g_damage_class) {
+                Refuse(Refusal::Unsupported, source, before, controlled, phase, 0);
                 original_called = true; original(receiver, element, method_info); return;
             }
 
@@ -1191,10 +1204,12 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
 
             HitPayload payload;
             if (!ReadPayload(element, payload)) {
+                Refuse(Refusal::PayloadRead, source, before, controlled, phase, 0);
                 original_called = true; original(receiver, element, method_info); return;
             }
             const auto receiver_main_control = (other_player || monster) ? ReceiverMainControl(receiver) : 1;
             if (receiver_main_control < 0) {
+                Refuse(Refusal::ReceiverRead, source, before, controlled, phase, 0);
                 original_called = true; original(receiver, element, method_info); return;
             }
             const bool remote_target = (other_player || monster) && receiver_main_control == 0;
@@ -1206,10 +1221,12 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
             auto pending = CopyFresh(receiver, element, payload, before, pending_lifetime, refusal,
                 other_player || (monster && !remote_target));
             if (!pending.Get()) {
+                Refuse(refusal, source, before, controlled, phase, 0);
                 original_called = true; original(receiver, element, method_info); return;
             }
-            const auto complete_category = receiver_main_control == 0 ? 8U : 2U;
-            const bool observe = other_player && !(g_reported_other_player_reports & complete_category);
+            const auto report_shift = monster ? 4U : 0U;
+            const auto complete_category = (receiver_main_control == 0 ? 8U : 2U) << report_shift;
+            const bool observe = (other_player || monster) && !(g_reported_replay_reports & complete_category);
             ReportObservation original_report, extra_report;
             original_report.expected_unique = before.unique_id;
             std::uint32_t extra_calls{};
@@ -1281,10 +1298,10 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
                 pending = std::move(next); pending_lifetime = next_lifetime;
             }
             if (observe) {
-                const auto category = extra_report.matched ? 2U : extra_report.remote_matched ? 8U : receiver_main_control == 0 ? 4U : 1U;
-                if (!(g_reported_other_player_reports & category)) {
-                    g_reported_other_player_reports |= category;
-                    ReportEvidence(source, before, extra_calls, entry_requested, receiver_main_control, original_report, extra_report);
+                const auto category = (extra_report.matched ? 2U : extra_report.remote_matched ? 8U : receiver_main_control == 0 ? 4U : 1U) << report_shift;
+                if (!(g_reported_replay_reports & category)) {
+                    g_reported_replay_reports |= category;
+                    ReportEvidence(monster, source, before, extra_calls, entry_requested, receiver_main_control, original_report, extra_report);
                 }
             }
         } catch (...) {
@@ -1384,7 +1401,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         g_compatibility = {}; g_method_identity = nullptr; g_native_identity = {};
         g_damage_class = nullptr; g_hurt_class = nullptr; g_buff_class = nullptr; g_damage_runtime_type = nullptr; g_type_handle = nullptr;
         g_game_thread.store(0); g_applying = false; g_status.clear();
-        g_reported_refusals = 0; g_reported_other_player_reports = 0; g_next_bind = {}; g_next_roster = {};
+        g_reported_refusals = 0; g_reported_replay_reports = 0; g_next_bind = {}; g_next_roster = {};
         g_roster_reader = {}; g_roster = {}; g_selections = {}; g_roster_generation = 0; g_roster_owner = 0;
         CabbirdGenerationHandleV1 registration{};
         auto status = g_config->register_schema(g_config->user, StringView(kSettingsId), 1,
@@ -1432,7 +1449,7 @@ void CABBIRD_CALL Update(void*, double) {
         if (!g_running.load()) return;
         if (g_compatibility.ready) RefreshRoster(std::chrono::steady_clock::now());
         const auto intent = g_intent.exchange(0);
-        if (intent == 1) { g_reported_refusals = 0; g_reported_other_player_reports = 0; g_next_bind = {}; }
+        if (intent == 1) { g_reported_refusals = 0; g_reported_replay_reports = 0; g_next_bind = {}; }
         if (!Enabled(g_settings.load())) {
             if (g_hook_slot.handle.id || g_hurt_slot.handle.id || g_buff_slot.handle.id) static_cast<void>(RemoveHook());
             return;
@@ -1531,6 +1548,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.damage-replay"), StringView("Damage Replay"), StringView("Cabbird"),
-        StringView("1.2.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("1.2.1"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

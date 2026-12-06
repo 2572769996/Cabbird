@@ -5,7 +5,7 @@
   "description": "Repeats validated native damage events with per-player counts and selectable monster-hit recipients.",
   "author": "Cabbird",
   "license": "AGPL-3.0-only",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
