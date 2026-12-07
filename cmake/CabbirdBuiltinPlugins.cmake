@@ -260,6 +260,12 @@ cabbird_add_plugin(GlobalSpeed
     PACKAGE_NAME GlobalSpeed)
 target_link_libraries(GlobalSpeed PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(CharacterScale
+    SOURCES plugins/CharacterScale/plugin.cpp
+    MANIFEST plugins/CharacterScale/manifest.json
+    PACKAGE_NAME CharacterScale)
+target_link_libraries(CharacterScale PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(AlwaysCrit
     SOURCES plugins/AlwaysCrit/plugin.cpp
     MANIFEST plugins/AlwaysCrit/manifest.json
