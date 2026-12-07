@@ -1,5 +1,6 @@
 #pragma once
 #include "settings.hpp"
+#include "upkeep.hpp"
 #include "cabbird/plugin_support/native_capture.hpp"
 #include "cabbird/plugin_support/native_aura.hpp"
 #include "cabbird/plugin_support/xlua_values.hpp"
@@ -29,7 +30,7 @@ class Engine final {
     static constexpr auto kHandle = cabbird::plugins::native::kCaptureHandle;
     static constexpr auto kWorld = cabbird::plugins::native::kCaptureWorld;
     static constexpr auto kManager = cabbird::plugins::native::kCaptureManager;
-    struct Row : Creature { int dex{-1}; double distance{}; };
+    struct Row : Creature { int dex{-1}; double distance{}; bool rare{}; };
     struct Point { Vec3 position{}; std::string name; int pet{}, id{}; bool live{}; };
     struct Flight {
         std::uint64_t token{}; Row row; std::uint32_t ball{};
@@ -39,13 +40,16 @@ class Engine final {
     struct Kill { Row row; int world{}, hits{}; bool weaken{}; };
     struct Round {
         std::vector<Vec3> stops; std::size_t index{};
+        std::vector<Spot> source;  // the recorded stops this round was built from
         enum Phase { Travel, Settle, Capture, Finish } phase{Travel};
-        Clock::time_point settle_until{}, next_submit{}, finish_at{};
+        Clock::time_point settle_until{}, next_submit{}, finish_at{}, landed{};
         bool release_done{}, craft_done{}, travelled{}, activity{};
     };
 public:
-    void Bind(const cabbird::sdk::Localizer& text) noexcept { text_ = &text; }
-    void Configure(cabbird::plugins::native_aura::Compatibility value) { aura_.Configure(value); compatibility_ = value; }
+    void Bind(const cabbird::sdk::Localizer& text) noexcept { text_ = &text; upkeep_.Bind(text); }
+    void Configure(cabbird::plugins::native_aura::Compatibility value, std::uint32_t rareRarity) {
+        aura_.Configure(value); compatibility_ = value; rare_rarity_ = rareRarity;
+    }
     void Catalog(const azur::KiboCatalog& catalog) {
         aliases_.clear(); localized_species_.clear(); localized_index_ = 0;
         for (const auto& point : catalog.Points()) {
@@ -82,6 +86,7 @@ public:
         const auto attempt = [&](auto&& operation) { try { operation(); } catch (...) { if (!first) first = std::current_exception(); } };
         attempt([&] { drained = transactions_.Stop(r); });
         attempt([&] { aura_.Stop(r.Api()); });
+        upkeep_.Stop(r);
         ResetScan(r); target_.reset(); point_target_.reset(); kill_.reset(); kill_queue_.clear();
         if (drained) flights_.clear();
         if (!settings.resumeTimer) Resume();
@@ -99,8 +104,9 @@ public:
         attempts_total_ = caught_total_ = failed_total_ = kill_total_ = teleport_total_ = 0; last_error_.clear();
         dex_.clear(); empty_stops_.clear(); rows_.clear(); return true;
     }
+    [[nodiscard]] bool RewardMuting(Clock::time_point now) const noexcept { return upkeep_.Muting(now); }
     void Refresh(Runtime& r) { ResetScan(r); rows_.clear(); next_scan_ = {}; next_cards_ = {}; dex_.clear(); }
-    void Enabled() noexcept { check_storage_ = true; }
+    void Enabled() noexcept { check_storage_ = true; run_caught_ = 0; upkeep_.Restart(); }
     void TaskFinished(std::chrono::duration<double> elapsed) {
         const auto duration = std::chrono::duration_cast<Clock::duration>(elapsed);
         if (round_started_ != Clock::time_point{}) round_started_ += duration;
@@ -112,6 +118,11 @@ public:
     std::string Tick(Runtime& r, const Settings& s, bool arrived) {
         const auto now = Clock::now();
         if (arrived) Arrival(r, s, now);
+        if (flights_.empty()) Upkeep(r, s, now);
+        if (s.captureLimit > 0 && run_caught_ >= static_cast<std::uint64_t>(s.captureLimit) && flights_.empty() &&
+            (!s.releaseCaught || !upkeep_.Busy(now)))
+            return "stop|" + F("status.capture_limit", "Captured {0} this run, the limit is {1}; stopped",
+                               {std::to_string(run_caught_), std::to_string(s.captureLimit)});
         if (check_storage_) {
             check_storage_ = false;
             if (mode_ != 6 && (s.killOnFull || s.autoRelease)) {
@@ -120,7 +131,7 @@ public:
                     return "killmode|0|" + T("lua.message_116", "Storage threshold reached; switching to kill");
                 if (!s.killOnFull && s.autoRelease && stored >= s.releaseThreshold) return "release|";
             }
-            if (s.autoCraft && CardCount(r, PickBall(r, s, nullptr, true)) < s.craftThreshold) return "craft|";
+            if (s.autoCraft && !QuickCraft(s) && CardCount(r, PickBall(r, s, nullptr, true)) < s.craftThreshold) return "craft|";
         }
         if (kill_) return KillTick(r, s, now);
         if (!flights_.empty() && mode_ != 5 && mode_ != 6)
@@ -141,29 +152,29 @@ public:
         // Explicit kill list has priority, but specials and capture-listed names
         // are protected. Every hit re-resolves world and UUID again in KillTick.
         if (mode_ != 4) for (auto& row : rows_) {
-            if (Blocked(row, s) || !row.hostile || row.specialType || !KillListed(row, s)) continue;
+            if (Blocked(row, s) || !row.hostile || Protected(row) || !KillListed(row, s)) continue;
             if (row.distance <= (mode_ == 1 ? std::max<double>(radius, 120) : radius)) return StartKill(row, s, now);
         }
         for (auto& row : rows_) {
             if (Blocked(row, s)) continue;
-            if (row.specialType && mode_ != 4 && row.distance <= std::max<double>(radius, 150)) {
+            if (Protected(row) && mode_ != 4 && row.distance <= std::max<double>(radius, 150)) {
                 if (RecordOnly(row, s)) { Record(row); visited_.insert(row.uuid); continue; }
-                if (!selected || !selected->specialType || row.distance < selected->distance) selected = &row;
+                if (!selected || !Protected(*selected) || row.distance < selected->distance) selected = &row;
             }
         }
         if (!selected) for (auto& row : rows_) {
-            if (Blocked(row, s) || (row.specialType && mode_ != 4) || (s.skipAir && std::abs(row.position.y-origin_.y)>12)) continue;
+            if (Blocked(row, s) || (Protected(row) && mode_ != 4) || (s.skipAir && std::abs(row.position.y-origin_.y)>12)) continue;
             const bool named = CaptureListed(row, s);
             const bool full = row.dex >= s.dexLimit;
             bool capture{};
             if (mode_ == 1) {
                 capture = named || (s.mapUnfilled && row.dex >= 0 && !full && row.distance <= std::max<double>(radius, 60));
-                if (named && s.killNonSpecial && row.hostile) return StartKill(row, s, now);
-                if (!capture && s.killOthers && row.hostile && row.distance <= s.killRadius && (!s.killSkipUnfilled || full) && !other_victim)
+                if (named && s.killNonSpecial && row.hostile && !row.rare) return StartKill(row, s, now);
+                if (!capture && s.killOthers && row.hostile && !row.rare && row.distance <= s.killRadius && (!s.killSkipUnfilled || full) && !other_victim)
                     other_victim = &row;
             } else if (mode_ == 4) capture = named;
             else {
-                if (s.killDexFull && full && row.hostile && row.distance <= s.killRadius) return StartKill(row, s, now);
+                if (s.killDexFull && full && row.hostile && !row.rare && row.distance <= s.killRadius) return StartKill(row, s, now);
                 capture = !full && row.distance <= (mode_ == 2 ? std::min<double>(radius*2,120) : radius);
             }
             if (!capture || !DexEligible(row, s)) continue;
@@ -313,6 +324,33 @@ private:
         }
     }
     bool CaptureListed(const Row& row,const Settings& s)const{return Named(s.targets,row.name,row.petId);}
+    // Specials and rare species (TDPet.petrare from the profile's rarePetRarity) are never killed.
+    static bool Protected(const Row& row){return row.specialType||row.rare;}
+    bool Rare(Runtime& r,int pet){
+        if(pet<=0||!rare_rarity_||rare_rarity_>INT32_MAX)return false;
+        if(const auto found=rare_.find(pet);found!=rare_.end())return found->second;
+        bool silent=false;
+        auto* row=r.Invoke(r.Method("Azur.Gameplay.Table.TDPetTable","GetData","Azur.Gameplay.Table.TDPet",
+            {"System.Int32","System.Boolean"},true),nullptr,{&pet,&silent});
+        const bool rare=row&&r.Value<int>(r.Invoke(r.Method("Azur.Gameplay.Table.TDPet","get_id","System.Int32"),row))==pet&&
+            r.Value<std::int32_t>(r.Invoke(r.Method("Azur.Gameplay.Table.TDPet","get_petrare","System.Int32"),row))>=static_cast<std::int32_t>(rare_rarity_);
+        return rare_[pet]=rare;
+    }
+    void Upkeep(Runtime& r,const Settings& s,Clock::time_point now){
+        if(!s.releaseCaught&&!(s.autoCraft&&QuickCraft(s)))return;
+        const auto note=[&](std::string line){Note(std::move(line));};
+        try{
+            if(s.releaseCaught)upkeep_.Release(r,now,run_caught_,[&](int pet){return Rare(r,pet);},note);
+            if(s.autoCraft&&QuickCraft(s)){
+                const auto card=s.craftItem?s.craftItem:PickBall(r,s,nullptr,true);
+                upkeep_.Craft(r,card,CardCount(r,card),s.craftThreshold,now,note);
+            }
+            upkeep_error_.clear();
+        }catch(const std::exception& error){
+            if(upkeep_error_!=error.what())Note(F("log.upkeep_failed","Release or card crafting failed: {0}",{error.what()}));
+            upkeep_error_=error.what();
+        }
+    }
     bool KillListed(const Row& row,const Settings& s)const{return Named(mode_==6&&s.killTargets.empty()?s.targets:s.killTargets,row.name,row.petId)&&(mode_==6||!CaptureListed(row,s));}
     bool Blocked(const Row& row,const Settings& s)const{return visited_.contains(row.uuid)||(row.boss&&s.skipBoss)||
         (compatibility_.blockedPetId&&row.petId==static_cast<int>(compatibility_.blockedPetId))||
@@ -376,13 +414,14 @@ private:
             auto* list=r.Invoke(r.Method(kEntities,"GetAllMonsters","System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>",{},true));
             cabbird::plugins::native::Require(list!=nullptr,"Live capture entities are unavailable");
             scan_=r.Api().v1.il2cpp_gchandle_new(list,false);cabbird::plugins::native::Require(scan_!=nullptr,"Capture scan root is unavailable");scan_index_=dex_index_=0;scan_rows_.clear();scan_origin_=origin_;
+            scan_started_=now;
         }
         auto* list=r.Api().v1.il2cpp_gchandle_get_target(scan_);cabbird::plugins::native::Require(list!=nullptr,"Capture scan root was released");
         auto* cls=r.Api().v1.il2cpp_object_get_class(list);
         const auto count=r.Value<int>(r.Invoke(r.Method(cls,"get_Count","System.Int32"),list));
         cabbird::plugins::native::Require(count>=0&&count<=100000,"Live capture entity count is invalid");
-        unsigned heavy{};
-        for(unsigned budget{};scan_index_<static_cast<std::size_t>(count)&&budget<16&&heavy<4;++budget){
+        unsigned heavy{};const auto batch=static_cast<unsigned>(std::clamp(s.scanBatch,1,32));
+        for(unsigned budget{};scan_index_<static_cast<std::size_t>(count)&&budget<batch*4&&heavy<batch;++budget){
             auto index=static_cast<int>(scan_index_++);auto* handle=r.Invoke(r.Method(cls,"get_Item",kHandle,{"System.Int32"}),list,{&index});
             auto* data=cabbird::plugins::native::CaptureData(r,handle);if(!data)continue;
             const auto p=r.Value<Vec3>(r.Invoke(r.Method(r.Api().v1.il2cpp_object_get_class(data),"GetPosition","UnityEngine.Vector3"),data),"UnityEngine.Vector3");
@@ -396,16 +435,17 @@ private:
             AddAlias(creature->petId, creature->name);
             if(scan_points_.size()<200)scan_points_.push_back({creature->position,creature->name,creature->petId,-creature->entityId,true});
             if(!in_range)continue;
-            Row row;static_cast<Creature&>(row)=std::move(*creature);row.distance=std::sqrt(Squared(row.position,origin_));
+            Row row;static_cast<Creature&>(row)=std::move(*creature);row.distance=std::sqrt(Squared(row.position,origin_));row.rare=Rare(r,row.petId);
             if(RecordOnly(row,s)){Record(row);visited_.insert(row.uuid);}scan_rows_.push_back(std::move(row));
         }
         if(scan_index_<static_cast<std::size_t>(count))return;
         if(!dex_index_){std::stable_sort(scan_rows_.begin(),scan_rows_.end(),[](const Row& a,const Row& b){return a.distance<b.distance;});if(scan_rows_.size()>80)scan_rows_.resize(80);}
-        for(unsigned budget{};dex_index_<scan_rows_.size()&&budget<4;++budget,++dex_index_){
+        for(unsigned budget{};dex_index_<scan_rows_.size()&&budget<batch;++budget,++dex_index_){
             auto& row=scan_rows_[dex_index_];row.dex=LookupDex(r,row.petId,false);
         }
         if(dex_index_<scan_rows_.size())return;
-        rows_=std::move(scan_rows_);live_points_=std::move(scan_points_);ResetScan(r);next_scan_=now+std::chrono::seconds(2);
+        rows_=std::move(scan_rows_);live_points_=std::move(scan_points_);rows_started_=scan_started_;ResetScan(r);
+        next_scan_=now+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(std::clamp(s.scanGapSeconds,.2f,10.f)));
     }
     void BuildPoints(const Settings& s,const azur::KiboCatalog& catalog){
         if(!aliases_ready_)Catalog(catalog);
@@ -451,7 +491,7 @@ private:
         }
         if(s.requireCatchable&&!row.catchable&&!row.specialType){visited_.insert(row.uuid);target_.reset();return "idle";}
         row.dex=LookupDex(r,row.petId,true);
-        if(!DexEligible(row,s)||(mode_!=1&&mode_!=4&&mode_!=5&&mode_!=6&&!row.specialType&&row.dex>=s.dexLimit)){
+        if(!DexEligible(row,s)||(mode_!=1&&mode_!=4&&mode_!=5&&mode_!=6&&!Protected(row)&&row.dex>=s.dexLimit)){
             visited_.insert(row.uuid);target_.reset();return "idle";
         }
         StartFlight(r,s,row);target_.reset();return "busy|"+T("lua.message_097","Capture submitted; waiting for confirmation");
@@ -498,9 +538,10 @@ private:
             }
             if(!done){++it;continue;}
             const auto row=it->row;const auto after=LookupDex(r,row.petId,true);
-            if(success){++caught_total_;visited_.insert(row.uuid);attempts_.erase(row.uuid);}
+            if(success){++caught_total_;++run_caught_;visited_.insert(row.uuid);attempts_.erase(row.uuid);}
             else{
                 ++failed_total_;last_error_=error;const auto count=++attempts_[row.uuid];
+                Note(F("log.capture_failed","Capture failed: {0} ({1})",{row.name,error}));
                 if(count>=(mode_==5||mode_==6?s.spotAttempts:5)&&(!(mode_==5||mode_==6)||!row.specialType))visited_.insert(row.uuid);
                 else if(mode_!=5&&mode_!=6)target_=row;
             }
@@ -530,19 +571,22 @@ private:
         }
         if(++job.hits>(job.weaken?20:50)){visited_.insert(job.row.uuid);kill_.reset();return "idle";}
         if(Squared(origin_,current->position)>std::pow(mode_==5||mode_==6?s.spotKillRadius:s.killRadius,2))return Travel(current->position,now,s.tpDelay);
-        const auto hits=job.weaken?1:std::clamp(mode_==5||mode_==6?s.spotKillHits:s.killHits,1,10);
+        const auto hits=job.weaken?1:std::clamp(mode_==5||mode_==6?s.spotKillHits:s.killHits,1,64);
         const auto result=aura_.HitTarget(r.Api(),job.row.entityId,job.row.uuid,job.weaken,static_cast<std::uint32_t>(hits));
         cabbird::plugins::native::Require(result.error.empty(),result.error);
         if(result.kills){++kill_total_;visited_.insert(job.row.uuid);kill_.reset();next_scan_={};return "idle";}
         return "busy|"+F("lua.message_072","Killing {0} (attempt {1})",{job.row.name,std::to_string(job.hits)});
     }
     std::string SpotTick(Runtime& r,const Settings& s,Clock::time_point now){
+        // Recorded stops changed: rebuild the round from the new list.
+        if(round_&&round_->phase!=Round::Finish&&round_->source!=s.spots)round_.reset();
         if(!round_){
             Round round;const double merge=std::clamp(s.spotRadius*.5,6.0,15.0);
             for(const auto& point:s.spots)if(point.scene==world_){Vec3 p{float(point.x),float(point.y),float(point.z)};
                 if(std::none_of(round.stops.begin(),round.stops.end(),[&](Vec3 prior){return Squared(p,prior)<=merge*merge;}))round.stops.push_back(p);}
             if(round.stops.empty())return "idle|"+T("lua.message_070","No stops recorded; use Record current position in the Stops tab");
             if(mode_!=6&&s.targets.empty()&&s.killTargets.empty())return "idle|"+T("lua.message_071","Add kibo to capture or kill in the Targets tab");
+            round.source=s.spots;
             round_=std::move(round);
         }
         auto& round=*round_;
@@ -555,7 +599,7 @@ private:
                 if(mode_!=6&&s.killOnFull&&PetCount(r)>=s.releaseThreshold){round_.reset();return "killmode|0|"+T("lua.message_116","Storage threshold reached; switching to kill");}
                 if(mode_!=6&&!s.killOnFull&&s.autoRelease&&PetCount(r)>=s.releaseThreshold)return "release|";
             }
-            if(!round.craft_done){round.craft_done=true;if(s.autoCraft&&CardCount(r,PickBall(r,s,nullptr,true))<s.craftThreshold)return "craft|";}
+            if(!round.craft_done){round.craft_done=true;if(s.autoCraft&&!QuickCraft(s)&&CardCount(r,PickBall(r,s,nullptr,true))<s.craftThreshold)return "craft|";}
             return RoundDone(s,now,-1);
         }
         const auto stop=round.stops[round.index];const auto key=PointKey(stop);
@@ -566,19 +610,27 @@ private:
                 ++round.index;round.travelled=false;return "busy";
             }
             if(round_started_==Clock::time_point{})round_started_=now;
-            round.phase=Round::Settle;round.settle_until=now+std::chrono::seconds(s.spotSettleSeconds);round.activity=false;next_scan_={};
+            // Kibo load after landing: only a scan begun after the landing time may kill or capture them.
+            const auto land=std::chrono::duration<float>(std::clamp(s.spotLandSeconds,0.f,15.f));
+            round.phase=Round::Settle;round.landed=now+std::chrono::duration_cast<Clock::duration>(land);
+            round.settle_until=std::max(now+std::chrono::seconds(s.spotSettleSeconds),round.landed+std::chrono::seconds(1));
+            round.activity=false;next_scan_={};
         }
         if(scan_)return "busy|"+T("lua.message_084","Scanning nearby kibo");
+        const bool landed=rows_started_>=round.landed;
+        if(!landed&&now>=round.landed)next_scan_={};
         if(!kill_queue_.empty()){auto row=kill_queue_.front();kill_queue_.pop_front();return StartKill(row,s,now);}
         unsigned queued{};
         for(auto& row:rows_){
             const auto radius=mode_==6?s.spotKillRadius:s.spotRadius;
             if(row.distance>radius||Blocked(row,s))continue;
-            if(row.specialType){if(RecordOnly(row,s)){Record(row);visited_.insert(row.uuid);continue;}}
+            if(!row.specialType&&!landed)continue;
+            if(Protected(row)){if(RecordOnly(row,s)){Record(row);visited_.insert(row.uuid);continue;}}
             else if(row.hostile&&KillListed(row,s)){
                 if(!std::any_of(kill_queue_.begin(),kill_queue_.end(),[&](const Row& prior){return prior.uuid==row.uuid;})&&queued<8){kill_queue_.push_back(row);++queued;round.activity=true;}
                 if(!s.groupKill)break;continue;
             }else if(mode_==6||!CaptureListed(row,s))continue;
+            if(row.petId<=0&&!row.specialType)continue;  // beasts: enemies with no kibo species
             if(std::any_of(flights_.begin(),flights_.end(),[&](const Flight& flight){return flight.row.uuid==row.uuid;}))continue;
             if(now<round.next_submit||flights_.size()>=8||(!s.spotBatch&&!flights_.empty()))continue;
             StartFlight(r,s,row);round.next_submit=now+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(s.spotStagger));
@@ -588,7 +640,7 @@ private:
         if(!kill_queue_.empty()){auto row=kill_queue_.front();kill_queue_.pop_front();return StartKill(row,s,now);}
         if(!flights_.empty())return "busy|"+F("lua.message_094","Stop {0}: waiting for {1} capture results",{std::to_string(round.index+1),std::to_string(flights_.size())});
         if(round.phase==Round::Capture&&now<next_capture_)return "busy";
-        if(now<round.settle_until)return "busy|"+F("lua.message_092","Loading stop {0} ({1}s)",{std::to_string(round.index+1),std::to_string(std::max<std::int64_t>(0,std::chrono::duration_cast<std::chrono::seconds>(round.settle_until-now).count()))});
+        if(now<round.settle_until||!landed)return "busy|"+F("lua.message_092","Loading stop {0} ({1}s)",{std::to_string(round.index+1),std::to_string(std::max<std::int64_t>(0,std::chrono::duration_cast<std::chrono::seconds>(round.settle_until-now).count()))});
         empty_stops_[key]=round.activity?0:empty_stops_[key]+1;
         ++round.index;round.phase=Round::Travel;round.travelled=false;return "busy";
     }
@@ -612,6 +664,9 @@ private:
     cabbird::plugins::native_aura::Compatibility compatibility_;
     cabbird::plugins::native_aura::Aura aura_;
     Transaction transactions_;
+    route_capture::Upkeep upkeep_;
+    std::map<int,bool> rare_;std::uint32_t rare_rarity_{};std::uint64_t run_caught_{};std::string upkeep_error_;
+    Clock::time_point scan_started_{},rows_started_{};
     int world_{},mode_{},registry_{},points_skip_boss_{-1};Vec3 origin_{},scan_origin_{};
     CabbirdIl2CppGCHandleV1 scan_{};std::size_t scan_index_{},dex_index_{};
     std::vector<Row> scan_rows_,rows_;std::vector<Point> points_,scan_points_,live_points_;

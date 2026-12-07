@@ -56,6 +56,14 @@ struct Settings {
     std::string releaseCommand, craftCommand, releaseTalents{"t1,t2"};
     int dexLimit{5}, verifyCapture{1}, spotAttempts{10}, spotBatch{1}, groupKill{};
     float spotStagger{0.5f};
+    int hideDamageText{1};      // hide damage numbers while capturing
+    float spotLandSeconds{2.f}; // stops: kill and capture only kibo seen by a scan begun this long after landing
+    float scanGapSeconds{2.f};  // pause between two full scans
+    int scanBatch{4};           // creatures read per frame while scanning
+    int captureLimit{0};        // stop after this many captures in one run, 0 = no limit
+    int releaseCaught{0};       // release this run's ordinary captures with the game's own request
+    int craftQuick{1};          // card crafting uses the game's quick production
+    std::uint32_t craftItem{0}; // card to craft, 0 = the card in use
     std::vector<std::string> targets;      // capture list
     std::vector<std::string> killTargets;  // kill list (specials are never killed)
     std::vector<Spot> spots;
@@ -73,6 +81,10 @@ struct Settings {
     int routeAction{0};   // 0: planned kibo go to the capture list, 1: to the kill list
     bool operator==(const Settings&) const = default;
 };
+// Cards are made by quick production when chosen, and always when no external command is set.
+inline bool QuickCraft(const Settings& s) {
+    return s.craftQuick || s.craftCommand.find_first_not_of(" \t\r\n") == std::string::npos;
+}
 template <class Self, class Visitor>
 void VisitSettings(Self& settings, Visitor&& field) {
     field("mode", settings.mode);
@@ -146,6 +158,14 @@ void VisitSettings(Self& settings, Visitor&& field) {
     field("spotKillHits", settings.spotKillHits);
     field("ballList", settings.ballList);
     field("catalogPetId", settings.catalogPetId);
+    field("hideDamageText", settings.hideDamageText);
+    field("spotLandSeconds", settings.spotLandSeconds);
+    field("scanGapSeconds", settings.scanGapSeconds);
+    field("scanBatch", settings.scanBatch);
+    field("captureLimit", settings.captureLimit);
+    field("releaseCaught", settings.releaseCaught);
+    field("craftQuick", settings.craftQuick);
+    field("craftItem", settings.craftItem);
 }
 
 void to_json(Json& document, const Settings& settings) {

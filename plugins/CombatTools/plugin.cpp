@@ -2,6 +2,7 @@
 // https://github.com/LA-Sakuya/Cabbird/tree/5b90939/AzurPlugins
 #include "runtime.hpp"
 #include "cabbird/plugin_support/native_aura.hpp"
+#include "ring.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -22,23 +23,30 @@ struct Settings {
     int infiniteEnergy{}, stealth{}, captureNoCooldown{}, passiveMonsters{}, infiniteSprint{}, aura{};
     float auraRadius{25}, auraInterval{0.6f};
     std::uint32_t auraTargets{8};
-    int auraFlash{}, auraColorful{};
+    int auraFlash{}, auraColorful{}, auraKeepHp{};
+    int ringKill{}, ringGuard{};
+    float ringInterval{0.5f};
+    std::uint32_t ringHits{24};
     bool operator==(const Settings&) const = default;
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, infiniteEnergy, stealth,
-    captureNoCooldown, passiveMonsters, infiniteSprint, aura, auraRadius, auraInterval, auraTargets, auraFlash, auraColorful)
+    captureNoCooldown, passiveMonsters, infiniteSprint, aura, auraRadius, auraInterval, auraTargets, auraFlash, auraColorful,
+    auraKeepHp, ringKill, ringGuard, ringInterval, ringHits)
 Json Schema() {
     return ObjectSchema({{"infiniteEnergy", ToggleSchema()},
         {"stealth", ToggleSchema()}, {"captureNoCooldown", ToggleSchema()}, {"passiveMonsters", ToggleSchema()},
         {"infiniteSprint", ToggleSchema()}, {"aura", ToggleSchema()}, {"auraRadius", NumberSchema(1, 200)},
         {"auraInterval", NumberSchema(0.2, 2)}, {"auraTargets", {{"type", "integer"}, {"minimum", 1}, {"maximum", 20}}},
-        {"auraFlash", ToggleSchema()}, {"auraColorful", ToggleSchema()}});
+        {"auraFlash", ToggleSchema()}, {"auraColorful", ToggleSchema()}, {"auraKeepHp", ToggleSchema()},
+        {"ringKill", ToggleSchema()}, {"ringGuard", ToggleSchema()}, {"ringInterval", NumberSchema(0.2, 2)},
+        {"ringHits", {{"type", "integer"}, {"minimum", 1}, {"maximum", 64}}}});
 }
 bool Valid(const Settings& s) {
     return Toggle(s.infiniteEnergy) && Toggle(s.stealth) && Toggle(s.captureNoCooldown) &&
         Toggle(s.passiveMonsters) && Toggle(s.infiniteSprint) && Toggle(s.aura) && Toggle(s.auraFlash) &&
-        Toggle(s.auraColorful) && Range(s.auraRadius, 1, 200) && Range(s.auraInterval, 0.2, 2) &&
-        s.auraTargets >= 1 && s.auraTargets <= 20;
+        Toggle(s.auraColorful) && Toggle(s.auraKeepHp) && Toggle(s.ringKill) && Toggle(s.ringGuard) &&
+        Range(s.auraRadius, 1, 200) && Range(s.auraInterval, 0.2, 2) && Range(s.ringInterval, 0.2, 2) &&
+        s.auraTargets >= 1 && s.auraTargets <= 20 && s.ringHits >= 1 && s.ringHits <= 64;
 }
 struct Identity {
     std::int32_t id{}, version{};
@@ -85,8 +93,9 @@ struct Context {
     float petStamina{};
     std::uint32_t monsterCursor{};
     std::uintptr_t pruneCursor{};
-    Clock::time_point nextApply{}, nextAura{};
+    Clock::time_point nextApply{}, nextAura{}, nextRing{};
     native_aura::Aura nativeAura;
+    Ring ring;
     std::string auraProfileError;
     bool auraActive{};
     std::map<std::string, std::string, std::less<>> errors;
@@ -126,6 +135,9 @@ CabbirdStatusV1 BindHotkeys(Context& c, const CabbirdHostApiV1* host) {
         toggle("aura","settings.aura","Kill aura",&Settings::aura),
         toggle("flash","settings.flash","Include shiny creatures",&Settings::auraFlash),
         toggle("colorful","settings.colorful","Include variants",&Settings::auraColorful),
+        toggle("keep-hp","settings.keep_hp","Keep 1 HP",&Settings::auraKeepHp),
+        toggle("ring-kill","settings.ring_kill","Kibo ring (NPC): knock out the opponents",&Settings::ringKill),
+        toggle("ring-guard","settings.ring_guard","Kibo ring (NPC): our fighters take no damage",&Settings::ringGuard),
         {"leave","action.leave","Leave battle",{},{},[&c]{c.actions.fetch_or(1);}}
     });
 }
@@ -138,7 +150,8 @@ void EditSettings(Context& c, const Settings& previous, const Settings& edited) 
     apply(&Settings::infiniteEnergy); apply(&Settings::stealth);
     apply(&Settings::captureNoCooldown); apply(&Settings::passiveMonsters); apply(&Settings::infiniteSprint);
     apply(&Settings::aura); apply(&Settings::auraRadius); apply(&Settings::auraInterval); apply(&Settings::auraTargets);
-    apply(&Settings::auraFlash); apply(&Settings::auraColorful);
+    apply(&Settings::auraFlash); apply(&Settings::auraColorful); apply(&Settings::auraKeepHp);
+    apply(&Settings::ringKill); apply(&Settings::ringGuard); apply(&Settings::ringInterval); apply(&Settings::ringHits);
     SaveSettingsLocked(c);
 }
 
@@ -357,7 +370,7 @@ void LeaveBattle(Runtime& r) {
 void Aura(Context& c, Runtime& r, const Settings& s) {
     Require(c.auraProfileError.empty(),c.auraProfileError);
     c.auraActive = true;
-    const native_aura::Options options{s.auraRadius,s.auraTargets,8,s.auraFlash != 0,s.auraColorful != 0,false};
+    const native_aura::Options options{s.auraRadius,s.auraTargets,8,s.auraFlash != 0,s.auraColorful != 0,false,s.auraKeepHp != 0};
     const auto result = c.nativeAura.Pass(r.api2,options);
     Require(result.error.empty(),result.error);
 }
@@ -395,6 +408,15 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
             c.nextAura = now + std::chrono::milliseconds(static_cast<int>(settings.auraInterval * 1000));
             Run(c, "kill aura", [&]{ Aura(c, r, settings); });
         }
+        if ((settings.ringKill || settings.ringGuard) && now >= c.nextRing) {
+            c.nextRing = now + std::chrono::milliseconds(static_cast<int>(settings.ringInterval * 1000));
+            Run(c, "kibo ring", [&]{
+                // A package profile error stops the knockdown only; guarding needs no aura data.
+                c.ring.Pass(*api, settings.ringKill != 0 && c.auraProfileError.empty(), settings.ringGuard != 0, settings.ringHits, c.nativeAura);
+                Require(!settings.ringKill || c.auraProfileError.empty(), c.auraProfileError);
+            });
+        }
+        if (!settings.ringGuard && c.ring.Owned()) Run(c, "ring restore", [&]{ c.ring.Release(*api); });
         if (!settings.aura && (c.auraActive || c.nativeAura.Owned())) Run(c, "aura restore", [&]{
             c.nativeAura.Stop(*api);c.auraActive = false;
         });
@@ -410,7 +432,13 @@ CabbirdStatusV1 CABBIRD_CALL Restore(void* raw, const CabbirdIl2CppApiV2* api) n
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         Runtime r(*api, *c.core, *c.metadata, c.cache);
         RestoreStealth(c, r); RestorePassives(c, r); r.Drop(c.sprintOwner); r.Drop(c.controlledOwner); c.controlledData.store(0);
-        c.nativeAura.Stop(*api);c.auraActive = false;
+        // The aura locks and the ring guards are released independently; the first failure is reported.
+        std::exception_ptr first;
+        const auto attempt = [&](auto&& release) { try { release(); } catch (...) { if (!first) first = std::current_exception(); } };
+        attempt([&]{ c.nativeAura.Stop(*api); });
+        c.auraActive = false;
+        attempt([&]{ c.ring.Release(*api); });
+        if (first) std::rethrow_exception(first);
         return Ok();
     } catch (const std::exception& e) { Report(c, "restore", e.what()); return Status(CABBIRD_STATUS_V1_FAILED); }
     catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -420,7 +448,7 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
         auto& c = *static_cast<Context*>(raw);
         const bool holdsReleased = c.hotkeys.ReleaseHolds();
         c.running.store(false); c.sprintEnabled.store(false);
-        if (c.passives.empty() && !c.stealthOwner && !c.sprintOwner && !c.controlledOwner && !c.nativeAura.Owned()) {
+        if (c.passives.empty() && !c.stealthOwner && !c.sprintOwner && !c.controlledOwner && !c.nativeAura.Owned() && !c.ring.Owned()) {
             c.auraActive = false;
             return holdsReleased ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         }
@@ -465,6 +493,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.interval", "Interval (s)")), &settings.auraInterval, 0.2f, 2);
             checkbox("settings.flash", "Include shiny creatures", settings.auraFlash);
             checkbox("settings.colorful", "Include variants", settings.auraColorful);
+            checkbox("settings.keep_hp", "Keep 1 HP", settings.auraKeepHp);
+            c.ui->separator(c.ui->user);
+            checkbox("settings.ring_kill", "Kibo ring (NPC): knock out the opponents", settings.ringKill);
+            checkbox("settings.ring_guard", "Kibo ring (NPC): our fighters take no damage", settings.ringGuard);
+            c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.ring_interval", "Ring interval (s)")), &settings.ringInterval, 0.2f, 2);
+            c.ui->input_uint32(c.ui->user, StringView(c.text.Text("settings.ring_hits", "Ring hits per opponent")), &settings.ringHits, 1, 4);
+            settings.ringHits = std::clamp(settings.ringHits, 1U, 64U);
             EditSettings(c,before,settings);
         });
     } catch (...) {}
@@ -502,7 +537,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             try {
                 const auto& profile = auraProfile.value();
                 c->nativeAura.Configure({profile.Value("elementId",INT32_MAX),profile.Value("formulaId",INT32_MAX),
-                    profile.Value("blockedPetId",INT32_MAX),profile.Value("blockedConfigId",INT32_MAX)});
+                    profile.Value("blockedPetId",INT32_MAX),profile.Value("blockedConfigId",INT32_MAX),
+                    profile.Value("rarePetRarity",INT32_MAX)});
             } catch (const std::exception& error) { c->auraProfileError = error.what(); }
         } else c->auraProfileError = auraProfile.error();
         const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
@@ -551,6 +587,6 @@ void CABBIRD_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*
 CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* d) {
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR, StringView("cabbird.combat-tools"),
-        StringView("Combat Tools"), StringView("Cabbird / Sakuya"), StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Combat Tools"), StringView("Cabbird / Sakuya"), StringView("1.1.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
