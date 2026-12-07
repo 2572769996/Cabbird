@@ -56,27 +56,34 @@ constexpr double kDefaultFactor = 2.0;
 // would multiply the factor by ten every frame while the knob is held against the edge.
 constexpr double kSliderSpanFloor = 10.0;
 constexpr std::chrono::milliseconds kReapplyInterval{500};
-// Numpad arrows step the factor.
+// The arrow keys step the factor.
 //
-// With NumLock ON these are VK_NUMPAD4 / VK_NUMPAD6, which are unambiguous. With NumLock OFF the
-// numpad arrow position reports the SAME virtual key as the main keyboard's arrow, and the host's
-// key bitmap (filled from GetAsyncKeyState) cannot tell the two apart -- polling has no extended-key
-// bit. So the numpad keys are read by their NumLock-ON codes only: that keeps the behaviour
-// deterministic instead of quietly also firing on the main arrows the game may use for menus.
-constexpr int kNumpadLeft = VK_NUMPAD4;
-constexpr int kNumpadRight = VK_NUMPAD6;
+// This reads VK_LEFT / VK_RIGHT, so the numpad arrows drive it too when NumLock is off (Windows
+// reports them as the same key). That is accepted deliberately: the alternative -- reading
+// GetAsyncKeyState's extended-key bit to tell them apart -- needs raw key state the host does not
+// expose, and the user asked for the arrow keys.
+//
+// The consequence to know about: the game may bind the arrow keys itself (menus, camera). This
+// plugin cannot consume the key, only observe it, so while the model is being scaled the game
+// still receives the press. Arrow stepping therefore only runs while the feature is enabled, and
+// never while the host UI holds keyboard focus.
+constexpr int kArrowLeft = VK_LEFT;
+constexpr int kArrowRight = VK_RIGHT;
 // One press moves the factor by this ratio, and holding it repeats at this interval.
-constexpr double kNumpadStep = 1.1;
-constexpr std::chrono::milliseconds kNumpadRepeat{120};
-constexpr std::chrono::milliseconds kNumpadDelay{400};
+constexpr double kArrowStep = 1.1;
+constexpr std::chrono::milliseconds kArrowRepeat{120};
+constexpr std::chrono::milliseconds kArrowDelay{400};
 
 struct Settings {
     int enabled{0};
     double factor{kDefaultFactor};
     int camera{0};
     // Virtual-key code that opens or closes the window; 0 is "unbound", which is the default.
-    // Numpad arrow keys are handled separately and are not part of this binding.
+    // The arrow keys that step the factor are read from the key bitmap, not bound here.
     unsigned int toggle_key{0};
+    // Arrow stepping is on by default but switchable: the game may bind the arrow keys itself,
+    // and this plugin can only observe them, never consume them.
+    int arrows{1};
     bool operator==(const Settings&) const = default;
 };
 // Hand-written rather than NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE because `camera` was added after
@@ -89,12 +96,14 @@ void from_json(const Json& json, Settings& settings) {
     settings.factor = json.value("factor", kDefaultFactor);
     settings.camera = json.value("camera", 0);
     settings.toggle_key = json.value("toggleKey", 0u);
+    settings.arrows = json.value("arrows", 1);
 }
 void to_json(Json& json, const Settings& settings) {
     json = Json{{"enabled", settings.enabled},
                 {"factor", settings.factor},
                 {"camera", settings.camera},
-                {"toggleKey", settings.toggle_key}};
+                {"toggleKey", settings.toggle_key},
+                {"arrows", settings.arrows}};
 }
 
 Json Schema() {
@@ -103,10 +112,10 @@ Json Schema() {
     // A virtual-key code is 1..254; 0 means unbound.
     Json key = {{"type", "integer"}, {"minimum", 0}, {"maximum", 255}};
     return ObjectSchema({{"enabled", ToggleSchema()}, {"factor", f}, {"camera", ToggleSchema()},
-                         {"toggleKey", key}});
+                         {"toggleKey", key}, {"arrows", ToggleSchema()}});
 }
 bool Valid(const Settings& s) {
-    return Toggle(s.enabled) && Toggle(s.camera) && std::isfinite(s.factor) &&
+    return Toggle(s.enabled) && Toggle(s.camera) && Toggle(s.arrows) && std::isfinite(s.factor) &&
            s.factor >= kMinimumFactor && s.toggle_key <= 255u;
 }
 // A typed value is coerced into the accepted range instead of being discarded: below the floor
@@ -162,11 +171,11 @@ struct Context {
     std::atomic_bool follow_camera{false};
     // The slider's own upper bound, Render domain only.
     float slider_span{static_cast<float>(kSliderSpanFloor)};
-    // Numpad repeat timing. Game domain only.
-    std::chrono::steady_clock::time_point numpad_next{};
-    bool numpad_held{};
+    // Arrow-key repeat timing. Game domain only.
+    std::chrono::steady_clock::time_point arrow_next{};
+    bool arrow_held{};
     // Set when the factor changed outside the window, so the change is still saved.
-    std::atomic_bool numpad_dirty{false};
+    std::atomic_bool arrow_dirty{false};
     std::atomic_bool refresh{false};
     // Published from the Game domain so the window can say why the controls do nothing: either
     // the build has no usable engine method, or an engine-facing service is missing. Both are
@@ -476,54 +485,55 @@ CabbirdStatusV1 CABBIRD_CALL UpdateCamera(void* raw, const CabbirdIl2CppApiV1* a
     }
 }
 
-// Numpad arrows change the factor while the plugin is enabled. Reads the host's key bitmap, so
-// it needs no hotkey registration and cannot conflict with another plugin's bindings.
-void StepFromNumpad(Context& c) noexcept {
+// Arrow keys change the factor while the plugin is enabled. Reads the host's key bitmap, so it
+// needs no hotkey registration and cannot conflict with another plugin's bindings.
+void StepFromArrows(Context& c) noexcept {
+    if (!c.settings.arrows) return;
     if (!c.input || !c.input->snapshot) return;
     CabbirdInputSnapshotV1 snapshot{sizeof(snapshot)};
     if (!Succeeded(c.input->snapshot(c.input->user, &snapshot))) return;
     // While the user is typing in the host UI the arrows belong to the text field.
     if ((snapshot.capture_flags & (CABBIRD_INPUT_CAPTURE_V1_KEYBOARD |
                                    CABBIRD_INPUT_CAPTURE_V1_TEXT)) != 0) {
-        c.numpad_next = {};
+        c.arrow_next = {};
         return;
     }
-    const bool left = KeyDown(snapshot, kNumpadLeft);
-    const bool right = KeyDown(snapshot, kNumpadRight);
+    const bool left = KeyDown(snapshot, kArrowLeft);
+    const bool right = KeyDown(snapshot, kArrowRight);
     if (!left && !right) {
-        c.numpad_next = {};
-        c.numpad_held = false;
+        c.arrow_next = {};
+        c.arrow_held = false;
         return;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (!c.numpad_held) {
+    if (!c.arrow_held) {
         // First press acts immediately; holding waits out the delay before repeating.
-        c.numpad_held = true;
-        c.numpad_next = now + kNumpadDelay;
+        c.arrow_held = true;
+        c.arrow_next = now + kArrowDelay;
     } else {
-        if (now < c.numpad_next) return;
-        c.numpad_next = now + kNumpadRepeat;
+        if (now < c.arrow_next) return;
+        c.arrow_next = now + kArrowRepeat;
     }
-    const double step = right ? kNumpadStep : 1.0 / kNumpadStep;
+    const double step = right ? kArrowStep : 1.0 / kArrowStep;
     const double requested = c.factor.load() * step;
     const double clamped = requested < kMinimumFactor ? kMinimumFactor : requested;
     if (!std::isfinite(clamped)) return;
     c.factor.store(clamped);
     // Persisted through the same path the window uses: the slider is a view of this value, so a
-    // numpad change must survive a restart exactly like a drag does.
+    // arrow-key change must survive a restart exactly like a drag does.
     c.settings.factor = clamped;
     c.refresh.store(true);
-    c.numpad_dirty.store(true);
+    c.arrow_dirty.store(true);
 }
 
 void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (c.enabled.load()) StepFromNumpad(c);
+        if (c.enabled.load()) StepFromArrows(c);
         if (c.refresh.exchange(false)) c.nextApply = {};
-        // A numpad step changes the factor with the window possibly closed, so it is saved here
+        // An arrow-key step changes the factor with the window possibly closed, so it is saved here
         // rather than only in the window's change path.
-        if (c.numpad_dirty.exchange(false)) {
+        if (c.arrow_dirty.exchange(false)) {
             if (!c.config.Queue(Json(c.settings)))
                 LogOnce(c, c.save_failure_logged, "log.save_failed",
                         "Character scale settings could not be queued for saving.");
@@ -664,8 +674,8 @@ void DrawContent(Context& c) {
     // Numpad arrows are a fixed, unregistered binding: they read the key bitmap, so they need no
     // hotkey slot and cannot collide with another plugin's bindings. Stated here because there is
     // nowhere else the user could discover it.
-    ui->text(ui->user, StringView(c.text.Text("settings.numpad_hint",
-                                              "Numpad arrows change the factor")));
+    ui->checkbox(ui->user, StringView(c.text.Text("settings.arrows", "Arrow keys change the factor")),
+                 &s.arrows);
     // The window-toggle key. Default is unbound; pressing the button starts a capture, and the
     // next key the user presses becomes the binding. This polls `was_pressed` rather than using a
     // dedicated capture entry point, which is what the other plugins do and the only one this ABI
@@ -885,7 +895,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
           StringView("cabbird.character-scale"),
           StringView("Character Scale"),
           StringView("Cabbird"),
-          StringView("1.3.1"),
+          StringView("1.4.1"),
           Load,
           Start,
           Stop,
