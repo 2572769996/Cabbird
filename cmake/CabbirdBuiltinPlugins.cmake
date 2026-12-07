@@ -259,6 +259,76 @@ cabbird_add_plugin(AlwaysCrit
     PACKAGE_NAME AlwaysCrit)
 target_link_libraries(AlwaysCrit PRIVATE nlohmann_json::nlohmann_json)
 
+if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
+    # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
+    # so plugins keep full control over Win32 header inclusion order).
+    get_property(_cabbird_pch_targets GLOBAL PROPERTY CABBIRD_RELEASE_PLUGIN_TARGETS)
+    set(_cabbird_pch_json_targets)
+    set(_cabbird_pch_std_targets)
+    foreach(_cabbird_pch_target IN LISTS _cabbird_pch_targets)
+        get_target_property(_cabbird_pch_links ${_cabbird_pch_target} LINK_LIBRARIES)
+        if(_cabbird_pch_links MATCHES "nlohmann_json")
+            list(APPEND _cabbird_pch_json_targets ${_cabbird_pch_target})
+        else()
+            list(APPEND _cabbird_pch_std_targets ${_cabbird_pch_target})
+        endif()
+    endforeach()
+    set(CABBIRD_PLUGIN_PCH_STUB "${CABBIRD_GENERATED_DIR}/cabbird_plugin_pch_stub.cpp")
+    if(NOT EXISTS "${CABBIRD_PLUGIN_PCH_STUB}")
+        file(WRITE "${CABBIRD_PLUGIN_PCH_STUB}" "namespace { int cabbird_pch_stub = 0; }\n")
+    endif()
+    set(_cabbird_pch_common_headers
+        $<$<COMPILE_LANGUAGE:CXX>:<algorithm>>
+        $<$<COMPILE_LANGUAGE:CXX>:<array>>
+        $<$<COMPILE_LANGUAGE:CXX>:<atomic>>
+        $<$<COMPILE_LANGUAGE:CXX>:<chrono>>
+        $<$<COMPILE_LANGUAGE:CXX>:<cstdint>>
+        $<$<COMPILE_LANGUAGE:CXX>:<cstring>>
+        $<$<COMPILE_LANGUAGE:CXX>:<filesystem>>
+        $<$<COMPILE_LANGUAGE:CXX>:<map>>
+        $<$<COMPILE_LANGUAGE:CXX>:<memory>>
+        $<$<COMPILE_LANGUAGE:CXX>:<mutex>>
+        $<$<COMPILE_LANGUAGE:CXX>:<optional>>
+        $<$<COMPILE_LANGUAGE:CXX>:<set>>
+        $<$<COMPILE_LANGUAGE:CXX>:<string>>
+        $<$<COMPILE_LANGUAGE:CXX>:<string_view>>
+        $<$<COMPILE_LANGUAGE:CXX>:<unordered_map>>
+        $<$<COMPILE_LANGUAGE:CXX>:<unordered_set>>
+        $<$<COMPILE_LANGUAGE:CXX>:<vector>>
+        $<$<COMPILE_LANGUAGE:CXX>:<cabbird/sdk/cpp.hpp>>
+        $<$<COMPILE_LANGUAGE:CXX>:<cabbird/sdk/localization.hpp>>
+        $<$<COMPILE_LANGUAGE:CXX>:<cabbird/sdk/profile.hpp>>)
+    if(_cabbird_pch_json_targets)
+        add_library(cabbird_pch_plugin_json STATIC "${CABBIRD_PLUGIN_PCH_STUB}")
+        target_link_libraries(cabbird_pch_plugin_json PRIVATE Cabbird::sdk nlohmann_json::nlohmann_json)
+        target_compile_options(cabbird_pch_plugin_json PRIVATE
+            /W4
+            $<$<COMPILE_LANGUAGE:CXX>:/Zc:threadSafeInit->
+            $<$<COMPILE_LANGUAGE:CXX>:/permissive->
+            /EHsc)
+        target_precompile_headers(cabbird_pch_plugin_json PRIVATE
+            ${_cabbird_pch_common_headers}
+            $<$<COMPILE_LANGUAGE:CXX>:<nlohmann/json.hpp>>)
+        foreach(_cabbird_pch_target IN LISTS _cabbird_pch_json_targets)
+            target_precompile_headers(${_cabbird_pch_target} REUSE_FROM cabbird_pch_plugin_json)
+        endforeach()
+    endif()
+    if(_cabbird_pch_std_targets)
+        add_library(cabbird_pch_plugin_std STATIC "${CABBIRD_PLUGIN_PCH_STUB}")
+        target_link_libraries(cabbird_pch_plugin_std PRIVATE Cabbird::sdk)
+        target_compile_options(cabbird_pch_plugin_std PRIVATE
+            /W4
+            $<$<COMPILE_LANGUAGE:CXX>:/Zc:threadSafeInit->
+            $<$<COMPILE_LANGUAGE:CXX>:/permissive->
+            /EHsc)
+        target_precompile_headers(cabbird_pch_plugin_std PRIVATE
+            ${_cabbird_pch_common_headers})
+        foreach(_cabbird_pch_target IN LISTS _cabbird_pch_std_targets)
+            target_precompile_headers(${_cabbird_pch_target} REUSE_FROM cabbird_pch_plugin_std)
+        endforeach()
+    endif()
+endif()
+
 endif()
 
 # Each preview build refreshes the same package inventory as the release.

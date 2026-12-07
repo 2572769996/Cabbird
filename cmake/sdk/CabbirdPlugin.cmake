@@ -43,7 +43,7 @@ function(cabbird_add_plugin target)
         # static-TLS objects and a zombie .tls section across rebuilds.
         target_compile_options(${target} PRIVATE
             /W4
-            $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:threadSafeInit->
+            $<$<COMPILE_LANGUAGE:CXX>:/Zc:threadSafeInit->
             $<$<COMPILE_LANGUAGE:CXX>:/permissive->)
         target_link_options(${target} PRIVATE /INCREMENTAL:NO)
         if(NOT CABBIRD_C_ONLY)
