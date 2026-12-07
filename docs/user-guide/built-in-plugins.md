@@ -103,7 +103,6 @@
 | 全局速度（Global Speed） | `config-global-speed-settings.json` |
 | 角色模型放大（Character Scale） | `config-character-scale-settings.json` |
 | 必定暴击（Always Crit） | `config-always-crit-settings.json` |
-| God Mode | `config-god-mode-settings.json` |
 | No Skill Cooldown | `config-no-skill-cd-settings.json` |
 | 反虚化（No Camera Fade） | `config-camera-fade-settings.json` |
 | Story Tools | `config-settings.json` |
@@ -367,7 +366,6 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 ## God Mode
 
 通过插件管理器的开关控制，为当前受控英雄应用游戏自身的无敌元素，默认关闭。
-默认加载即启用，可在插件窗口关闭效果或配置快捷键；功能设置独立保存。
 角色或场景尚未就绪时自动等待；角色切换后重新绑定。
 停用时只移除本插件添加的效果，保留游戏已经拥有的同类效果。
 

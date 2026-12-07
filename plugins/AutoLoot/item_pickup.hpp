@@ -133,10 +133,12 @@ class ItemPickup final {
         }
         n::Root manager(r, Static(r, kWorld, "get_InteractMgr", kManager));
         if (!manager.Get()) return 0;
-        Object* output{};
-        r.Invoke(r.Method(kManager, "GetAllWorldInteracts", "System.Void", {
-            "System.Collections.Generic.List<Azur.Gameplay.World.WorldInteract.WorldInteractObject>&"}),
-            manager.Get(), {&output});
+        const auto* getAll = r.Method(kManager, "GetAllWorldInteracts", "System.Void", {
+            "System.Collections.Generic.List<Azur.Gameplay.World.WorldInteract.WorldInteractObject>&"});
+        // The game clears and fills this ref input list; it does not allocate it.
+        auto* listType = r.Api().il2cpp_class_from_type(r.Api().v1.il2cpp_method_get_param(getAll, 0));
+        Object* output = r.New(listType);
+        r.Invoke(getAll, manager.Get(), {&output});
         n::Root list(r, output);
         int sent{};
         for (auto* object : Snapshot(r, list.Get())) {
