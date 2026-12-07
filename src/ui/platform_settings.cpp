@@ -51,6 +51,7 @@ LanguagePreference ReadLanguagePreference(const std::filesystem::path& path) noe
     const std::wstring_view value(buffer.data());
     if (value == L"auto") return LanguagePreference::Auto;
     if (value == L"zh-CN") return LanguagePreference::ZhCn;
+    if (value == L"zh-TW") return LanguagePreference::ZhTw;
     return LanguagePreference::EnUs;
 }
 
@@ -59,6 +60,7 @@ const wchar_t* LanguagePreferenceWide(const LanguagePreference value) noexcept {
     case LanguagePreference::Auto: return L"auto";
     case LanguagePreference::EnUs: return L"en-US";
     case LanguagePreference::ZhCn: return L"zh-CN";
+    case LanguagePreference::ZhTw: return L"zh-TW";
     }
     return nullptr;
 }
@@ -191,7 +193,7 @@ std::vector<PlatformSettingsValidationError> ValidatePlatformSettings(
     }
     if (LanguagePreferenceWide(values.interface_language) == nullptr) {
         errors.push_back({"interface.language",
-            "Choose auto, en-US, or zh-CN."});
+            "Choose auto, en-US, zh-CN, or zh-TW."});
     }
     const auto validate_color = [&](const char* id, const CabbirdUiColor& color) {
         if (!IsValidColor(color)) {

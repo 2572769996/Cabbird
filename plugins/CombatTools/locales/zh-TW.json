@@ -3,7 +3,7 @@
   "locale": "zh-TW",
   "messages": {
     "tab.features": "功能",
-    "hotkeys.unavailable": "請選擇其他快捷鍵",
+    "hotkeys.unavailable": "此快捷鍵無法使用，請改用其他組合",
     "window.title": "戰鬥工具",
     "plugin.description": "能量、隱身、星結冷卻、怪物行為、無限衝刺、殺戮光環與奇波擂臺",
     "settings.energy": "無限能量",
@@ -26,7 +26,7 @@
     "log.operation": "戰鬥工具：{0}：{1}",
     "log.save": "戰鬥工具設定儲存失敗",
     "hotkeys.title": "快捷鍵",
-    "hotkeys.listening": "按下按鍵",
+    "hotkeys.listening": "請按下快捷鍵…",
     "hotkeys.clear": "清除",
     "hotkeys.control": "Ctrl",
     "hotkeys.shift": "Shift",

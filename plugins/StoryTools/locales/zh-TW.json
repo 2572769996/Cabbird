@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-TW",
   "messages": {
-    "hotkeys.unavailable": "請選擇其他快捷鍵",
+    "hotkeys.unavailable": "此快捷鍵無法使用，請改用其他組合",
     "window.title": "劇情工具",
     "plugin.description": "劇情跳過與倍速、自動選項、教學與引導處理、劇情脫困、任務工具及已達標獎勵領取",
     "settings.enabled": "啟用劇情工具",
@@ -54,7 +54,7 @@
     "tab.tasks": "任務",
     "tab.rewards": "獎勵",
     "hotkeys.title": "快捷鍵",
-    "hotkeys.listening": "按下按鍵",
+    "hotkeys.listening": "請按下快捷鍵…",
     "hotkeys.clear": "清除",
     "hotkeys.control": "Ctrl",
     "hotkeys.shift": "Shift",

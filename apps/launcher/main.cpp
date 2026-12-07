@@ -2804,15 +2804,17 @@ void DrawLanguageSettings(const LauncherActions& actions, const LauncherSnapshot
     DrawSettingsSection(translator, cabbird::MessageId::LauncherSectionLanguage);
     ImGui::TextUnformatted(Text(translator, cabbird::MessageId::SettingsLanguage));
     constexpr std::array languages{cabbird::LanguagePreference::Auto,
-        cabbird::LanguagePreference::ZhCn, cabbird::LanguagePreference::EnUs};
+        cabbird::LanguagePreference::ZhCn, cabbird::LanguagePreference::ZhTw,
+        cabbird::LanguagePreference::EnUs};
     const std::array labels{Text(translator, cabbird::MessageId::SettingsAutomatic),
         Text(translator, cabbird::MessageId::SettingsSimplifiedChinese),
+        Text(translator, cabbird::MessageId::SettingsTraditionalChinese),
         Text(translator, cabbird::MessageId::SettingsEnglish)};
     const auto preference = cabbird::ParseLanguagePreference(snapshot.language).preference;
     int selected = static_cast<int>(std::ranges::find(languages, preference) - languages.begin());
     cabbird::glass::SegmentedOptions options;
     options.height = 46.0f; options.padding_x = 26.0f; options.scale = g_launcher_dpi_scale;
-    if (snapshot.busy) options.disabled_mask = 0x7;
+    if (snapshot.busy) options.disabled_mask = 0xf;
     if (cabbird::glass::SegmentedControl("launcher-language", labels, selected, options))
         actions.set_language(languages[static_cast<std::size_t>(selected)]);
 }

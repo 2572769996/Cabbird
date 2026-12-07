@@ -6,7 +6,7 @@
     "action.release_confirm": "確認放生（{0}）",
     "action.release_selected": "放生（{0}）",
     "action.scan_pets": "讀取倉庫的奇波",
-    "plugin.description": "匯出家園、包裹與倉庫的奇波資料，並按安全規則放生奇波",
+    "plugin.description": "匯出家園、背包與倉庫中的奇波資料，並依篩選規則確認後分批放生",
     "release.clear_all": "取消全選（{0}）",
     "release.error.at_work": "奇波在崗上",
     "release.error.cannot_release": "這隻奇波不能放生",
@@ -72,11 +72,11 @@
     "export.busy": "正在匯出",
     "release.error.server": "伺服器拒絕了請求（錯誤碼 {0}）",
     "release.error.retry": "操作失敗，請重新讀取倉庫",
-    "release.error.timeout": "請求超時，請重新讀取倉庫",
+    "release.error.timeout": "請求逾時，請重新讀取倉庫",
     "release.sending": "正在放生 {0} 隻奇波",
     "release.scanning": "正在讀取奇波",
     "release.done": "已放生 {0} 隻奇波",
-    "release.error.account_changed": "賬號已切換，請重新讀取倉庫",
+    "release.error.account_changed": "帳號已切換，請重新讀取倉庫",
     "release.reason.protected_name": "指定保留的物種",
     "release.partial": "已放生 {0} 隻奇波，其餘未放生：{1}"
   }

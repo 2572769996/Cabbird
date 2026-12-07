@@ -310,7 +310,7 @@ void ReportLauncherUsage(const TelemetryOptions& options,
         constexpr std::array<std::string_view, 7> themes{
             "naiwa", "moss", "aurora", "ember", "paper", "cabbirdhub", "custom"};
         if (!options.enabled || stop.stop_requested() ||
-            (options.language != "en-US" && options.language != "zh-CN") ||
+            (options.language != "en-US" && options.language != "zh-CN" && options.language != "zh-TW") ||
             std::ranges::find(themes, usage.theme) == themes.end() || !ParseEndpoint(options, endpoint)) return;
         const auto identity = options.identity_file.empty() ? DefaultIdentityFile() : options.identity_file;
         const auto client = LoadIdentity(identity, stop);
@@ -372,7 +372,7 @@ public:
     void Run(std::stop_token stop) {
         Endpoint endpoint;
         if (!options.enabled || (!options.mode.empty() && options.mode != "inject" && options.mode != "proxy") ||
-            (options.language != "en-US" && options.language != "zh-CN") ||
+            (options.language != "en-US" && options.language != "zh-CN" && options.language != "zh-TW") ||
             !ParseEndpoint(options, endpoint)) return;
         const auto identity = options.identity_file.empty() ? DefaultIdentityFile() : options.identity_file;
         const auto client = LoadIdentity(identity, stop);

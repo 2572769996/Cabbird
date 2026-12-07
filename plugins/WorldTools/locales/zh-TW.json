@@ -3,7 +3,7 @@
   "locale": "zh-TW",
   "messages": {
     "tab.features": "功能",
-    "hotkeys.unavailable": "請選擇其他快捷鍵",
+    "hotkeys.unavailable": "此快捷鍵無法使用，請改用其他組合",
     "window.title": "世界工具",
     "plugin.description": "自動釣魚、時間與鏡頭設定、遊戲介面控制、星脈恢復及隨身面板",
     "settings.fishing": "自動釣魚",
@@ -33,7 +33,7 @@
     "error.bait_mismatch": "請選擇適合目前釣點的魚餌",
     "error.unavailable": "目前場景無法執行此操作",
     "hotkeys.title": "快捷鍵",
-    "hotkeys.listening": "請按下按鍵",
+    "hotkeys.listening": "請按下快捷鍵…",
     "hotkeys.clear": "清除",
     "hotkeys.control": "Ctrl",
     "hotkeys.shift": "Shift",

@@ -19,7 +19,7 @@ game-package\
     Cabbird.Core.dll                  被映射进游戏的宿主映像
     cabbird.ini                       宿主配置
     plugin-repositories.json          第三方插件源（默认关闭）
-    locales\host\{en-US,zh-CN}.json   宿主界面文案
+    locales\host\{en-US,zh-CN,zh-TW}.json   宿主界面文案
     assets\fonts\NotoSansCJKsc-Regular.ttf
     plugins\
       EntityOverlay\{plugin.dll,manifest.json}
@@ -42,7 +42,7 @@ game-package\
 - 随包插件共 **12 个**（`Cabbird\plugins\` 下每目录一个 manifest），全部默认不启用；
   安装集由 `CMakeLists.txt` 的 `GameRuntime` 组件决定。
 - Unity Dump 同样随包分发，仅在开发者模式下显示。
-- 每个内建插件包都带 `locales\zh-CN.json`；需要兼容资料的插件还带 `profile\`。
+- 每个内建插件包都带 `locales\zh-CN.json` 与 `locales\zh-TW.json`，跟随宿主的语言选择；需要兼容资料的插件还带 `profile\`。
 - 项目本体以 **AGPL-3.0-only** 发布（包内 `LICENSE`），各插件 manifest 也声明 `AGPL-3.0-only`；
   随包第三方组件的声明与许可文本在 `NOTICE` 与 `third_party/licenses/`。
 

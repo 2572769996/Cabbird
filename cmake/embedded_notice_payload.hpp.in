@@ -13,4 +13,8 @@ inline constexpr std::array<std::uint8_t, @CABBIRD_NOTICE_ZH_CN_SIZE@> kEmbedded
     @CABBIRD_NOTICE_ZH_CN_BYTES@
 };
 
+inline constexpr std::array<std::uint8_t, @CABBIRD_NOTICE_ZH_TW_SIZE@> kEmbeddedBlobC{
+    @CABBIRD_NOTICE_ZH_TW_BYTES@
+};
+
 }  // namespace cabbird::detail

@@ -2,12 +2,12 @@
   "schemaVersion": 1,
   "locale": "zh-TW",
   "messages": {
-    "hotkeys.unavailable": "請選擇其他快捷鍵",
-    "plugin.description": "視角切換時不再虛化角色模型：把相機距離與角度閾值歸零，鏡頭貼近或掠過角色時保持可見",
+    "hotkeys.unavailable": "此快捷鍵無法使用，請改用其他組合",
+    "plugin.description": "防止鏡頭靠近或切換視角時，角色模型變成半透明或消失",
     "window.title": "反虛化",
     "toggle.enabled": "反虛化",
     "hotkeys.title": "快捷鍵",
-    "hotkeys.listening": "按下按鍵",
+    "hotkeys.listening": "請按下快捷鍵…",
     "hotkeys.clear": "清除",
     "hotkeys.control": "Ctrl",
     "hotkeys.shift": "Shift",
@@ -18,6 +18,6 @@
     "hotkeys.key-code": "按鍵 {0}",
     "hotkeys.mouse": "滑鼠 {0}",
     "log.save": "防止淡出設定無法排程儲存",
-    "log.runtime": "防止淡出無法套用或還原相機閾值"
+    "log.runtime": "防止淡出無法套用或還原相機門檻值"
   }
 }

@@ -70,7 +70,7 @@ Game=ap
 | `[Platform] AttachToProcessWindow` | 把界面挂到目标进程窗口 |
 | `[Platform] ToggleKey` | 主窗口快捷键，**Win32 虚拟键码**；`45` = `VK_INSERT` |
 | `[Platform] HideAllKey` | 隐藏或恢复全部 UI，**Win32 虚拟键码**；`46` = `VK_DELETE` |
-| `[Platform] Language` | `auto` / `en-US` / `zh-CN`；改完需要重启 Cabbird 才生效 |
+| `[Platform] Language` | `auto` / `en-US` / `zh-CN` / `zh-TW`；改完需要重启 Cabbird 才生效；自动模式识别简中与台湾、香港、澳门的繁中系统语言 |
 | `[Platform] PluginDirectory` | 相对宿主根目录的插件扫描目录，默认 `plugins` |
 | `[Performance] UpdateSlowMilliseconds` / `DrawSlowMilliseconds` | 回调慢调用阈值（界面里显示为 Update 2 ms / Draw 4 ms 预算） |
 | `[Performance] EntitySnapshotTickInterval` | **实体走查**每多少 tick 重建一次实体集合，1 = 每 tick，默认 `1`。走查真正贵的是「读一个实体的世界坐标」：走 `il2cpp_runtime_invoke` 实测约 1.29 ms/次（158791 µs / 123370 次），~80 个实体就是 ~106 ms/tick；现在坐标改走**直接调用编译体**（调用约定从本 build 的机器码里读出，调用前逐字节校验 profile 记录的 prologue），因此**坐标和 box 每 tick 都是新的**，这个值只剩下「实体集合 / 名称 / 分类的重建频率」这一层含义——调大它只会让新刷出的实体最多晚 `interval-1` 个 tick 进列表。只有直接调用被拒绝时（profile 缺失 / prologue 不匹配 / 调用出错 / 与反射结果不一致），适配器才会把它下限抬到 `8`，那时代价回到 ~1.29 ms/实体；拒绝原因在状态文档的 `directPosition` 字段里，逐次代价在 `directPositionMicros`/`directPositionReads`（对照反射路径的 `positionMicros`/`positionReads`）里。ESP 启动后的第一次走查、以及场景失效后的恢复走查都不受它限制 |
@@ -185,7 +185,7 @@ Profile 没有绑定成功时，依赖它的 Unity 服务会按 `UNAVAILABLE` �
 
 ## 6. 语言与文案
 
-宿主文案在 `locales/host/{en-US,zh-CN}.json`，插件文案在各自目录的 `locales/`（例如
+宿主文案在 `locales/host/{en-US,zh-CN,zh-TW}.json`，插件跟随宿主语言，文案在各自目录的 `locales/`（例如
 `plugins/DamageReplay/locales/zh-CN.json`）。宿主在 `<包>/locales/<locale>.json` 找不到时
 **静默回退英文**——所以手工拷漏一个目录会得到「看起来完整其实不是」的包。
 

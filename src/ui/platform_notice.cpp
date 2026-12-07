@@ -409,6 +409,8 @@ std::optional<NoticeDocument> LoadEmbeddedNoticeDocument(
     const std::string_view locale_name, const std::uint32_t version) {
     const std::span<const std::uint8_t> encoded = locale_name == "zh-CN"
         ? std::span<const std::uint8_t>(detail::kEmbeddedBlobB)
+        : locale_name == "zh-TW"
+        ? std::span<const std::uint8_t>(detail::kEmbeddedBlobC)
         : std::span<const std::uint8_t>(detail::kEmbeddedBlobA);
     if (encoded.empty() || encoded.size() > kNoticeDocumentMaximumBytes) {
         return std::nullopt;
