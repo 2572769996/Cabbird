@@ -1,28 +1,25 @@
 #pragma once
 
-#include "inventory_native.hpp"
+#include "cabbird/plugin_support/inventory_native.hpp"
 #include "cabbird/plugin_support/native_reply.hpp"
 #include <unordered_set>
+#include <functional>
 
-namespace homeinventory::native {
+namespace cabbird::plugins::inventory {
 // One selection, one outstanding group and a managed reply destination per
 // group. The game owns each late delegate; no callback points into this DLL
 class Release final {
 public:
-    void Begin(Runtime& r, std::uint32_t scannedOwner, const std::vector<std::uint64_t>& selection, std::uint64_t now) {
+    using Guard = std::function<bool(Runtime&, Object*)>;
+    void Begin(Runtime& r, std::uint32_t scannedOwner, const std::vector<std::uint64_t>& selection,
+               std::uint64_t now, const Guard& guard = {}) {
         Reset(r);
         Require(scannedOwner && Owner(r) == scannedOwner, "Account changed; read the warehouse again");
         Require(!selection.empty(), "No pets were selected");
         owner_ = scannedOwner; selected_ = selection;
-        const auto pets = Present(r);
-        for (const auto id : selected_) {
-            auto found = pets.find(id);
-            Require(found != pets.end(), "A selected pet is no longer in the warehouse");
-            Require(!Protected(r, found->second), "A selected pet is protected by the game");
-        }
-        Send(r, now);
+        Send(r, now, guard);
     }
-    void Tick(Runtime& r, std::uint64_t now) {
+    void Tick(Runtime& r, std::uint64_t now, const Guard& guard = {}) {
         if (done_ || selected_.empty()) return;
         if (Owner(r) != owner_) { Finish(r, -3); return; }
         if (inbox_.Active()) {
@@ -36,7 +33,8 @@ public:
                     }
                     if (!remaining) { next_ += flight_.size(); inbox_.Reset(r); flight_.clear(); }
                 } else {
-                    if (reply->code == 10557 && group_ > 1) group_ = std::max<std::size_t>(1, group_ / 2);
+                    if (reply->code == 10557 && flight_.size() > 1)
+                        group_ = std::max<std::size_t>(1, flight_.size() / 2);
                     else { code_ = reply->code; next_ += flight_.size(); }
                     inbox_.Reset(r); flight_.clear();
                 }
@@ -45,7 +43,7 @@ public:
         }
         if (!inbox_.Active()) {
             if (next_ >= selected_.size()) { Finish(r, code_); return; }
-            Send(r, now);
+            Send(r, now, guard);
         }
     }
     std::string Receipt() const {
@@ -62,6 +60,9 @@ public:
     }
     bool ReleaseHandles(const CabbirdIl2CppServiceV2* service) noexcept { return inbox_.Release(service); }
     bool Active() const noexcept { return inbox_.Active(); }
+    bool Done() const noexcept { return done_; }
+    std::int32_t Code() const noexcept { return code_; }
+    const std::vector<std::uint64_t>& Confirmed() const noexcept { return confirmed_; }
 private:
     std::unordered_map<std::uint64_t, Object*> Present(Runtime& r) {
         std::unordered_map<std::uint64_t, Object*> result;
@@ -73,16 +74,20 @@ private:
     void Finish(Runtime& r, std::int32_t code) noexcept {
         inbox_.Reset(r); flight_.clear(); done_ = true; code_ = code;
     }
-    void Send(Runtime& r, std::uint64_t now) {
+    void Send(Runtime& r, std::uint64_t now, const Guard& guard) {
         try {
-            if (Owner(r) != owner_) { Finish(r, -3); return; }
             const auto pets = Present(r);
+            Export home;
+            home.ReadAssignments(r);
             flight_.clear();
             for (auto index = next_; index < std::min(selected_.size(), next_ + group_); ++index) {
                 const auto id = selected_[index];
                 auto found = pets.find(id);
                 if (found == pets.end()) { Finish(r, 10811); return; }
-                if (Protected(r, found->second)) { Finish(r, 10979); return; }
+                if (home.hub.contains(id) || home.stationed.contains(id) || home.ranched.contains(id) ||
+                    Protected(r, found->second) || (guard && !guard(r, found->second))) {
+                    Finish(r, 10979); return;
+                }
                 flight_.push_back(id);
             }
             cabbird::plugins::xlua::Values values(r);
@@ -106,4 +111,4 @@ private:
     std::uint64_t started_{};
     bool done_{};
 };
-} // namespace homeinventory::native
+} // namespace cabbird::plugins::inventory

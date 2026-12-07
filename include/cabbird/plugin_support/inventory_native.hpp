@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace homeinventory::native {
+namespace cabbird::plugins::inventory {
 using cabbird::plugins::native::Object;
 using cabbird::plugins::native::Runtime;
 using cabbird::plugins::native::Require;
@@ -52,12 +52,28 @@ inline std::uint32_t Owner(Runtime& r) {
     return player ? r.Value<std::uint32_t>(Call(r, player, "get_myPlayerId", "System.UInt32")) : 0;
 }
 inline bool Protected(Runtime& r, Object* pet) {
-    return r.Read<bool>(pet, "canNotRelease", "System.Boolean") ||
+    if (r.Read<bool>(pet, "canNotRelease", "System.Boolean") ||
         r.Read<bool>(pet, "isLock", "System.Boolean") ||
         r.Read<std::uint64_t>(pet, "heroId", "System.UInt64") != 0 ||
         r.Read<std::uint32_t>(pet, "roulettePos", "System.UInt32") != 0 ||
         r.Read<std::uint32_t>(pet, "showBuildGuid", "System.UInt32") != 0 ||
-        r.Read<std::int32_t>(pet, "workStatus", "Protocal.Cs.PetStationedWorkStatusType") == 7;
+        r.Read<std::int32_t>(pet, "workStatus", "Protocal.Cs.PetStationedWorkStatusType") != 0 ||
+        r.Read<std::int32_t>(pet, "special", "Protocal.Cs.PetSpecialType") != 0 ||
+        r.Read<std::uint32_t>(pet, "color", "System.UInt32") != 0 ||
+        r.Read<std::uint32_t>(pet, "favorLv", "System.UInt32") >= 2) return true;
+    auto* store = Store(r);
+    auto id = r.Read<std::uint64_t>(pet, "guid", "System.UInt64");
+    for (const auto* method : {"GetIsFlash", "GetIsColor", "GetIsSpecial"})
+        if (r.Value<bool>(Call(r, store, method, "System.Boolean", {"System.UInt64"}, {&id}))) return true;
+    auto* comprehension = r.Ref(pet, "comprehension", "System.Collections.Generic.List<Protocal.Cs.Comprehension>");
+    Require(comprehension != nullptr, "Pet comprehension is unavailable");
+    for (auto* item : r.Items(comprehension)) {
+        Require(item != nullptr, "Pet comprehension entry is unavailable");
+        if (r.Value<bool>(Call(r, item, "get_feedFruit", "System.Boolean"))) return true;
+    }
+    const auto caught = r.Read<std::uint32_t>(pet, "catchLevel", "System.UInt32");
+    const auto level = r.Read<std::int32_t>(pet, "lv", "System.Int32");
+    return caught ? static_cast<std::int64_t>(level) - caught >= 10 : level >= 30;
 }
 
 // Access only existing game functions and values. No source is constructed or
@@ -180,9 +196,9 @@ public:
         }
         return {};
     }
-    double TableNumber(Object* table, Object* row, std::initializer_list<const char*> names) {
-        for (const auto* name : names) if (auto* value = Optional(table, name, {row})) return Number(value);
-        return 0;
+    double TableNumber(Object* table, Object* row, std::initializer_list<const char*> names, double fallback = 0) {
+        for (const auto* name : names) if (auto* value = Optional(table, name, {row})) return Number(value, fallback);
+        return fallback;
     }
     void Player(Json& output) {
         const auto uid = Owner(r);
@@ -203,6 +219,7 @@ struct Export final {
     std::uint32_t owner{};
     std::vector<std::uint64_t> guids;
     std::size_t next{};
+    bool forRelease{};
     Json output;
     std::map<std::uint32_t, BuildInfo> builds;
     std::unordered_map<std::uint64_t, BuildInfo> stationed;
@@ -213,8 +230,8 @@ struct Export final {
     std::set<int> usedBuilds;
     void Clear() { *this = {}; }
 
-    void Begin(Runtime& r, Data& d) {
-        Clear(); owner = Owner(r);
+    void Begin(Runtime& r, Data& d, bool release = false) {
+        Clear(); owner = Owner(r); forRelease = release;
         Require(owner != 0, "Player is not active");
         d.Player(output);
         output["pets"] = Json::array(); output["ranchs"] = Json::array();
@@ -239,39 +256,46 @@ struct Export final {
                     if (!name.empty()) break;
                 }
             }
-            if (name.empty()) name = std::to_string(index);
         }
         ReadHome(r, d);
     }
 
-    void ReadHome(Runtime& r, Data& d) {
+    void ReadAssignments(Runtime& r) {
         output["home_hub_pet_guids"] = Json::array();
         for (const auto* field : {"home_stationed_count", "home_stationed_limit", "home_labor_base", "home_labor_limit", "pasture_base", "pasture_limit"}) output[field] = 0;
         auto* home = Home(r);
-        if (!home) return;
+        Require(home != nullptr, "Home assignments are unavailable");
         auto* list = r.Ref(home, "m_homeHubStationedPetGuidList", "System.Collections.Generic.List<System.UInt64>");
+        Require(list != nullptr, "Home hub assignments are unavailable");
         for (auto* value : r.Items(list)) { const auto guid = r.Value<std::uint64_t>(value); if (guid) hub.insert(guid); }
         auto* buildList = Call(r, home, "GetBuildDatas", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeBuildData>");
+        Require(buildList != nullptr, "Home buildings are unavailable");
         for (auto* build : r.Items(buildList)) {
-            if (!build) continue;
+            Require(build != nullptr, "Home building entry is unavailable");
             BuildInfo info{r.Read<std::uint32_t>(build, "guid", "System.UInt32"),
                 r.Read<std::uint32_t>(build, "buildId", "System.UInt32"), r.Read<std::uint32_t>(build, "blockId", "System.UInt32")};
             builds.emplace(info.guid, info); usedBuilds.insert(static_cast<int>(info.id));
             const auto pet = r.Read<std::uint64_t>(build, "petGuid", "System.UInt64");
             if (pet) stationed[pet] = info;
-            for (auto* guid : r.Items(r.Ref(build, "stationedPetGuidList", "System.Collections.Generic.List<System.UInt64>"))) {
+            auto* stationedPets = r.Ref(build, "stationedPetGuidList", "System.Collections.Generic.List<System.UInt64>");
+            Require(stationedPets != nullptr, "Building assignments are unavailable");
+            for (auto* guid : r.Items(stationedPets)) {
                 const auto id = r.Value<std::uint64_t>(guid); if (id) stationed[id] = info;
             }
         }
-        auto ranches = r.Items(Call(r, home, "get_HomeRanchDataDic", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchData>"));
+        auto* ranchList = Call(r, home, "get_HomeRanchDataDic", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchData>");
+        Require(ranchList != nullptr, "Ranch assignments are unavailable");
+        auto ranches = r.Items(ranchList);
         for (auto* ranch : ranches) {
-            if (!ranch) continue;
+            Require(ranch != nullptr, "Ranch entry is unavailable");
             const auto block = r.Read<std::uint32_t>(ranch, "blockId", "System.UInt32");
             const auto pet = r.Read<std::uint64_t>(ranch, "harvestPetGuid", "System.UInt64");
             if (pet) ranched[pet] = {block, 0, "harvest"};
             Json products = Json::array();
-            for (auto* item : r.Items(r.Ref(ranch, "productPets", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchProductPetInfo>"))) {
-                if (!item) continue;
+            auto* productPets = r.Ref(ranch, "productPets", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchProductPetInfo>");
+            Require(productPets != nullptr, "Ranch product pets are unavailable");
+            for (auto* item : r.Items(productPets)) {
+                Require(item != nullptr, "Ranch product pet entry is unavailable");
                 const auto id = r.Read<std::uint64_t>(item, "petGuid", "System.UInt64");
                 const auto slot = r.Read<std::uint32_t>(item, "slot", "System.UInt32");
                 if (id) { ranched[id] = {block, slot, "product"}; products.push_back({{"slot", slot}, {"pet_guid", std::to_string(id)}}); }
@@ -280,6 +304,10 @@ struct Export final {
             output["ranchs"].push_back({{"block_id", block}, {"lv", r.Read<std::uint32_t>(ranch, "lv", "System.UInt32")},
                 {"harvest_pet_guid", std::to_string(pet)}, {"product_pets", products}});
         }
+    }
+
+    void ReadHome(Runtime& r, Data& d) {
+        ReadAssignments(r);
         auto* luaHome = d.x.GetGlobal("L_HomeStore");
         output["home_stationed_count"] = static_cast<int>(d.Number(d.Optional(luaHome, "getCurPetStationedNum")));
         output["home_stationed_limit"] = static_cast<int>(d.Number(d.Optional(luaHome, "getUnlockedPetStationedNum")));
@@ -326,7 +354,7 @@ struct Export final {
             {"work_status", workState}, {"work_pause", r.Read<bool>(pet, "workPause", "System.Boolean")},
             {"capacity_id", r.Read<std::uint32_t>(pet, "capacityId", "System.UInt32")},
             {"show_build_guid", std::to_string(r.Read<std::uint32_t>(pet, "showBuildGuid", "System.UInt32"))},
-            {"in_home_hub", hub.contains(guid)}, {"ranch_block_id", ranch.block}, {"ranch_role", ranch.role}, {"ranch_slot", ranch.slot},
+            {"in_home_hub", hub.contains(guid) || workState != 0}, {"ranch_block_id", ranch.block}, {"ranch_role", ranch.role}, {"ranch_slot", ranch.slot},
             {"hero_id", std::to_string(r.Read<std::uint64_t>(pet, "heroId", "System.UInt64"))},
             {"speed", r.Read<std::uint32_t>(pet, "speed", "System.UInt32")}, {"mount_roulette_pos", r.Read<std::uint32_t>(pet, "roulettePos", "System.UInt32")},
             {"satiety", r.Read<std::uint32_t>(pet, "satietyVal", "System.UInt32")}, {"favor_lv", r.Read<std::uint32_t>(pet, "favorLv", "System.UInt32")},
@@ -353,8 +381,10 @@ struct Export final {
             if (value > 0) row["panel_attrs"][std::to_string(attr)] = value;
         }
         row["comprehension"] = Json::array();
-        for (auto* item : r.Items(r.Ref(pet, "comprehension", "System.Collections.Generic.List<Protocal.Cs.Comprehension>"))) {
-            if (!item) continue;
+        auto* comprehension = r.Ref(pet, "comprehension", "System.Collections.Generic.List<Protocal.Cs.Comprehension>");
+        Require(comprehension != nullptr, "Pet comprehension is unavailable");
+        for (auto* item : r.Items(comprehension)) {
+            Require(item != nullptr, "Pet comprehension entry is unavailable");
             row["comprehension"].push_back({{"attr_id", r.Value<std::uint32_t>(Call(r, item, "get_attrId", "System.UInt32"))},
                 {"value", r.Value<std::int32_t>(Call(r, item, "get_value", "System.Int32"))},
                 {"level", r.Value<std::uint32_t>(Call(r, item, "get_level", "System.UInt32"))},
@@ -363,20 +393,27 @@ struct Export final {
                 {"feed_fruit", r.Value<bool>(Call(r, item, "get_feedFruit", "System.Boolean"))}});
         }
         row["labor_info"] = Json::array();
-        for (auto* item : r.Items(Call(r, pet, "GetLaborInfoList", "System.Collections.Generic.List<Protocal.Cs.laborInfo>"))) {
-            if (!item) continue;
+        auto* labor = Call(r, pet, "GetLaborInfoList", "System.Collections.Generic.List<Protocal.Cs.laborInfo>");
+        Require(labor != nullptr, "Pet labor data is unavailable");
+        for (auto* item : r.Items(labor)) {
+            Require(item != nullptr, "Pet labor entry is unavailable");
             row["labor_info"].push_back({{"laborId", r.Value<std::uint32_t>(Call(r, item, "get_laborId", "System.UInt32"))},
                 {"laborGrade", r.Value<std::uint32_t>(Call(r, item, "get_laborGrade", "System.UInt32"))},
                 {"upperLaborGrade", r.Value<std::uint32_t>(Call(r, item, "get_upperLaborGrade", "System.UInt32"))},
                 {"laborExp", r.Value<std::uint32_t>(Call(r, item, "get_laborExp", "System.UInt32"))}});
         }
         row["genes"] = Json::array();
-        for (auto* item : r.Items(r.Ref(pet, "geneInfos", "System.Collections.Generic.List<Lens.Gameplay.UI.CNewGeneInfo>"))) {
-            if (item) row["genes"].push_back({{"gene_id", r.Read<std::uint32_t>(item, "geneId", "System.UInt32")},
+        auto* genes = r.Ref(pet, "geneInfos", "System.Collections.Generic.List<Lens.Gameplay.UI.CNewGeneInfo>");
+        Require(genes != nullptr, "Pet genes are unavailable");
+        for (auto* item : r.Items(genes)) {
+            Require(item != nullptr, "Pet gene entry is unavailable");
+            row["genes"].push_back({{"gene_id", r.Read<std::uint32_t>(item, "geneId", "System.UInt32")},
                 {"pos", r.Read<std::uint32_t>(item, "pos", "System.UInt32")}, {"gene_lv", r.Read<std::uint32_t>(item, "geneLv", "System.UInt32")}});
         }
         row["talent_ids"] = Json::array();
-        for (auto* item : r.Items(r.Ref(pet, "talentIds", "System.Collections.Generic.List<System.UInt32>"))) row["talent_ids"].push_back(r.Value<std::uint32_t>(item));
+        auto* talents = r.Ref(pet, "talentIds", "System.Collections.Generic.List<System.UInt32>");
+        Require(talents != nullptr, "Pet talents are unavailable");
+        for (auto* item : r.Items(talents)) row["talent_ids"].push_back(r.Value<std::uint32_t>(item));
         row["skills"] = Json::array();
         for (auto* item : r.Items(r.Ref(pet, "skills", "System.Collections.Generic.List<Protocal.Cs.PetSkillInfo>"))) {
             if (item) row["skills"].push_back({{"skill_id", r.Value<std::uint32_t>(Call(r, item, "get_skillId", "System.UInt32"))},
@@ -391,9 +428,13 @@ struct Export final {
         row["mutation_info"] = d.Value(d.Get(raw, "mutation_info"));
         row["pet_talent_id"] = static_cast<int>(d.Number(d.Get(raw, "petTalentId")));
         row["six_dim_level"] = d.Value(raw ? d.Optional(d.petStore, "getPetComprehensionSixDimLevel", {raw}) : nullptr);
-        // The game's existing store can carry additional record fields. Keep
-        // those unchanged where present; validated C# records provide fallback
-        for (const auto& [source, target] : std::array<std::pair<const char*, const char*>, 4>{{
+        row["uncertain_reasons"] = Json::array();
+        if (row["grade_rank"].get<int>() <= 0) row["uncertain_reasons"].push_back("grade_rank");
+        if (index && boxNames[index].empty()) row["uncertain_reasons"].push_back("box_name");
+        row["uncertain"] = !row["uncertain_reasons"].empty();
+        // Exports preserve additional game fields. Release rules use the
+        // validated native collections above, which cannot silently become empty.
+        if (!forRelease) for (const auto& [source, target] : std::array<std::pair<const char*, const char*>, 4>{{
             {"comprehension", "comprehension"}, {"laborInfoList", "labor_info"},
             {"gene_infos", "genes"}, {"talent_id", "talent_ids"}}}) {
             auto* value = d.Get(raw, source);
@@ -472,9 +513,10 @@ inline Json Export::Finish(Runtime& r, Data& d, bool releaseOnly) {
     }
     for (const auto id : talents) if (id > 0) {
         auto* row = d.Optional(talentTpl, "getTplById", {d.x.Box(id)});
-        if (!row) continue;
+        if (!row) { Require(!releaseOnly, "A pet talent has no authoritative level row"); continue; }
         const auto name = d.TableText(talentTpl, row, {"getTalentName", "getName", "getBuffName", "getSkillName", "getTitle"});
-        const auto level = d.TableNumber(talentTpl, row, {"getTalentLevel", "getLevel", "getBuffLevel", "getSkillLevel"});
+        const auto level = d.TableNumber(talentTpl, row, {"getTalentLevel", "getLevel", "getBuffLevel", "getSkillLevel"}, -1);
+        Require(!releaseOnly || level >= 0, "Pet talent level is unavailable");
         const auto key = std::to_string(id);
         output["talent_names"][key] = name; output["talent_level"][key] = level;
         output["home_talents"][key] = {{"name", name}, {"level", level},
@@ -508,8 +550,9 @@ inline Json Export::Finish(Runtime& r, Data& d, bool releaseOnly) {
         auto* row = d.Optional(geneTpl, "getTplById", {d.x.Box(id)});
         if (!row) { Require(!releaseOnly, "A selected pet gene has no authoritative rarity row"); continue; }
         const auto key = std::to_string(id);
-        auto rarity = d.Number(d.Get(row, "rarity"));
-        if (!rarity) rarity = d.TableNumber(geneTpl, row, {"getRarity", "getQuality", "getGrade"});
+        auto rarity = d.Number(d.Get(row, "rarity"), -1);
+        if (rarity < 0) rarity = d.TableNumber(geneTpl, row, {"getRarity", "getQuality", "getGrade"}, -1);
+        Require(!releaseOnly || rarity >= 0, "Pet gene rarity is unavailable");
         output["gene_rarity"][key] = rarity;
         auto name = d.Text(d.Optional(d.petStore, "getGeneDisplayName", {d.x.Box(id)}));
         if (name.empty()) name = d.TableText(geneTpl, row, {"getName", "getGeneName", "getTitle"});
@@ -709,4 +752,4 @@ inline Json Inventory(Runtime& r, Data& d) {
     output["home_building_count"] = output["home_buildings"].size();
     return output;
 }
-} // namespace homeinventory::native
+} // namespace cabbird::plugins::inventory

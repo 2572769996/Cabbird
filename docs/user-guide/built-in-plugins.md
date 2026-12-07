@@ -36,6 +36,7 @@
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
 | 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
+| 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生仓库奇波，并导出包裹、家园与奇波数据 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物 |
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
 | 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
@@ -524,3 +525,9 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 文案随包放在 `locales/`，缺少本地化时显示英文回退。需要游戏兼容资料的插件另有 `profile/`；
 用户设置保存在上面的配置目录，不写回 Profile。
 更新时替换完整插件包并重载，让 DLL、manifest、本地化与兼容资料保持一致。
+
+## 奇波放生（Kibo Release）
+
+读取仓库奇波并按规则分组，硬保护个体不参与放生；全选会选中其余可放生个体，执行前需要再次确认。可导出包裹、家园与奇波数据，文件按账号保存在插件状态目录。
+
+设置保存在宿主配置目录中的 `config-kibo-release-settings.json`。
