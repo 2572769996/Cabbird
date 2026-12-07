@@ -51,7 +51,7 @@ constexpr bool kRoute = false;
 constexpr std::string_view kContract = "sakuya.capture.v1", kId = "sakuya.capture", kName = "Capture",
                            kConfigId = "capture-settings", kWindowId = "azur-capture";
 #endif
-constexpr std::string_view kVersion = "0.3.0";
+constexpr std::string_view kVersion = "0.4.0";
 constexpr int kSpotMode = 5;
 constexpr std::size_t kMaximumTargets = 40;
 constexpr std::size_t kNameBytes = 64;
@@ -101,7 +101,7 @@ Json Schema() {
         {"mode", IntegerSchema(0, 6)}, {"purpose", IntegerSchema(0, 1)}, {"radius", NumberSchema(5, 120)}, {"waitSeconds", IntegerSchema(1, 30)},
         {"mapRadius", NumberSchema(5, 120)}, {"dexRadius", NumberSchema(5, 120)},
         {"mapWait", IntegerSchema(1, 30)}, {"dexWait", IntegerSchema(1, 30)},
-        {"spotKillRadius", NumberSchema(5, 120)}, {"spotKillHits", IntegerSchema(1, 10)},
+        {"spotKillRadius", NumberSchema(5, 120)}, {"spotKillHits", IntegerSchema(1, 64)},
         {"ballList", {{"type", "string"}, {"maxLength", 512}}},
         {"catalogPetId", IntegerSchema(0, 2147483647)},
         {"weakenBoss", ToggleSchema()}, {"hpPercent", NumberSchema(5, 60)}, {"allowUnknown", ToggleSchema()},
@@ -110,7 +110,7 @@ Json Schema() {
         {"skipBoss", ToggleSchema()}, {"pointOnce", ToggleSchema()}, {"livePoints", ToggleSchema()},
         {"killNonSpecial", ToggleSchema()}, {"killDexFull", ToggleSchema()}, {"mapUnfilled", ToggleSchema()},
         {"requireCatchable", ToggleSchema()}, {"muteToasts", ToggleSchema()}, {"killOthers", ToggleSchema()},
-        {"killSkipUnfilled", ToggleSchema()}, {"skipSpecial", ToggleSchema()}, {"killHits", IntegerSchema(1, 10)},
+        {"killSkipUnfilled", ToggleSchema()}, {"skipSpecial", ToggleSchema()}, {"killHits", IntegerSchema(1, 64)},
         {"skipSpecialTypes", ToggleSchema()}, {"specialMask", IntegerSchema(0, 31)},
         {"killRadius", NumberSchema(5, 60)}, {"killOnFull", ToggleSchema()}, {"respawnSeconds", IntegerSchema(0, 7200)},
         {"spotSettleSeconds", IntegerSchema(2, 60)}, {"spotRadius", IntegerSchema(5, 500)},
@@ -135,13 +135,18 @@ Json Schema() {
         {"routeMode", IntegerSchema(0, 2)}, {"routeFamily", IntegerSchema(-1, 100000)},
         {"routeFamilies", {{"type", "array"}, {"maxItems", kMaximumRouteFamilies}, {"items", IntegerSchema(0, 100000)}}},
         {"routeElement", IntegerSchema(0, 9)}, {"routeKinds", IntegerSchema(1, 15)}, {"routeLine", ToggleSchema()},
-        {"routeTargets", ToggleSchema()}, {"routeAction", IntegerSchema(0, 1)}});
+        {"routeTargets", ToggleSchema()}, {"routeAction", IntegerSchema(0, 1)},
+        {"hideDamageText", ToggleSchema()}, {"spotLandSeconds", NumberSchema(0, 15)},
+        {"scanGapSeconds", NumberSchema(0.2, 10)}, {"scanBatch", IntegerSchema(1, 32)},
+        {"captureLimit", IntegerSchema(0, 9999)}, {"releaseCaught", ToggleSchema()},
+        {"craftQuick", ToggleSchema()}, {"craftItem", IntegerSchema(0, 99999999)}});
     // Existing 0.3 settings predate these fields; Settings supplies their defaults on read.
     constexpr std::string_view added[] = {"autoEnter", "autoRelease", "autoCraft", "idleMine", "idleMineReturn",
         "releaseThreshold", "craftThreshold", "releaseCommand", "craftCommand", "releaseTalents", "dexLimit",
         "verifyCapture", "spotAttempts", "spotBatch", "groupKill", "spotStagger", "waitPoints", "targetFilter",
         "routeFilter", "addToKill", "skipSpecialTypes", "specialMask", "mapRadius", "dexRadius", "mapWait",
-        "dexWait", "spotKillRadius", "spotKillHits", "ballList", "catalogPetId"};
+        "dexWait", "spotKillRadius", "spotKillHits", "ballList", "catalogPetId", "hideDamageText", "spotLandSeconds",
+        "scanGapSeconds", "scanBatch", "captureLimit", "releaseCaught", "craftQuick", "craftItem"};
     auto& required = schema["required"];
     std::erase_if(required.get_ref<Json::array_t&>(), [&](const Json& key) {
         return std::find(std::begin(added), std::end(added), key.get<std::string>()) != std::end(added);
@@ -154,12 +159,13 @@ bool Valid(const Settings& s) {
                           s.killNonSpecial, s.killDexFull, s.mapUnfilled, s.requireCatchable, s.muteToasts,
                           s.killOthers, s.killSkipUnfilled, s.skipSpecial, s.killOnFull, s.resumeTimer,
                           s.routeLine, s.routeTargets, s.autoEnter, s.autoRelease, s.autoCraft,
-                          s.idleMine, s.verifyCapture, s.spotBatch, s.groupKill, s.addToKill, s.skipSpecialTypes};
+                          s.idleMine, s.verifyCapture, s.spotBatch, s.groupKill, s.addToKill, s.skipSpecialTypes,
+                          s.hideDamageText, s.releaseCaught, s.craftQuick};
     if (!std::all_of(toggles.begin(), toggles.end(), Toggle)) return false;
     if (std::find(kModes.begin(), kModes.end(), s.mode) == kModes.end()) return false;
     if (!Range(s.radius, 5, 120) || s.waitSeconds < 1 || s.waitSeconds > 30 || !Range(s.hpPercent, 5, 60) ||
         s.ball > 99999999 || s.allowedBalls > 1023 || !Range(s.tpDelay, 0, 15) || !Range(s.capDelay, 0, 60) ||
-        s.killHits < 1 || s.killHits > 10 || !Range(s.killRadius, 5, 60) || s.respawnSeconds < 0 ||
+        s.killHits < 1 || s.killHits > 64 || !Range(s.killRadius, 5, 60) || s.respawnSeconds < 0 ||
         s.respawnSeconds > 7200 || s.spotSettleSeconds < 2 || s.spotSettleSeconds > 60 || s.spotRadius < 5 ||
         s.spotRadius > 500 || s.targets.size() > kMaximumTargets || s.spots.size() > kMaximumSpots ||
         s.routeMode < 0 || s.routeMode > 2 || s.routeFamily < -1 || s.routeFamily > 100000 || s.routeElement < 0 ||
@@ -173,7 +179,9 @@ bool Valid(const Settings& s) {
         s.waitPoints.size() > kMaximumSpots || s.targetFilter.size() >= kNameBytes || s.routeFilter.size() >= kNameBytes ||
         s.specialMask > 31 || !Range(s.mapRadius, 5, 120) || !Range(s.dexRadius, 5, 120) ||
         !Range(s.spotKillRadius, 5, 120) || s.mapWait < 1 || s.mapWait > 30 || s.dexWait < 1 || s.dexWait > 30 ||
-        s.spotKillHits < 1 || s.spotKillHits > 10 || s.ballList.size() > 512 || s.catalogPetId > 2147483647u)
+        s.spotKillHits < 1 || s.spotKillHits > 64 || s.ballList.size() > 512 || s.catalogPetId > 2147483647u ||
+        !Range(s.spotLandSeconds, 0, 15) || !Range(s.scanGapSeconds, 0.2, 10) || s.scanBatch < 1 || s.scanBatch > 32 ||
+        s.captureLimit < 0 || s.captureLimit > 9999 || s.craftItem > 99999999)
         return false;
     for (const auto family : s.routeFamilies)
         if (family < 0 || family > 100000) return false;
@@ -222,6 +230,8 @@ constexpr HotkeyToggle kToggleHotkeys[] = {
     {&Settings::spotBatch, "spot-batch", "set.spot_batch", "Batch capture at stops"},
     {&Settings::groupKill, "group-kill", "set.group_kill", "Kill all listed targets at the stop"},
     {&Settings::skipSpecialTypes, "skip-special-types", "set.skip_special_types", "Record selected special types only"},
+    {&Settings::hideDamageText, "hide-damage-text", "set.hide_damage_text", "Hide damage numbers while capturing"},
+    {&Settings::releaseCaught, "release-caught", "set.release_caught", "Release this run's ordinary captures"},
 };
 
 struct ModeHotkey { const char* id; const char* key; const char* english; int mode, purpose; };
@@ -381,6 +391,8 @@ struct Context {
     route_capture::Engine engine;
     route_capture::Mining mining;
     route_capture::ToastFilter toasts;
+    route_capture::RewardFilter rewards;
+    std::optional<bool> damage_shown;  // the game's damage number state before capturing hid it
     MotionHold hold;
     Settings s;
     std::array<bool, std::size(kModeHotkeys)> mode_effective{};
@@ -755,6 +767,21 @@ bool PollTask(Context& c, const azur::Managed& m, native::Runtime& r, Clock::tim
     return true;
 }
 
+// Damage numbers through the game's own switch (as WorldTools): hidden while capturing, then restored.
+void DamageNumbers(Context& c, native::Runtime& r, bool hide) {
+    if (!hide && !c.damage_shown) return;
+    constexpr std::string_view ui = "Lens.Gameplay.Modules.BigWorld.UI.UIManager";
+    const auto current = r.Value<bool>(r.Invoke(r.Method(ui, "get_s_damage_text_show", "System.Boolean", {}, true)));
+    const auto* set = r.Method(ui, "SetDamageTextState", "System.Void", {"System.Boolean"}, true);
+    if (hide) {
+        if (!c.damage_shown) c.damage_shown = current;
+        if (current) { bool value{}; r.Invoke(set, nullptr, {&value}); }
+        return;
+    }
+    if (*c.damage_shown && !current) { bool value = true; r.Invoke(set, nullptr, {&value}); }
+    c.damage_shown.reset();
+}
+
 void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r) {
     c.stop_pending = true;
     c.running = false;
@@ -771,6 +798,8 @@ void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r) {
     c.mining.Cancel();
     c.mining_active = c.mining_target = c.mining_returning = c.mining_manual = false;
     attempt([&] { azur::Require(c.toasts.Stop(), "Native toast restoration failed"); });
+    attempt([&] { azur::Require(c.rewards.Stop(), "Native reward window restoration failed"); });
+    attempt([&] { DamageNumbers(c, r, false); });
     c.goto_pending = c.arrived = c.kill_switch = false;
     c.slow_ticks = 0;
     if (!c.s.resumeTimer) c.round_wait_until = {};
@@ -943,6 +972,13 @@ void Directive(Context& c, const azur::Managed& m, native::Runtime& r, const std
     }
     if (d.starts_with("busy|")) {
         c.local.phase = "busy";
+        c.local.status = after(5);
+        return;
+    }
+    if (d.starts_with("stop|")) {
+        // The capture limit of this run is reached.
+        DisableCapture(c);
+        StopCapture(c, m, r);
         c.local.status = after(5);
         return;
     }
@@ -1238,7 +1274,13 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             StopCapture(c, m, r);
         }
         if (c.running) {
-            try { c.toasts.Set(r, c.s.muteToasts != 0); CaptureTick(c, m, r, world, now); }
+            try {
+                c.toasts.Set(r, c.s.muteToasts != 0);
+                DamageNumbers(c, r, c.s.hideDamageText != 0);
+                CaptureTick(c, m, r, world, now);
+                // After the tick: a release request sent in it may be answered before the next one.
+                c.rewards.Set(r, c.engine.RewardMuting(now));
+            }
             catch (const std::exception& error) { RuntimeFailure(c, error.what(), now); }
         }
         else if (c.task_active) static_cast<void>(PollTask(c, m, r, now));
@@ -1904,6 +1946,7 @@ void DrawSettings(Context& c, const Json& snap) {
                            &respawn, 30, 60);
         s.respawnSeconds = static_cast<int>(std::min<std::uint32_t>(respawn, 7200));
         SliderInt(c, c.w.Text("set.spot_settle_seconds", "Wait for kibo to load (s)"), s.spotSettleSeconds, 2, 60);
+        Slider(c, c.w.Text("set.spot_land_seconds", "Landing time before killing (s)"), s.spotLandSeconds, 0, 15);
         SliderInt(c, c.w.Text("set.spot_radius", "Point scan radius (m)"), s.spotRadius, 5, 500);
         Check(c, c.w.Text("set.resume_timer", "Keep the round countdown when stopped"), s.resumeTimer);
         Check(c, c.w.Text("set.idle_mine", "Mine while waiting for respawn"), s.idleMine);
@@ -1925,6 +1968,12 @@ void DrawSettings(Context& c, const Json& snap) {
     Check(c, c.w.Text("set.skip_air", "Skip airborne kibo (height difference over 12 m)"), s.skipAir);
     Check(c, c.w.Text("set.point_once", "Mark a point visited as soon as it is reached"), s.pointOnce);
     Check(c, c.w.Text("set.live_points", "Also use loaded kibo as points"), s.livePoints);
+    Slider(c, c.w.Text("set.scan_gap", "Pause between scans (s)"), s.scanGapSeconds, 0.2f, 10);
+    SliderInt(c, c.w.Text("set.scan_batch", "Kibo read per frame while scanning"), s.scanBatch, 1, 32);
+    std::uint32_t limit = static_cast<std::uint32_t>(s.captureLimit);
+    c.ui->set_next_item_width(c.ui->user, 160);
+    c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.capture_limit", "Captures per run (0 is no limit)")), &limit, 1, 10);
+    s.captureLimit = static_cast<int>(std::min<std::uint32_t>(limit, 9999));
     c.ui->separator(c.ui->user);
 
     Text(c, c.w.Text("group.cards", "Star knot cards"));
@@ -1990,12 +2039,12 @@ void DrawSettings(Context& c, const Json& snap) {
     Check(c, c.w.Text("set.kill_others", "Whole map: kill non-target, dex-full or non-special kibo"), s.killOthers);
     if (s.killOthers)
         Check(c, c.w.Text("set.kill_skip_unfilled", "Kill only kibo whose dex entry is full"), s.killSkipUnfilled);
-    SliderInt(c, c.w.Text("set.kill_hits", "Hits per kill"), s.killHits, 1, 10);
+    SliderInt(c, c.w.Text("set.kill_hits", "Hits per kill"), s.killHits, 1, 64);
     Check(c, c.w.Text("set.kill_non_special", "Kill non-special kibo"), s.killNonSpecial);
     Check(c, c.w.Text("set.kill_dex_full", "Kill dex-full kibo"), s.killDexFull);
     Check(c, c.w.Text("set.group_kill", "Kill all listed targets at the stop"), s.groupKill);
     Slider(c, c.w.Text("set.kill_radius", "Kill radius (m)"), s.killRadius, 5, 60);
-    SliderInt(c, c.w.Text("set.spot_kill_hits", "Hits per kill at stops"), s.spotKillHits, 1, 10);
+    SliderInt(c, c.w.Text("set.spot_kill_hits", "Hits per kill at stops"), s.spotKillHits, 1, 64);
     Slider(c, c.w.Text("set.spot_kill_radius", "Kill radius at stops (m)"), s.spotKillRadius, 5, 120);
     Check(c, c.w.Text("set.kill_on_full", "Switch to killing when storage is full"), s.killOnFull);
     c.ui->separator(c.ui->user);
@@ -2003,6 +2052,8 @@ void DrawSettings(Context& c, const Json& snap) {
 
     Text(c, c.w.Text("group.other", "Other"));
     Check(c, c.w.Text("set.mute_toasts", "Mute game toast popups while capturing"), s.muteToasts);
+    Check(c, c.w.Text("set.hide_damage_text", "Hide damage numbers while capturing"), s.hideDamageText);
+    Check(c, c.w.Text("set.release_caught", "Release this run's ordinary captures"), s.releaseCaught);
     Check(c, c.w.Text("set.auto_enter", "Enter the game automatically"), s.autoEnter);
     Check(c, c.w.Text("set.auto_release", "Release selected kibo when storage is full"), s.autoRelease);
     if (s.autoRelease || s.killOnFull)
@@ -2014,6 +2065,12 @@ void DrawSettings(Context& c, const Json& snap) {
     Check(c, c.w.Text("set.auto_craft", "Craft cards when the count is low"), s.autoCraft);
     if (s.autoCraft) {
         SliderInt(c, c.w.Text("set.craft_threshold", "Card threshold"), s.craftThreshold, 0, 999999);
+        Check(c, c.w.Text("set.craft_quick", "Use the game's quick production"), s.craftQuick);
+        if (route_capture::QuickCraft(s)) {
+            c.ui->set_next_item_width(c.ui->user, 160);
+            c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.craft_item", "Card ID to make (0 is the card in use)")), &s.craftItem, 1, 10);
+            s.craftItem = std::min<std::uint32_t>(s.craftItem, 99999999);
+        }
     }
     EditText(c, c.w.Text("set.craft_command", "External crafting command"), s.craftCommand);
     if (Button(c, c.w.Text("automation.run_release", "Release now"), !c.enabled_ui && !s.releaseCommand.empty())) c.outbox.push_back({Kind::Release});
@@ -2286,6 +2343,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
         c->il2cpp = Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2).get();
         c->toasts.Bind(Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID));
+        c->rewards.Bind(Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID));
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->scheduler = Query<CabbirdSchedulerServiceV1>(host, CABBIRD_SCHEDULER_SERVICE_V1_ID);
@@ -2327,7 +2385,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             try {
                 const auto collision_mask = static_cast<std::int32_t>(profile.value().Value("collisionMask", 0x7fffffff));
                 c->engine.Configure({profile.value().Value("elementId", 0x7fffffff), profile.value().Value("formulaId", 0x7fffffff),
-                    profile.value().Value("blockedPetId", 0x7fffffff), profile.value().Value("blockedConfigId", 0x7fffffff)});
+                    profile.value().Value("blockedPetId", 0x7fffffff), profile.value().Value("blockedConfigId", 0x7fffffff)},
+                    profile.value().Value("rarePetRarity", 0x7fffffff));
                 c->collision_mask = collision_mask;
             } catch (const std::exception& error) {
                 Log(*c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("sakuya.capture profile: ") + error.what());
