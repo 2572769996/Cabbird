@@ -26,7 +26,7 @@ struct UnityProfileRuntimeOptions {
     UnitySnapshotSamplingOptions snapshot_sampling;
     // Profile lifecycle owns the adapter; render code only borrows it.
     bool start_frame_clock{true};
-    std::chrono::milliseconds frame_clock_budget{std::chrono::seconds(20)};
+    std::chrono::milliseconds frame_clock_budget{std::chrono::seconds(60)};
     UnityAdapter::FrameClockFactory frame_clock_factory;
 };
 
