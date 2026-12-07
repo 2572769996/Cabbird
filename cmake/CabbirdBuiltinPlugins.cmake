@@ -200,11 +200,15 @@ target_link_libraries(MapMarkers PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(MapMarkers PRIVATE /utf-8)
 
 cabbird_add_plugin(RarityScan
-    SOURCES plugins/RarityScan/plugin.cpp
+    SOURCES plugins/RarityScan/plugin.cpp plugins/RarityScan/pet_catch.cpp
     MANIFEST plugins/RarityScan/manifest.json
     PACKAGE_NAME RarityScan)
 target_link_libraries(RarityScan PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(RarityScan PRIVATE /utf-8)
+# The restored scan owns managed roots that must unwind after an SEH fault.
+get_target_property(rarity_scan_compile_options RarityScan COMPILE_OPTIONS)
+list(REMOVE_ITEM rarity_scan_compile_options /EHsc)
+set_property(TARGET RarityScan PROPERTY COMPILE_OPTIONS "${rarity_scan_compile_options}")
+target_compile_options(RarityScan PRIVATE /utf-8 /EHa)
 
 cabbird_add_plugin(Collectibles
     SOURCES plugins/Collectibles/plugin.cpp

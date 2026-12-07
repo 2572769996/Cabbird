@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "game": "ap",
+  "module": "GameAssembly.dll",
+  "section": "il2cpp",
+  "contract": "rarity-scan-monster-create-data-v1",
+  "layout": {
+    "createMonsterDataSize": 176,
+    "configID": 0,
+    "position": 4,
+    "specialTypeParam": 148,
+    "specialColorParam": 152,
+    "colorfulId": 156
+  },
+  "symbols": []
+}
