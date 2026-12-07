@@ -62,8 +62,11 @@ HookTargets DiscoverD3D11HookTargets() {
     if (ready) {
         ID3D11Device* device{};
         ID3D11DeviceContext* context{};
+        // Like Anomaly's probe, stay off the game's hardware adapter. Creating
+        // a second hardware device/chain can enlist the frame-generation layer
+        // merely to discover shared DXGI entry points.
         ready = SUCCEEDED(D3D11CreateDevice(
-                    nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                    nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
                     D3D11_SDK_VERSION, &device, &level, &context)) &&
             device != nullptr;
         if (ready) {

@@ -799,7 +799,7 @@ void RunEmbeddedPlatform(
         // what gets installed is IDXGISwapChain::Present / Present1 from
         // DiscoverD3D11HookTargets(), and no D3D12 interface appears anywhere in this file.
         << "pid=" << GetCurrentProcessId() << " dxgi_present_hooks=" << (installed ? 1 : 0)
-        << " plugins_decoupled=1\n";
+        << " discovery_driver=warp plugins_decoupled=1\n";
     if (!installed) {
         return;
     }

@@ -411,7 +411,8 @@ bool CompleteGraphicsInitialization(EmbeddedState& state) {
         ready << "api=" << (state.render_api == EmbeddedRenderApi::D3D11 ? "d3d11" : "d3d12")
               << " hwnd=0x" << std::hex << reinterpret_cast<std::uintptr_t>(state.window)
               << std::dec << " toggleKey=" << state.config.platform_toggle_key
-              << " inputHooked=" << (state.input_installed ? 1 : 0);
+              << " inputHooked=" << (state.input_installed ? 1 : 0)
+              << " contextProtected=1";
         ReportEmbeddedGate(state, "ready", ready.str(), "embedded overlay: ");
     }
     return true;
@@ -423,20 +424,11 @@ bool CompleteGraphicsInitialization(EmbeddedState& state) {
 // afterwards; holding a reference to a back buffer is what makes a resize fail.
 bool CreateD3D11RenderTarget(EmbeddedState& state) {
     if (state.d3d11_device == nullptr || state.source_swap_chain == nullptr) return false;
-    ID3D11Texture2D* back_buffer{};
-    if (FAILED(state.source_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer))) ||
-        back_buffer == nullptr) {
-        Release(back_buffer);
-        return false;
-    }
-    const HRESULT created = state.d3d11_device->CreateRenderTargetView(
-        back_buffer, nullptr, &state.d3d11_render_target);
-    Release(back_buffer);
-    return SUCCEEDED(created) && state.d3d11_render_target != nullptr;
+    return state.d3d11_render_target.Update(state.d3d11_device, state.source_swap_chain);
 }
 
 void ReleaseD3D11RenderTarget(EmbeddedState& state) noexcept {
-    Release(state.d3d11_render_target);
+    state.d3d11_render_target.Reset();
 }
 
 // Brings the overlay up on a swap chain owned by a D3D11 device.
@@ -491,7 +483,20 @@ bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     state.window = description.OutputWindow;
     state.render_target_format = description.BufferDesc.Format;
     state.selected_area = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
-    if (state.d3d11_context == nullptr || !CreateD3D11RenderTarget(state)) {
+    if (state.d3d11_context == nullptr) {
+        ReportEmbeddedGate(state, "could not acquire the D3D11 immediate context");
+        static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
+        return false;
+    }
+    state.d3d11_context_protection =
+        std::make_shared<EmbeddedD3D11ContextProtection>(state.d3d11_context);
+    if (!state.d3d11_context_protection->Available()) {
+        ReportEmbeddedGate(state, "D3D11 immediate context does not support multithread protection");
+        static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
+        return false;
+    }
+    const EmbeddedD3D11ContextProtection::Lock context_lock(state.d3d11_context_protection);
+    if (!CreateD3D11RenderTarget(state)) {
         ReportEmbeddedGate(state, "could not bind a render target to the D3D11 back buffer");
         static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
         return false;
@@ -600,6 +605,7 @@ bool ReleaseGraphics(
         state.imgui_context = nullptr;
     }
     ReleaseD3D11RenderTarget(state);
+    state.d3d11_context_protection.reset();
     Release(state.d3d11_context);
     Release(state.d3d11_device);
     state.render_api = EmbeddedRenderApi::None;
@@ -644,6 +650,14 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     if (state->renderer.load() != RendererLifecycle::Ready &&
         !InitializeGraphics(*state, swap_chain)) return;
     if (state->source_swap_chain != swap_chain) return;
+    const EmbeddedD3D11ContextProtection::Lock context_lock(state->d3d11_context_protection);
+    // Frame-generation proxies can replace their logical output while leaving
+    // the DXGI object alive. Resolve it before both fresh and retained UI draws.
+    if (!CreateD3D11RenderTarget(*state)) {
+        state->completed_ui_frame = false;
+        ReportEmbeddedGate(*state, "could not acquire the current D3D11 back buffer");
+        return;
+    }
 
     // One lease covers resource preparation and drawing. When Game/Lifecycle
     // owns the gate, retain the completed UI instead of presenting a bare game
@@ -656,11 +670,11 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     if (!plugin_frame_lock.owns_lock()) {
         if (!state->completed_ui_frame ||
             ImGui::GetCurrentContext() != state->imgui_context ||
-            state->d3d11_context == nullptr || state->d3d11_render_target == nullptr) return;
+            state->d3d11_context == nullptr || state->d3d11_render_target.Get() == nullptr) return;
         ImDrawData* const data = ImGui::GetDrawData();
         if (data == nullptr) return;
         ID3D11Resource* resource{};
-        state->d3d11_render_target->GetResource(&resource);
+        state->d3d11_render_target.Get()->GetResource(&resource);
         ID3D11Texture2D* texture{};
         const HRESULT queried = resource->QueryInterface(IID_PPV_ARGS(&texture));
         resource->Release();
@@ -673,7 +687,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         // Glass callbacks and their deque payloads belong to this completed
         // ImGui frame. Captures still read the current game's backbuffer.
         cabbird::glass::RenderDrawData(state->d3d11_context, data,
-            state->d3d11_render_target);
+            state->d3d11_render_target.Get());
         return;
     }
     // Preparation can retire textures or rebuild the atlas used by the old
@@ -829,12 +843,12 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
 
     PerformanceTimer command_timer(
         state->performance, EmbeddedPerformanceStage::RenderCommands, sampled);
-    if (state->d3d11_context == nullptr || state->d3d11_render_target == nullptr) {
+    if (state->d3d11_context == nullptr || state->d3d11_render_target.Get() == nullptr) {
         static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
         return;
     }
     cabbird::glass::RenderDrawData(state->d3d11_context, ImGui::GetDrawData(),
-        state->d3d11_render_target);
+        state->d3d11_render_target.Get());
     state->completed_ui_frame = true;
     command_timer.Stop();
     // Lifecycle mutations are submitted only after the render mutex and the

@@ -99,6 +99,11 @@ CLI 随 Tools 组件提供，也可从构建树运行。`cabbird_inject.exe` 仅
 
 ## 8. FAQ
 
+- **Smooth Motion / 第三方帧生成失效或帧率不稳？** 更新后使用默认的 `Embedded=1` 验证，
+  日志应包含 `discovery_driver=warp` 和内嵌就绪行的 `contextProtected=1`。
+  `dxgi_present_hooks=1` 只表示 Hook 已安装，不能单凭它判断帧生成是否生效。
+  `Embedded=0` 使用独立 DX11 窗口，并不是帧生成兼容开关。不同帧生成组件与驱动组合仍需实测，
+  反馈时附上组件名称、驱动版本、帧生成状态指示和日志。
 - **按 `Insert` 没反应？** 见第 2 节第 1 条；也可能是界面被折叠锁定。
 - **Cabbird 会和别的工具冲突吗？** Cabbird 不加载 `UE4SS.dll`，也不依赖代理 DLL。
   但**同一个游戏进程里跑两个做同样 hook 的工具**仍然会互相踩。

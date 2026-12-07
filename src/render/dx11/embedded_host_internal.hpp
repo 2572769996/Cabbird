@@ -10,6 +10,7 @@
 #include "cabbird/plugin_manager.hpp"
 #include "cabbird/host_ui_service.hpp"
 #include "cabbird/unitymem_compat.hpp"
+#include "embedded_d3d11_interop.hpp"
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -240,7 +241,8 @@ struct EmbeddedState {
     EmbeddedRenderApi render_api{EmbeddedRenderApi::None};
     ID3D11Device* d3d11_device{};
     ID3D11DeviceContext* d3d11_context{};
-    ID3D11RenderTargetView* d3d11_render_target{};
+    std::shared_ptr<EmbeddedD3D11ContextProtection> d3d11_context_protection;
+    EmbeddedD3D11RenderTarget d3d11_render_target;
     bool dx11_initialized{};
     DXGI_FORMAT render_target_format{DXGI_FORMAT_UNKNOWN};
     HWND window{};
