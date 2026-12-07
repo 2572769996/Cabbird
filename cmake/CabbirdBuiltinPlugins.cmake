@@ -100,12 +100,6 @@ cabbird_add_plugin(UnityDump
     PACKAGE_NAME UnityDump)
 target_link_libraries(UnityDump PRIVATE nlohmann_json::nlohmann_json)
 
-cabbird_add_plugin(PlayerCoords
-    SOURCES plugins/PlayerCoords/plugin.cpp
-    MANIFEST plugins/PlayerCoords/manifest.json
-    PACKAGE_NAME PlayerCoords)
-target_link_libraries(PlayerCoords PRIVATE nlohmann_json::nlohmann_json)
-
 cabbird_add_plugin(StatusBar
     SOURCES plugins/StatusBar/plugin.cpp
     MANIFEST plugins/StatusBar/manifest.json
