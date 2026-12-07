@@ -171,6 +171,13 @@ cabbird_add_plugin(BuffTools
     PACKAGE_NAME BuffTools)
 target_link_libraries(BuffTools PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(BackgroundMute
+    SOURCES plugins/BackgroundMute/plugin.cpp
+    MANIFEST plugins/BackgroundMute/manifest.json
+    PACKAGE_NAME BackgroundMute)
+target_link_libraries(BackgroundMute PRIVATE ole32)
+target_compile_options(BackgroundMute PRIVATE /utf-8)
+
 cabbird_add_plugin(NoCameraFade
     SOURCES plugins/NoCameraFade/plugin.cpp
     MANIFEST plugins/NoCameraFade/manifest.json
