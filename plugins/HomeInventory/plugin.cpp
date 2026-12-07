@@ -30,6 +30,8 @@
 
 #include <Windows.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <filesystem>
@@ -39,7 +41,9 @@
 #include <deque>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -524,6 +528,23 @@ bool WriteExport(const Context& c, const std::string& uid, const char* name, con
 }
 
 
+// The words of a code a script of the export gives back.
+//
+// A script says what it could not read by a code in English, for a script
+// has no words of the player.  The code is put into the words of the player
+// here, before it is written to the log.
+std::string ScriptErrorText(const sdk::Localizer& text, const std::string& code) {
+    if (code == "no-store")
+        return text.Text("export.script.no_store", "the store of the pets is not there");
+    if (code == "no-list")
+        return text.Text("export.script.no_list", "the list of the pets could not be read");
+    if (code == "no-context")
+        return text.Text("export.script.no_context",
+            "the list of the pets was asked for before the step that opens it ran");
+    return code;
+}
+
+
 void CABBIRD_CALL WriteExports(void* raw, CabbirdGenerationHandleV1) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
@@ -609,6 +630,18 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexc
                 "the scan gave nothing back"));
             return Success();
         }
+        // A script that could not read the warehouse says so by a code and
+        // not by the data, and the code is written to the log.
+        if (result.find('{') == std::string::npos) {
+            SayRelease(c, "failed", c.text.Text("release.status.scan_failed",
+                "the warehouse could not be read"));
+            if (c.core && c.core->log) {
+                const std::string detail =
+                    "KiboRelease: the warehouse could not be read: " + ScriptErrorText(c.text, result);
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+            }
+            return Success();
+        }
         std::vector<::homeinventory::release::Pet> pets;
         ::homeinventory::release::Tables tables;
         std::string error;
@@ -625,13 +658,13 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexc
             return Success();
         }
         // The data of the homestead is not always there.  The pets that are
-        // at work in it are then not seen.  The game is the one that refuses
-        // them, for the game knows, so the pets are not held back for it.
-        // It is written down, for it is a thing that is worth knowing.
+        // at work in it are then not seen, and the scan marks every pet as
+        // uncertain, so none of them is given away.  It is written down as
+        // well, for it is a thing that is worth knowing.
         if (FieldOf(result, "home_read") == "false" && c.core && c.core->log) {
             const std::string detail =
-                "HomeInventory: the data of the homestead could not be read, and the pets "
-                "that are at work in it are not seen";
+                "HomeInventory: the data of the homestead could not be read, and no pet is "
+                "given away until it is";
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
         }
         c.releaseTables = tables;
@@ -676,6 +709,26 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexc
                 const std::string line = "HomeInventory: the reason " + entry.first + " holds " +
                     std::to_string(entry.second) + " pets";
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
+            }
+            // What could not be read, and how many pets are held back for
+            // it.  A player who sees that every pet is protected finds the
+            // field that was not read here.
+            std::map<std::string, std::size_t> byField;
+            std::size_t unread = 0;
+            for (const auto& pet : c.releasePets) {
+                if (!pet.uncertain) continue;
+                ++unread;
+                for (const auto& field : pet.uncertainReasons) ++byField[field];
+            }
+            if (unread != 0) {
+                const std::string line = "KiboRelease: " + std::to_string(unread) +
+                    " pets are held back because something about them could not be read";
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(line));
+                for (const auto& entry : byField) {
+                    const std::string why = "KiboRelease: the field " + entry.first +
+                        " was not read on " + std::to_string(entry.second) + " pets";
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(why));
+                }
             }
         }
         return Success();
@@ -1330,9 +1383,11 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         // the one that takes the choice away again.
         //
         // It chooses the pets that may be given away.  A pet of the hard
-        // tier is in use or the player has put something into it, and it is
-        // not chosen, and the button says how many there are of the ones
-        // that may be.
+        // tier is in use, or the player has put something into it, or
+        // something about it could not be read, and it is not chosen.  A
+        // pet of the other tiers is chosen, for the player asked for a
+        // way to choose many at once, and the tiers are what the list
+        // shows for the player to take away a pet before the second press.
         if (ui->button) {
             std::size_t offered = 0;
             std::size_t picked = 0;
@@ -1364,9 +1419,8 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                             c.releaseChosen.erase(row.guid);
                             continue;
                         }
-                        // The button chooses every pet that may be given away.
-                        // A pet of the hard tier is not one of them, for it is in
-                        // use or the player has put something into it.
+                        // The button chooses every pet that may be given
+                        // away.  A pet of the hard tier is not one of them.
                         if (row.hardProtected) continue;
                         c.releaseChosen.insert(row.guid);
                     }
@@ -1524,7 +1578,8 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
                     "the pets could not be read");
                 if (c.core && c.core->log) {
                     const std::string detail =
-                        "HomeInventory: the export failed: the pets could not be read: " + result;
+                        "HomeInventory: the export failed: the pets could not be read: " +
+                        ScriptErrorText(c.text, result);
                     c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
                                 StringView(detail));
                 }
@@ -1542,7 +1597,8 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
                     "the pets could not be read");
                 if (c.core && c.core->log) {
                     const std::string detail =
-                        "HomeInventory: the export failed: the pets could not be read: " + result;
+                        "HomeInventory: the export failed: the pets could not be read: " +
+                        ScriptErrorText(c.text, result);
                     c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
                                 StringView(detail));
                 }
@@ -1581,15 +1637,9 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
         c.step = 4;
         return Success();
     } catch (const std::exception& e) {
-        {
-            c.report.stage = "failed";
-            c.report.error = c.text.Text("export.error.unexpected", "unexpected failure");
-            if (c.core && c.core->log) {
-                const std::string detail = std::string("HomeInventory: the export failed: ") + e.what();
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            c.step = 4;
-        }
+        c.report.stage = "failed";
+        c.report.error = c.text.Text("export.error.unexpected", "unexpected failure");
+        c.step = 4;
         if (c.core && c.core->log) {
             const std::string detail = std::string("HomeInventory: the export failed: ") + e.what();
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));

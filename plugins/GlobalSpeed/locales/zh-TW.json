@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "plugin.description": "透過設定 UnityEngine.Time.timeScale 縮放全域性遊戲速度，倍率與開關狀態重啟後保留",
+    "window.title": "全域性速度",
+    "settings.enabled": "縮放全域性速度",
+    "settings.factor": "速度倍率",
+    "settings.reset": "重置為正常",
+    "log.apply_failed": "全域性速度設定時間縮放失敗",
+    "log.restore_failed": "全域性速度恢復正常時間縮放失敗",
+    "log.save_failed": "全域性速度設定無法排隊儲存",
+    "log.draw_failed": "全域性速度視窗更新失敗"
+  }
+}

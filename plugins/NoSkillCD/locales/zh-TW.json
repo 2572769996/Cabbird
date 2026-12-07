@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "技能無冷卻",
+    "plugin.description": "透過宿主插件開關，清除角色、奇波連攜、騎乘技能與衝刺的冷卻並補滿充能",
+    "log.api_missing": "技能無冷卻：IL2CPP 後設資料介面不可用",
+    "log.method_missing": "技能無冷卻：未找到冷卻重置方法",
+    "log.pet_method_missing": "技能無冷卻：奇波連攜技冷卻後設資料不可用",
+    "log.mount_method_missing": "技能無冷卻：騎乘衝刺冷卻後設資料不可用",
+    "log.entities_missing": "技能無冷卻：遊戲活體實體列表不可用，{0} 缺失或型別不符",
+    "log.ready": "技能無冷卻：後設資料已就緒",
+    "log.filled": "技能無冷卻：{0} 個活體，已補充 {1} 個實體，已清除 {2} 個實體的冷卻",
+    "log.runtime_failed": "技能無冷卻：執行時訪問失敗（{0}）"
+  }
+}

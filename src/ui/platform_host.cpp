@@ -5498,6 +5498,8 @@ private:
             return Text(cabbird::MessageId::SettingsEnglish);
         case cabbird::LanguagePreference::ZhCn:
             return Text(cabbird::MessageId::SettingsSimplifiedChinese);
+        case cabbird::LanguagePreference::ZhTw:
+            return Text(cabbird::MessageId::SettingsTraditionalChinese);
         }
         return Text(cabbird::MessageId::CommonUnknown);
     }
@@ -5773,12 +5775,14 @@ private:
                 Text(cabbird::MessageId::SettingsLanguageHint), "locale language", [&] {
                     if (cabbird::glass::BeginCombo(
                             "##value", LanguagePreferenceLabel(values.interface_language))) {
-                        constexpr std::array<cabbird::LanguagePreference, 3> options{
+                        constexpr std::array<cabbird::LanguagePreference, 4> options{
                             cabbird::LanguagePreference::Auto,
                             cabbird::LanguagePreference::EnUs,
-                            cabbird::LanguagePreference::ZhCn};
-                        constexpr std::array<std::string_view, 3> ids{
-                            "language-auto", "language-en-us", "language-zh-cn"};
+                            cabbird::LanguagePreference::ZhCn,
+                            cabbird::LanguagePreference::ZhTw};
+                        constexpr std::array<std::string_view, 4> ids{
+                            "language-auto", "language-en-us", "language-zh-cn",
+                            "language-zh-tw"};
                         for (std::size_t index = 0; index < options.size(); ++index) {
                             const std::string option = cabbird::StableDisplayLabel(
                                 LanguagePreferenceLabel(options[index]), ids[index]);

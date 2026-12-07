@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "plugin.description": "解鎖 Unity 幀率：啟用時設定 Application.targetFrameRate 並關閉 QualitySettings.vSyncCount，目標幀率與開關狀態重啟後保留",
+    "window.title": "幀率解鎖",
+    "settings.enabled": "解鎖幀率",
+    "settings.fps": "目標幀率（0 表示無限）",
+    "settings.reset": "重置為正常",
+    "log.apply_failed": "幀率解鎖設定目標幀率失敗",
+    "log.restore_failed": "幀率解鎖恢復正常幀率失敗",
+    "log.save_failed": "幀率解鎖設定無法排隊儲存",
+    "log.draw_failed": "幀率解鎖視窗更新失敗"
+  }
+}

@@ -1,5 +1,5 @@
 local c = package.loaded["__home_inv_ctx"]
-if type(c) ~= "table" then return "缺少奇波导出上下文" end
+if type(c) ~= "table" then return "no-context" end
 local okOwner, owner = pcall(function() return tostring(L_PlayerStore:getPlayerId()) end)
 if not okOwner or owner ~= c.owner then
   package.loaded["__home_inv_ctx"] = nil

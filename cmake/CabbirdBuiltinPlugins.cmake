@@ -232,6 +232,85 @@ cabbird_add_plugin(AlwaysCrit
     PACKAGE_NAME AlwaysCrit)
 target_link_libraries(AlwaysCrit PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(BackgroundMute
+    SOURCES plugins/BackgroundMute/plugin.cpp
+    MANIFEST plugins/BackgroundMute/manifest.json
+    PACKAGE_NAME BackgroundMute)
+target_link_libraries(BackgroundMute PRIVATE ole32)
+target_compile_options(BackgroundMute PRIVATE /utf-8)
+
+# SS_Capture (SS_自动捕捉): the RouteCapture source built without the route define.
+cabbird_add_plugin(Capture
+    SOURCES plugins/Capture/plugin.cpp
+        plugins/RouteCapture/common/src/kibo_points.cpp
+        plugins/RouteCapture/common/src/lua_bridge.cpp
+        plugins/RouteCapture/common/src/lua_modules.cpp
+        plugins/RouteCapture/common/src/managed.cpp
+        plugins/RouteCapture/common/src/teleport.cpp
+    MANIFEST plugins/Capture/manifest.json
+    PACKAGE_NAME Capture)
+target_include_directories(Capture PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/Capture")
+target_link_libraries(Capture PRIVATE nlohmann_json::nlohmann_json advapi32)
+target_compile_options(Capture PRIVATE /utf-8)
+set(capture_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/assets")
+foreach(capture_source IN ITEMS lua data)
+    if(capture_source STREQUAL "lua")
+        set(capture_pattern "*.lua")
+        set(capture_namespace lua_sources)
+    else()
+        set(capture_pattern "*.tsv")
+        set(capture_namespace data_sources)
+    endif()
+    file(GLOB capture_assets CONFIGURE_DEPENDS "${capture_directory}/${capture_source}/${capture_pattern}")
+    set(capture_header "${CMAKE_CURRENT_BINARY_DIR}/generated/Capture/azur/embedded_${capture_source}.hpp")
+    add_custom_command(OUTPUT "${capture_header}"
+        COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${capture_directory}/${capture_source}"
+            "-DPATTERN=${capture_pattern}" "-DNAMESPACE=${capture_namespace}"
+            "-DOUTPUT=${capture_header}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+        DEPENDS ${capture_assets} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+        VERBATIM)
+    target_sources(Capture PRIVATE "${capture_header}")
+endforeach()
+
+# SS_AutoMill (SS_自动石磨): turns crops into stone mill flours by targets or a black/white list.
+# It shares the Lua bridge and the IL2CPP helpers of RouteCapture and embeds its own assets.
+cabbird_add_plugin(AutoMill
+    SOURCES plugins/AutoMill/plugin.cpp
+        plugins/RouteCapture/common/src/lua_bridge.cpp
+        plugins/RouteCapture/common/src/lua_modules.cpp
+        plugins/RouteCapture/common/src/managed.cpp
+    MANIFEST plugins/AutoMill/manifest.json
+    PACKAGE_NAME AutoMill)
+target_include_directories(AutoMill PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/AutoMill")
+target_link_libraries(AutoMill PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(AutoMill PRIVATE /utf-8)
+
+foreach(mill_source IN ITEMS lua data)
+    if(mill_source STREQUAL "lua")
+        set(mill_pattern "*.lua")
+        set(mill_namespace lua_sources)
+    else()
+        set(mill_pattern "*.tsv")
+        set(mill_namespace data_sources)
+    endif()
+    set(mill_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/AutoMill/assets/${mill_source}")
+    file(GLOB mill_assets CONFIGURE_DEPENDS "${mill_directory}/${mill_pattern}")
+    set(mill_header "${CMAKE_CURRENT_BINARY_DIR}/generated/AutoMill/azur/embedded_${mill_source}.hpp")
+    add_custom_command(OUTPUT "${mill_header}"
+        COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${mill_directory}"
+            "-DPATTERN=${mill_pattern}" "-DNAMESPACE=${mill_namespace}"
+            "-DOUTPUT=${mill_header}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+        DEPENDS ${mill_assets} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+        VERBATIM)
+    target_sources(AutoMill PRIVATE "${mill_header}")
+endforeach()
+
 endif()
 
 # Each preview build refreshes the same package inventory as the release.

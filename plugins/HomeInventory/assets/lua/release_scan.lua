@@ -117,6 +117,7 @@ local function read_tpl_text(tpl, row, fn_list)
   return ""
 end
 
+-- 读不出来的时候给 nil，不给 0：0 是一个答案，读不出来不是。
 local function read_tpl_number(tpl, row, fn_list)
   for _, fn in ipairs(fn_list) do
     if type(tpl[fn]) == "function" then
@@ -124,7 +125,7 @@ local function read_tpl_number(tpl, row, fn_list)
       if ok and type(v) == "number" then return v end
     end
   end
-  return 0
+  return nil
 end
 
 if type(L_PetStore) ~= "table" then return "no-store" end
@@ -158,12 +159,14 @@ if geneTpl then
   for gid in pairs(used_genes) do
     local okR, row = pcall(geneTpl.getTplById, geneTpl, gid)
     if okR and row ~= nil then
-      local rarity = 0
-      if type(row) == "table" then rarity = tonumber(row.rarity) or 0 end
-      if rarity == 0 then
+      local rarity = nil
+      if type(row) == "table" then rarity = tonumber(row.rarity) end
+      if rarity == nil then
         rarity = read_tpl_number(geneTpl, row, { "getRarity", "getQuality", "getGrade" })
       end
-      gene_rarity[tostring(gid)] = rarity
+      -- 读不出品质的基因不记进表：规则靠这张表认金词条，记成 0 等于
+      -- 认定它不是金词条。用到它的奇波在下面记为读不出来。
+      if rarity ~= nil then gene_rarity[tostring(gid)] = rarity end
     end
   end
 end
@@ -180,7 +183,9 @@ if talentTpl then
       local nm = read_tpl_text(talentTpl, row, { "getTalentName", "getName", "getBuffName", "getTitle" })
       local lv = read_tpl_number(talentTpl, row, { "getTalentLevel", "getLevel", "getBuffLevel", "getSkillLevel" })
       talent_names[tostring(tid)] = nm
-      talent_level[tostring(tid)] = lv
+      -- 读不出等级的天赋不记等级：规则靠它认 Lv.3 的天赋，记成 0 等于
+      -- 认定它不到 Lv.3。用到它的奇波在下面记为读不出来。
+      if lv ~= nil then talent_level[tostring(tid)] = lv end
     end
   end
 end
@@ -341,12 +346,11 @@ if type(L_PetStore) == "table" then
       local okN2, n2 = pcall(function() return L_PetStore:getPetBoxName(bi) end)
       if okN2 and type(n2) == "string" and #n2 > 0 then bname = n2 end
     end
-    -- The name of the house of the game, as it is written there, so
-    -- it is written as the numbers of its characters.
-    -- The name of the house of the game, as it is written there.  It is
-    -- the data of the game and not a text of the plugin.
-    -- 游戏数据：小屋的名字，必须与游戏里的写法逐字一致，改了会对不上。
-    box_names[bi] = bname or ("奇波小屋" .. bi .. "号")
+    -- A house the game did not name gets a name made up by the plugin, so
+    -- it is written in English and is not the data of the game.  The rules
+    -- match a house by a name the player chose, and a made-up name is
+    -- never one of them.
+    box_names[bi] = bname or ("Kibo House " .. bi)
   end
 end
 
@@ -380,8 +384,55 @@ end
 -- 管用的那个函数和管用的那个参数形式是记着的，在奇波之前。
 local pets = {}
 local grade_fn, grade_by_guid = nil, nil
+-- 档位有没有问到答案。问到 0 也是答案，问不出答案才是读不出来。
+-- 问的顺序和从前一样：先问记下的那个函数，它给不出正的档位再按顺序
+-- 问别的，第一个给出正的档位的函数就是往后记下的那个。
+local function read_grade_rank(p)
+  local rank, answered = 0, false
+  local fn = grade_fn
+  local by_guid = grade_by_guid
+  if fn == nil or type(L_PetStore[fn]) ~= "function" then
+    fn = nil
+    by_guid = false
+  end
+  if fn ~= nil then
+    local ok1, r1
+    if by_guid then ok1, r1 = pcall(L_PetStore[fn], L_PetStore, p.guid)
+    else ok1, r1 = pcall(L_PetStore[fn], L_PetStore, p) end
+    if ok1 and type(r1) == "table" and tonumber(r1.gradeRank) ~= nil then
+      answered = true
+      local gr = tonumber(r1.gradeRank)
+      if gr > 0 then rank = gr end
+    end
+  end
+  if rank == 0 then
+    for _, fn_name in ipairs({ "getPetProperty", "getPetProperty_New", "getPetPropertyMap", "getPetOriginalProperty_New" }) do
+      if rank == 0 and type(L_PetStore[fn_name]) == "function" then
+        local ok1, r1 = pcall(L_PetStore[fn_name], L_PetStore, p)
+        local used_guid = false
+        if not ok1 and p.guid then
+          ok1, r1 = pcall(L_PetStore[fn_name], L_PetStore, p.guid)
+          used_guid = true
+        end
+        if ok1 and type(r1) == "table" and tonumber(r1.gradeRank) ~= nil then
+          answered = true
+          local gr = tonumber(r1.gradeRank)
+          if gr > 0 then
+            rank = gr
+            grade_fn = fn_name
+            grade_by_guid = used_guid
+          end
+        end
+      end
+    end
+  end
+  return rank, answered
+end
 -- 品质三个记号各记各的参数形式
 local flash_form, color_form, special_form = nil, nil, nil
+-- 家园的数据读到了没有。读不到的时候，在家的、在牧场的奇波是看不出来的，
+-- 所以没有一只奇波是能放的，下面把每一只都记为读不出来。
+local home_read = home_known and home_hub_known
 for pet_index, p in ipairs(raw_pets) do
   if type(p) == "table" then
     local guid = tostring(p.guid or "")
@@ -391,44 +442,7 @@ for pet_index, p in ipairs(raw_pets) do
       --
       -- 管用的那个函数和管用的那个参数形式是记着的：每一只奇波都要问
       -- 一次，问八次和问一次是一样的答案，可是慢得多。
-      local grade_rank = 0
-      do
-        local fn = grade_fn
-        local by_guid = grade_by_guid
-        if fn == nil or type(L_PetStore[fn]) ~= "function" then
-          fn = nil
-          by_guid = false
-        end
-        if fn ~= nil then
-          local ok1, r1
-          if by_guid then ok1, r1 = pcall(L_PetStore[fn], L_PetStore, p.guid)
-          else ok1, r1 = pcall(L_PetStore[fn], L_PetStore, p) end
-          if ok1 and type(r1) == "table" then
-            local gr = tonumber(r1.gradeRank)
-            if gr and gr > 0 then grade_rank = gr end
-          end
-        end
-        if grade_rank == 0 then
-          for _, fn_name in ipairs({ "getPetProperty", "getPetProperty_New", "getPetPropertyMap", "getPetOriginalProperty_New" }) do
-            if grade_rank == 0 and type(L_PetStore[fn_name]) == "function" then
-              local ok1, r1 = pcall(L_PetStore[fn_name], L_PetStore, p)
-              local used_guid = false
-              if not ok1 and p.guid then
-                ok1, r1 = pcall(L_PetStore[fn_name], L_PetStore, p.guid)
-                used_guid = true
-              end
-              if ok1 and type(r1) == "table" then
-                local gr = tonumber(r1.gradeRank)
-                if gr and gr > 0 then
-                  grade_rank = gr
-                  grade_fn = fn_name
-                  grade_by_guid = used_guid
-                end
-              end
-            end
-          end
-        end
-      end
+      local grade_rank, grade_answered = read_grade_rank(p)
 
       -- 异色、闪光与星彩：游戏的仓库自己知道
       local special_val = tonumber(p.special) or 0
@@ -552,19 +566,46 @@ for pet_index, p in ipairs(raw_pets) do
         end
       end
 
+      -- 读不出来的东西
+      --
+      -- 在用的记号和保护要用到的数，每一个都要在仓库的奇波上读到。
+      -- 读不到不是「没在用」，是不知道，而不知道的奇波不能放：锁着的、
+      -- 绑在角色身上的、在展示台上的，放掉了就找不回来。读不到的记号
+      -- 记下来随奇波一起交出去，插件把它写进日志，玩家就知道是哪个
+      -- 字段没读到。
+      local unknown = {}
+      local function read_field(name, other)
+        local v = p[name]
+        if v == nil and other ~= nil then v = p[other] end
+        if v == nil then unknown[#unknown + 1] = name end
+        return v
+      end
+      local raw_lock = read_field("is_lock")
+      -- 游戏说这只奇波不能放生。字段的名字是游戏数据：C# 的属性叫
+      -- canNotRelease，协议里的名字是 can_not_release，两个名字都在
+      -- 游戏的类型资料里，仓库的奇波用哪一个就取哪一个。
+      local raw_no_release = read_field("canNotRelease", "can_not_release")
+      local raw_hero = read_field("hero_id")
+      local raw_roulette = read_field("roulette_pos")
+      local raw_show_build = read_field("show_build_guid")
+      local raw_catch = read_field("catchLevel")
+      local raw_favor = read_field("favor_lv")
+      local raw_work_status = read_field("work_status")
+
       -- 天赋
       local talent_raw = type(p.talent_id) == "table" and p.talent_id or nil
       if not talent_raw then
         local okTl, tlv = pcall(function() return L_PetStore:getPetTalentIdList(p) end)
         if okTl and type(tlv) == "table" then talent_raw = tlv end
       end
+      if not talent_raw then unknown[#unknown + 1] = "talent_ids" end
       local talents = {}
       for _, t in pairs(talent_raw or {}) do
         if tonumber(t) then talents[#talents + 1] = tonumber(t) end
       end
 
       -- 小屋：盒子编号的前两位是小屋的编号，后两位是格位
-      local box_raw = tonumber(p.box_id) or 0
+      local box_raw = tonumber(read_field("box_id")) or 0
       local box_idx = (box_raw > 0) and math.floor(box_raw / 100) or 0
       local box_name = (box_idx > 0 and box_names[box_idx]) or ""
 
@@ -586,7 +627,7 @@ for pet_index, p in ipairs(raw_pets) do
       end
       local binfo = build_info[work_guid]
       if binfo then work_build_id = binfo.build_id or 0 end
-      local work_status = tonumber(p.work_status) or 0
+      local work_status = tonumber(raw_work_status) or 0
       local in_home_hub = home_hub_set[guid] == true or work_status == 7
 
       -- 坐骑的速度
@@ -609,10 +650,28 @@ for pet_index, p in ipairs(raw_pets) do
                            is_flash or is_color or is_special
       local all_answered = flash_known and color_known and special_known
       local quality_is_known = raw_quality_known or all_answered or special_any
-      -- 家园读不到的时候不是不放的理由：家园里干活的奇波，游戏自己
-      -- 会不肯放，而放掉了也只是那只奇波不干活了，它还在。
-      -- 读不到这件事写进日志。
-      local uncertain = not quality_is_known
+      -- 品质以外的读不出来的东西
+      --
+      -- 金词条靠基因品质表认，Lv.3 的天赋靠天赋等级表认，总评靠面板的
+      -- 函数认。表里没有这一条、函数没有答话，用到它的奇波就是读不出来
+      -- 的奇波，不然保护就悄悄地不生效了。
+      if p.gene_infos == nil then unknown[#unknown + 1] = "gene_infos" end
+      for _, g in ipairs(genes) do
+        -- 第一位的词条是生来就有的，规则不看它的品质
+        if g.pos ~= 1 and gene_rarity[tostring(g.gene_id)] == nil then
+          unknown[#unknown + 1] = "gene_rarity:" .. tostring(g.gene_id)
+        end
+      end
+      for _, t in ipairs(talents) do
+        if talent_level[tostring(t)] == nil then
+          unknown[#unknown + 1] = "talent_level:" .. tostring(t)
+        end
+      end
+      if not grade_answered then unknown[#unknown + 1] = "grade_rank" end
+      -- 家园的数据读不到的时候，在家的、在牧场里的奇波看不出来，所以
+      -- 每一只都是读不出来的。这件事和别的读不出来的东西一样写进日志。
+      if not home_read then unknown[#unknown + 1] = "home_data" end
+      local uncertain = not quality_is_known or #unknown > 0
 
       pets[#pets + 1] = {
         -- The id of a pet is sixty-four bits and it must not go through a
@@ -620,29 +679,32 @@ for pet_index, p in ipairs(raw_pets) do
         -- same word for word.  It is given as a text, as the game gives it.
         guid = guid,
         uncertain = uncertain,
+        -- What could not be read, by the name of the field.  The names are
+        -- the ones of the data of the game and not a text of the plugin.
+        uncertain_reasons = unknown,
         pet_id = pid,
         name = tostring(p.pet_name or ""),
         lv = tonumber(p.lv or p.base_lv) or 0,
         grade = tonumber(p.grade) or 0,
         grade_rank = grade_rank,
-        catch_lv = tonumber(p.catchLevel) or 0,
-        favor_lv = tonumber(p.favor_lv) or 0,
-        hero_id = (p.hero_id ~= nil and tostring(p.hero_id) ~= "0") and tostring(p.hero_id) or "0",
-        is_lock = p.is_lock == true,
+        catch_lv = tonumber(raw_catch) or 0,
+        favor_lv = tonumber(raw_favor) or 0,
+        hero_id = (raw_hero ~= nil and tostring(raw_hero) ~= "0") and tostring(raw_hero) or "0",
+        is_lock = raw_lock == true,
         is_color = is_color,
         is_flash = is_flash,
         is_special = is_special,
         special = special_val,
-        can_not_release = p.canNotRelease == true,
+        can_not_release = raw_no_release == true,
         mount_speed = mount_speed,
         speed = tonumber(p.speed) or 0,
-        mount_roulette_pos = tonumber(p.roulette_pos) or 0,
+        mount_roulette_pos = tonumber(raw_roulette) or 0,
         box_name = box_name,
         ranch_block_id = ranch_of[guid] or 0,
         work_build_id = work_build_id,
         -- The id of a building is sixty-four bits as well, and it is given
         -- as a text for the same reason.
-        show_build_guid = tostring(p.show_build_guid or "0"),
+        show_build_guid = tostring(raw_show_build or "0"),
         in_home_hub = in_home_hub,
         pet_talent_id = tonumber(p.petTalentId) or 0,
         comprehension = comprehension,
@@ -667,9 +729,9 @@ out[#out + 1] = '  "talent_names": ' .. json_val(talent_names) .. ','
 out[#out + 1] = '  "talent_level": ' .. json_val(talent_level) .. ','
 out[#out + 1] = '  "labor_names": ' .. json_val(labor_names) .. ','
 out[#out + 1] = '  "rank_names": ' .. json_val(rank_names) .. ','
--- 家园的数据读到了没有。读不到的时候，驻扎在家的奇波是看不出来的，
--- 而放掉它们不碍着什么，所以这件事是写进日志的，不是挡住的。
-out[#out + 1] = '  "home_read": ' .. ((home_known and home_hub_known) and "true" or "false")
+-- 家园的数据读到了没有。读不到的时候每一只奇波都是读不出来的，上面
+-- 已经把原因记在奇波身上了；插件再把这件事写进日志。
+out[#out + 1] = '  "home_read": ' .. (home_read and "true" or "false")
 out[#out + 1] = "}"
 return table.concat(out, "\n")
   end)

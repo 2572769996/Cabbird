@@ -4,7 +4,7 @@
   "name": "Map Markers",
   "author": "Cabbird / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Lists exploration markers, viewpoints, kibo eggs, and chests with completion filters, teleport actions, sequential collection, and daily chest discovery and opening.",
   "entry": "plugin.dll",
   "api": {
@@ -58,6 +58,10 @@
     },
     {
       "id": "cabbird.unity.player-teleport",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.game-lifecycle",
       "minVersion": 1
     }
   ],

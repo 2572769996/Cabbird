@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "劇情工具",
+    "plugin.description": "解鎖遊戲原生跳過按鈕，自動跳過劇情或使用對話自動播放，並將劇情播放速度設為 1～9 倍；分支選擇和劇情鎖由遊戲控制，停止時在遊戲域恢復速度",
+    "settings.enabled": "啟用劇情工具",
+    "settings.unlock": "解鎖遊戲原生跳過按鈕",
+    "settings.auto": "使用遊戲自身的對話自動播放",
+    "settings.speed-enabled": "覆蓋劇情播放速度",
+    "settings.speed": "劇情播放速度（倍）",
+    "settings.auto-skip": "自動跳過劇情"
+  }
+}

@@ -117,6 +117,9 @@ struct Pet final {
     // something is not known may be in use or may be of a rare kind, and
     // such a pet is never given away.
     bool uncertain{};
+    // What could not be read of a pet that is uncertain, by the name of the
+    // field of the game.  The names are data and not a text of the plugin.
+    std::vector<std::string> uncertainReasons;
     int special{};
     int mountSpeed{};
     int speed{};

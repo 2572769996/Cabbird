@@ -321,7 +321,7 @@ const ImWchar* ChineseGlyphRanges(ImFontAtlas& atlas, const bool symbol_blocks) 
     auto& ranges = symbol_blocks ? g_chinese_host_ranges : g_chinese_own_ranges;
     if (ranges.empty()) {
         ImFontGlyphRangesBuilder builder;
-        builder.AddRanges(atlas.GetGlyphRangesChineseSimplifiedCommon());
+        builder.AddRanges(atlas.GetGlyphRangesChineseFull());
         builder.AddRanges(symbol_blocks ? symbols : kGeneralPunctuation);
         ImWchar codepoint = 0x4E00;
         for (const ImWchar offset : kCabbirdGb2312IdeographOffsets) {

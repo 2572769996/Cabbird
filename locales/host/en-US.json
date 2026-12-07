@@ -327,6 +327,7 @@
     "settings.interface.language_hint": "Takes effect after restarting Cabbird.",
     "settings.option.english": "English",
     "settings.option.simplified_chinese": "Simplified Chinese",
+    "settings.option.traditional_chinese": "Traditional Chinese",
     "settings.restart_required": "Restart required",
     "settings.ui_rebuild": "UI rebuild",
     "settings.updates.channel_hint": "Filters compatible catalog and update candidates.",

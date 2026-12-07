@@ -199,7 +199,7 @@ if type(L_PetStore) == "table" then
   local raw_pets = {}
   local okAll, petList = pcall(function() return L_PetStore:getPetList() end)
   if not okAll or type(petList) ~= "table" then
-    return "读取奇波列表失败：" .. tostring(petList)
+    return "no-list"
   end
   for _, p in pairs(petList) do
     if type(p) == "table" then raw_pets[#raw_pets + 1] = p end
@@ -232,4 +232,4 @@ if type(L_PetStore) == "table" then
   }
   return "ready"
 end
-return "未找到奇波数据仓库"
+return "no-store"

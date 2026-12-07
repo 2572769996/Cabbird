@@ -99,6 +99,12 @@
     "release.status.warehouse": "仓库里有 {0} 只奇波",
     "release.warning.protected": "{0} 只硬保护的奇波没有放生",
     "release.error.receipt": "放生结果无法确认，请重新读取仓库",
-    "export.error.write": "导出文件写入失败"
+    "export.error.write": "导出文件写入失败",
+    "export.script.no_context": "读取奇波列表之前的那一步没有运行",
+    "export.script.no_list": "奇波列表读不出来",
+    "export.script.no_store": "游戏里没有找到奇波仓库",
+    "release.status.gave_all": "服务器放生了 {0} 只奇波",
+    "release.status.gave_some": "服务器放生了 {0} 只，其余被拒绝：{1}",
+    "release.title": "放生助手"
   }
 }

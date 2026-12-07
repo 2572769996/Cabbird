@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "自動拾取",
+    "plugin.description": "透過原生互動拾取附近物品",
+    "settings.enabled": "啟用自動拾取",
+    "settings.distance": "拾取距離（米）",
+    "settings.gather_distance": "砍伐/採礦距離（米）",
+    "settings.chests": "寶箱（世界金箱/木箱/戰鬥箱等）",
+    "settings.collections": "採集物",
+    "settings.astraxioms": "星軸",
+    "settings.default-all": "預設互動（全部，可能誤觸，一般無需開啟）"
+  }
+}

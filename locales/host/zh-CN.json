@@ -327,6 +327,7 @@
     "settings.interface.language_hint": "重启 Cabbird 后生效",
     "settings.option.english": "English",
     "settings.option.simplified_chinese": "简体中文",
+    "settings.option.traditional_chinese": "繁体中文",
     "settings.restart_required": "需要重启",
     "settings.ui_rebuild": "重建界面",
     "settings.updates.channel_hint": "筛选兼容的目录和更新候选项",

@@ -14,6 +14,7 @@
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/config_save_queue.hpp"
 #include "cabbird/sdk/services/core.h"
+#include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/platform.h"
 #include "cabbird/sdk/services/plugin_state.h"
 #include "cabbird/sdk/services/ui.h"
@@ -594,6 +595,9 @@ struct Context {
     const CabbirdUnityPlayerServiceV1* player{};
     const CabbirdUnityPlayerTeleportServiceV1* teleport{};
     const CabbirdSchedulerServiceV1* scheduler{};
+    // The service that restores the state of the game before the plugin stops.
+    const CabbirdGameLifecycleServiceV1* lifecycle{};
+    CabbirdGenerationHandleV1 cleanup{};
     std::filesystem::path dumpPath;
     std::mutex dumpMutex;
     std::string pendingDump;
@@ -1978,6 +1982,39 @@ Walk Scan(const Runtime& runtime, Context& c) {
 // Plugin lifecycle
 // ---------------------------------------------------------------------------
 
+// The pickup state the plugin put into the Lua of the game is taken out again.
+// Left in the table of the globals it holds on to objects of the game for as
+// long as the Lua lives.
+CabbirdStatusV1 CABBIRD_CALL ClearLuaEntry(void*, const CabbirdIl2CppApiV1* api) noexcept {
+    try {
+        const Runtime runtime(*api);
+        std::string ignored;
+        const bool cleared = RunPickupLua(runtime,
+            "rawset(_G,'cabbird_pick_state',nil); return 'ok'", ignored) && ignored == "ok";
+        return cleared ? Ok() : Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+}
+
+// The state of the game is given back before the plugin stops. This runs on
+// the game thread, inside the frame of the game, so the Lua can be reached.
+CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
+    try {
+        auto& c = *static_cast<Context*>(raw);
+        if (!c.il2cpp || !c.il2cpp->with_runtime) return Ok();
+        const auto cleared = c.il2cpp->with_runtime(c.il2cpp->user, ClearLuaEntry, &c);
+        if (!Succeeded(cleared) && c.core && c.core->log) {
+            const std::string detail = "MapMarkers stop: the globals of the Lua were not taken out, code " +
+                std::to_string(cleared.code);
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+        }
+        return Ok();
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+}
+
 CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) {
     try {
         if (!host || !out) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
@@ -1991,6 +2028,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) {
         c->teleport = Host(host).Query<CabbirdUnityPlayerTeleportServiceV1>(
             CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID).get();
         c->scheduler = Host(host).Query<CabbirdSchedulerServiceV1>(CABBIRD_SCHEDULER_SERVICE_V1_ID).get();
+        c->lifecycle = Host(host).Query<CabbirdGameLifecycleServiceV1>(
+            CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
         const auto state = Host(host).Query<CabbirdPluginStateServiceV1>(CABBIRD_PLUGIN_STATE_SERVICE_V1_ID);
         if (!c->ui || !c->ui->text || !c->ui->checkbox || !c->ui->button_enabled || !c->ui->same_line || !c->ui->begin_table ||
             !c->ui->table_next_row || !c->ui->table_next_column || !c->ui->end_table ||
@@ -1999,7 +2038,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) {
             !c->config || !c->config->register_schema || !c->config->read || !c->config->write_atomic ||
             !c->scheduler || !c->scheduler->schedule || !state || !state->directory ||
             !c->il2cpp || !c->il2cpp->with_runtime || !c->il2cpp->release_handles ||
-            !c->player || !c->player->snapshot || !c->teleport || !c->teleport->teleport || !c->teleport->state)
+            !c->player || !c->player->snapshot || !c->teleport || !c->teleport->teleport || !c->teleport->state ||
+            !c->lifecycle || !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
 
         std::size_t directorySize{};
@@ -2055,6 +2095,13 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.default_open = 1;
         const auto registered = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(registered)) return registered;
+        // The cleanup is registered before anything is put into the game.
+        const auto cleanup = c.lifecycle->register_stop_cleanup(c.lifecycle->user, Cleanup, &c, &c.cleanup);
+        if (!Succeeded(cleanup)) {
+            static_cast<void>(c.windows->release_window(c.windows->user, c.window));
+            c.window = {};
+            return cleanup;
+        }
         c.phase_ = Phase::Binding;
         c.scanRetryAt = 0;
         c.command.store(static_cast<std::int32_t>(Command::Scan));
@@ -2081,6 +2128,15 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.eggTeleportRequested.store(0);
         c.eggStopRequested.store(false);
         c.phase_ = Phase::Stopped;
+        // The cleanup of the game ran before this, on the game thread. Its
+        // registration is given up here; the context stays alive until unload.
+        if (c.cleanup.id) {
+            const auto cleanup = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
+            if (!Succeeded(cleanup) && cleanup.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+                cleanup.code != CABBIRD_STATUS_V1_UNAVAILABLE)
+                LogFailure(c, "the stop cleanup could not be unregistered");
+            c.cleanup = {};
+        }
         WriteDump(&c, {});
         if (!c.saves.Flush() && c.core && c.core->log) {
             const std::string detail = "MapMarkers stop: settings flush refused";
@@ -2534,7 +2590,7 @@ const CabbirdPluginDescriptorV1 kDescriptor = {
     cabbird::sdk::StringView("cabbird.map-markers"),
     cabbird::sdk::StringView("Map Markers"),
     cabbird::sdk::StringView("Cabbird / CarolBicsi"),
-    cabbird::sdk::StringView("1.3.1"),
+    cabbird::sdk::StringView("1.4.1"),
     Load,
     Start,
     Stop,

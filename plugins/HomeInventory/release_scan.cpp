@@ -106,6 +106,11 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
         pet.canNotRelease = Bool(row.value("can_not_release", Json(false)));
         // The scan says when it could not tell everything about a pet.
         pet.uncertain = Bool(row.value("uncertain", Json(false)));
+        const auto reasons = row.find("uncertain_reasons");
+        if (reasons != row.end() && reasons->is_array()) {
+            for (const auto& item : *reasons)
+                if (item.is_string()) pet.uncertainReasons.push_back(item.get<std::string>());
+        }
         pet.special = Int(row.value("special", Json(0)));
         pet.mountSpeed = Int(row.value("mount_speed", Json(0)));
         pet.speed = Int(row.value("speed", Json(0)));

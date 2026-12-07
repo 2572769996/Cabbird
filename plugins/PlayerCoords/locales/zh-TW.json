@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "plugin.description": "顯示遊戲執行緒採集的受控玩家世界座標；刷新設定與宿主管理視窗可跨重啟恢復",
+    "window.title": "玩家座標",
+    "settings.watch": "持續刷新",
+    "action.refresh": "讀取當前位置",
+    "snapshot.position": "世界樞軸：x = {0}   y = {1}   z = {2}",
+    "snapshot.bounds": "包圍框中心：x = {0}   y = {1}   z = {2}",
+    "snapshot.empty": "世界樞軸：--",
+    "log.update_failed": "玩家座標快照更新失敗",
+    "log.save_failed": "玩家座標設定無法提交儲存",
+    "log.draw_failed": "玩家座標視窗更新失敗"
+  }
+}

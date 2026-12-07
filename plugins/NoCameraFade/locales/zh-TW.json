@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "plugin.description": "視角切換時不再虛化角色模型：把相機距離與角度閾值歸零，鏡頭貼近或掠過角色時保持可見",
+    "window.title": "反虛化",
+    "toggle.enabled": "反虛化",
+    "status.label": "狀態"
+  }
+}

@@ -49,7 +49,7 @@ bool BagFingerprint(const Runtime& runtime, Bag& bag) {
 
 void PickupLog(Context& c, const std::string& detail) {
     if (c.core && c.core->log)
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView("MapMarkers: " + detail));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView("MapMarkers: " + detail));
 }
 
 void TickBagWatch(const Runtime& runtime, Context& c) {

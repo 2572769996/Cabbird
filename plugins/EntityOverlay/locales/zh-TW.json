@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "plugin.description": "透過遊戲執行緒快照繪製實體方框與名稱，並持久化分類、距離、樣式和視窗設定",
+    "window.title": "實體透視",
+    "settings.enabled": "啟用實體透視",
+    "settings.boxes": "繪製方框",
+    "settings.labels": "繪製名稱",
+    "settings.hide_unnamed": "隱藏無名稱實體",
+    "settings.show_local": "顯示受控玩家",
+    "kind.unknown": "未分類",
+    "kind.player": "玩家與角色",
+    "kind.monster": "怪物",
+    "kind.npc": "NPC",
+    "kind.world": "世界物件",
+    "settings.minimum_distance": "最小相機距離（米）",
+    "settings.maximum_distance": "最大相機距離（0 為不限）",
+    "settings.thickness": "方框線寬",
+    "settings.label_scale": "名稱縮放",
+    "color.unknown": "未分類顏色",
+    "color.player": "玩家與角色顏色",
+    "color.monster": "怪物顏色",
+    "color.npc": "NPC 顏色",
+    "color.world": "世界物件顏色",
+    "color.label": "名稱顏色",
+    "error.snapshot": "實體快照讀取失敗（狀態 {0}）",
+    "error.save": "無法儲存實體透視設定",
+    "error.services": "實體透視服務不可用"
+  }
+}

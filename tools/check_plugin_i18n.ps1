@@ -66,6 +66,16 @@ foreach ($name in $Plugin) {
     }
     $sourceFiles = @(Get-ChildItem $dir -Recurse -File -Include *.c,*.h,*.cpp,*.hpp |
         Where-Object { $_.Name -notmatch '_tests?\.cpp$|^tests?\.cpp$' })
+    # A plugin may build a shared source that lives in another plugin directory. The
+    # gate has to read what the plugin actually compiles, not only its own folder.
+    foreach ($include in [regex]::Matches(($sourceFiles | ForEach-Object { Get-Content -Raw -Encoding UTF8 $_.FullName }) -join "`n",
+            '#include\s+"(?<path>[^"]+\.(?:cpp|hpp|h|c))"')) {
+        $shared = Join-Path $dir $include.Groups['path'].Value
+        if (Test-Path -LiteralPath $shared) {
+            $resolved = (Resolve-Path -LiteralPath $shared).Path
+            if ($sourceFiles.FullName -notcontains $resolved) { $sourceFiles += Get-Item -LiteralPath $resolved }
+        }
+    }
     $sourceText = ($sourceFiles | ForEach-Object {
         (Get-Content -Encoding UTF8 $_.FullName | Where-Object { -not (Test-CommentOnlyLine $_) }) -join "`n"
     }) -join "`n"
@@ -163,7 +173,7 @@ foreach ($name in $Plugin) {
     foreach ($hostKey in @('window.title', 'plugin.description')) {
         if ($catalogKeys.ContainsKey($hostKey)) { $used[$hostKey] = 'host' }
     }
-    foreach ($file in Get-ChildItem $dir -Recurse -File -Include *.cpp,*.hpp) {
+    foreach ($file in $sourceFiles) {
         if ($file.Name -match 'tests') { continue }
         $source = (Get-Content -Encoding UTF8 $file.FullName | Where-Object { -not (Test-CommentOnlyLine $_) }) -join "`n"
         foreach ($match in [regex]::Matches($source, '\b\w+\s*\.\s*(?:Text|Format|Label)\s*\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"')) {
