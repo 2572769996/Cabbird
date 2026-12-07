@@ -307,8 +307,8 @@ void ReportLauncherUsage(const TelemetryOptions& options,
     const LauncherTelemetryUsage& usage, std::stop_token stop) noexcept {
     try {
         Endpoint endpoint;
-        constexpr std::array<std::string_view, 6> themes{
-            "moss", "aurora", "ember", "paper", "cabbirdhub", "custom"};
+        constexpr std::array<std::string_view, 7> themes{
+            "naiwa", "moss", "aurora", "ember", "paper", "cabbirdhub", "custom"};
         if (!options.enabled || stop.stop_requested() ||
             (options.language != "en-US" && options.language != "zh-CN") ||
             std::ranges::find(themes, usage.theme) == themes.end() || !ParseEndpoint(options, endpoint)) return;

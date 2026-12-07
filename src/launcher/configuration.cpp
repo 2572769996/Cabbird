@@ -21,13 +21,14 @@ namespace cabbird::launcher {
 namespace {
 
 constexpr std::uint64_t kMaximumConfigurationBytes = 64U * 1024U;
+constexpr int kConfigurationSchemaVersion = 3;
 // The Yostar launcher installs beside its game directory in a fixed sibling name.
 constexpr std::wstring_view kJapaneseLauncherDirectoryName = L"AZUPRO_JP_Gamelauncher";
 
 std::string ValidLauncherTheme(const std::string_view name) {
     const auto palette = ParseCabbirdUiPalette(name);
     return ToString(palette) == name
-        ? std::string(name) : std::string("paper");
+        ? std::string(name) : std::string("naiwa");
 }
 
 std::string HexColorText(const CabbirdUiColor color) {
@@ -571,9 +572,13 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
         if (!document.is_object()) {
             throw std::invalid_argument("unsupported launcher configuration shape");
         }
-        if (const auto theme = document.find("theme"); theme != document.end() && theme->is_string())
-            result.configuration.theme = ValidLauncherTheme(theme->get_ref<const std::string&>());
         const int schema_version = document.value("schemaVersion", 0);
+        // Older schemas get the new default once. Startup's normal save records
+        // schema 3, so subsequent user choices survive the next launch.
+        if (schema_version == kConfigurationSchemaVersion) {
+            if (const auto theme = document.find("theme"); theme != document.end() && theme->is_string())
+                result.configuration.theme = ValidLauncherTheme(theme->get_ref<const std::string&>());
+        }
         if (schema_version == 1 && document.contains("proxy") &&
             document.at("proxy").is_object() && document.contains("attach") &&
             document.at("attach").is_object()) {
@@ -581,7 +586,7 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
                 document.at("proxy").value("gameDirectory", std::string{}));
             result.configuration.mainland_china.launcher_executable = Utf8Wide(
                 document.at("attach").value("launcherExecutable", std::string{}));
-        } else if (schema_version == 2 && document.contains("clients") &&
+        } else if ((schema_version == 2 || schema_version == kConfigurationSchemaVersion) && document.contains("clients") &&
                    document.at("clients").is_object()) {
             const auto& clients = document.at("clients");
             const auto read_client = [&](const std::string_view key, LauncherClientConfiguration& client) {
@@ -613,7 +618,10 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
             auto& target = result.configuration.artwork;
             target.background = artwork->value("background", std::string{});
             target.background_mode = std::clamp(artwork->value("backgroundMode", -1), -1, 3);
-            target.surface_opacity = std::clamp(artwork->value("surfaceOpacity", 0.0f), -1.0f, 1.0f);
+            target.surface_opacity = std::clamp(artwork->value("surfaceOpacity", -1.0f), -1.0f, 1.0f);
+            // The old empty artwork default stored zero and would hide Naiwa's veil.
+            if (schema_version < kConfigurationSchemaVersion && target.background.empty() &&
+                target.surface_opacity == 0.0f) target.surface_opacity = -1.0f;
         }
         if (const auto colors = document.find("customColors");
             colors != document.end() && colors->is_object()) {
@@ -680,7 +688,7 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
             };
         };
         const nlohmann::json document{
-            {"schemaVersion", 2},
+            {"schemaVersion", kConfigurationSchemaVersion},
             {"theme", ValidLauncherTheme(configuration.theme)},
             {"language", configuration.language.empty() ? std::string{} : std::string(
                 LanguagePreferenceName(ParseLanguagePreference(configuration.language).preference))},

@@ -259,6 +259,7 @@
     "settings.leave.message": "Settings have unapplied changes.",
     "settings.interface.palette": "Color palette",
     "settings.interface.palette_hint": "Applies immediately and is saved with interface settings.",
+    "settings.palette.naiwa": "Naiwa",
     "settings.palette.moss": "Moss",
     "settings.palette.aurora": "Aurora",
     "settings.palette.ember": "Ember",

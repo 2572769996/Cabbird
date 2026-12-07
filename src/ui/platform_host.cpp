@@ -5501,6 +5501,8 @@ private:
     [[nodiscard]] const char* PaletteLabel(
         const cabbird::CabbirdUiPalette value) noexcept {
         switch (value) {
+        case cabbird::CabbirdUiPalette::Naiwa:
+            return Text(cabbird::MessageId::SettingsPaletteNaiwa);
         case cabbird::CabbirdUiPalette::Moss:
             return Text(cabbird::MessageId::SettingsPaletteMoss);
         case cabbird::CabbirdUiPalette::Aurora:
@@ -5513,7 +5515,7 @@ private:
         case cabbird::CabbirdUiPalette::Custom:
             return Text(cabbird::MessageId::SettingsPaletteCustom);
         }
-        return "CabbirdHub";
+        return Text(cabbird::MessageId::SettingsPaletteNaiwa);
     }
 
     [[nodiscard]] const char* MinimumLogLevelLabel(
@@ -5819,17 +5821,18 @@ private:
                 }, Text(cabbird::MessageId::SettingsRestartRequired));
             row("interface.palette", Text(cabbird::MessageId::SettingsPalette),
                 Text(cabbird::MessageId::SettingsPaletteHint),
-                "palette theme color moss aurora ember paper cabbirdhub custom", [&] {
+                "palette theme color naiwa moss aurora ember paper cabbirdhub custom", [&] {
                     if (cabbird::glass::BeginCombo("##value", PaletteLabel(values.interface_palette))) {
-                        constexpr std::array<cabbird::CabbirdUiPalette, 6> options{
+                        constexpr std::array<cabbird::CabbirdUiPalette, 7> options{
+                            cabbird::CabbirdUiPalette::Naiwa,
                             cabbird::CabbirdUiPalette::Moss,
                             cabbird::CabbirdUiPalette::Aurora,
                             cabbird::CabbirdUiPalette::Ember,
                             cabbird::CabbirdUiPalette::Paper,
                             cabbird::CabbirdUiPalette::CabbirdHub,
                             cabbird::CabbirdUiPalette::Custom};
-                        constexpr std::array<std::string_view, 6> ids{
-                            "palette-moss", "palette-aurora", "palette-ember",
+                        constexpr std::array<std::string_view, 7> ids{
+                            "palette-naiwa", "palette-moss", "palette-aurora", "palette-ember",
                             "palette-paper", "palette-cabbirdhub", "palette-custom"};
                         for (std::size_t index = 0; index < options.size(); ++index) {
                             const std::string option = cabbird::StableDisplayLabel(
@@ -8116,7 +8119,7 @@ private:
     std::jthread catalog_worker_;
     mutable std::mutex theme_mutex_;
     std::condition_variable_any theme_changed_;
-    cabbird::CabbirdUiPalette theme_requested_palette_{cabbird::CabbirdUiPalette::Paper};
+    cabbird::CabbirdUiPalette theme_requested_palette_{cabbird::CabbirdUiPalette::Naiwa};
     bool theme_reload_{true};
     bool theme_pick_request_{};
     bool theme_picker_running_{};

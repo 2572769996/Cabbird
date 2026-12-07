@@ -4,20 +4,27 @@ Cabbird 的主要配置都在包自己的目录里，**不写注册表**。
 
 | 文件 | 谁读它 | 说明 |
 |---|---|---|
-| `CabbirdLauncher.json` | 启动器 | 游戏路径、独立主题、语言、背景与帧率；未选择主题时使用浅色 Paper |
+| `CabbirdLauncher.json` | 启动器 | 游戏路径、独立主题、语言、背景与帧率；默认使用奶蛙（Naiwa） |
 | [`config/cabbird.ini`](../../config/cabbird.ini) | 宿主（`AnalyzerConfig::Load`）与启动器 | 平台、性能、Profile 目录 |
 | [`assets/cabbird_overlay.ini`](../../assets/cabbird_overlay.ini) | 宿主运行时 | 钩子/覆盖层/日志开关 |
 | `Cabbird\config\plugin-enablement.json` | `PluginManager` | 每个插件的启用状态，**热加载** |
 | [`config/plugin-repositories.json`](../../config/plugin-repositories.json) | 插件仓储子系统 | 第三方插件源 |
 | [CN](../../profiles/cn/unity-build-profiles.json) / [Global](../../profiles/global/unity-build-profiles.json) / [Japan](../../profiles/jp/unity-build-profiles.json) | Unity 适配层 | 目标 build 的符号/方法描述 |
 
-启动器的设置与游戏内界面分别保存，默认均为 Paper（纸张）。配色包括苔藓、极光、余烬、纸张、CabbirdHub 及自定义五色，
+启动器的设置与游戏内界面分别保存，默认均为奶蛙（Naiwa）。配色包括奶蛙、苔藓、极光、余烬、纸张、CabbirdHub 及自定义五色，
 支持背景图片及居中/裁剪/拉伸、
 独立语言、交互帧率和主窗口快捷键。帧率可选 15、30、60、120、240 FPS，默认 120；
 静止时每秒检查八次界面变化，最小化时暂停绘制。
 
+旧版启动器配置（schema 1 / 2）和游戏内界面配置（schema 1）首次加载时会切换为奶蛙，
+并分别保存为 schema 3 和 schema 2；其余设置保留，之后手动选择的配色会照常保存。
+
 主题布局位于运行目录的 `config/themes/`：游戏内优先读取 `<配色>.json`，再回退到 `layout.json`；
 启动器优先读取 `<配色>.launcher.json`，再使用同一回退规则。布局支持背景和贴纸，图片相对运行目录解析。
+随包提供奶蛙的完整配色、背景图、两张贴纸及游戏内和启动器各自的布局（`naiwa.json` / `naiwa.launcher.json`），
+布局仅在目标文件不存在时安装，更新不会覆盖用户编辑过的布局。
+启动器沿用 Anomaly 的顶部透明区和贴纸溢出绘制，画布上方额外预留 69.3 像素（随 DPI 缩放）。
+所有配色按同一主体画布居中，切换配色不移动窗口；更新弹窗也在主体画布中居中。
 背景可见度控制壁纸上方的底色，文字和控件保持清晰；窗口不透明度则控制整个游戏内界面。
 管理界面没有背景图片时使用不透明底板。独立插件窗口的标题与正文共享同一玻璃表面；
 开启降低透明效果或材质不可用时，整窗使用实色回退。

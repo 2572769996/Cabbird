@@ -22,6 +22,7 @@ namespace {
 constexpr std::wstring_view kSettingsPath = L"config/platform-settings.json";
 constexpr std::wstring_view kAnalyzerConfigPath = L"cabbird.ini";
 constexpr std::size_t kMaximumSettingsBytes = 64U * 1024U;
+constexpr int kSettingsSchemaVersion = 2;
 constexpr std::uint32_t kLegacyInterfaceScaleMinimumPercent = 75;
 
 bool IsMenuKeyValid(std::uint32_t key) noexcept;
@@ -135,7 +136,7 @@ nlohmann::json Serialize(
     const std::uint64_t revision,
     const std::string_view last_route) {
     return {
-        {"schemaVersion", 1},
+        {"schemaVersion", kSettingsSchemaVersion},
         {"revision", revision},
         {"lastRoute", last_route},
         {"values", {
@@ -300,15 +301,20 @@ public:
         try {
             const std::string text(
                 reinterpret_cast<const char*>(read.bytes.data()), read.bytes.size());
-            const nlohmann::json document = nlohmann::json::parse(text);
-            if (!document.is_object() || document.value("schemaVersion", 0) != 1 ||
+            nlohmann::json document = nlohmann::json::parse(text);
+            const int schema_version = document.value("schemaVersion", 0);
+            if (!document.is_object() || (schema_version != 1 && schema_version != kSettingsSchemaVersion) ||
                 !document.contains("values") || !document.at("values").is_object()) {
                 throw nlohmann::json::type_error::create(
                     302, "platform settings document has an unsupported shape", &document);
             }
             const nlohmann::json& values = document.at("values");
-            snapshot_.values.interface_palette = unitymem::ParseCabbirdUiPalette(
-                values.value("interface.palette", std::string{"paper"}));
+            // Schema 1 predates Naiwa. Switch existing installations once, then
+            // honor any palette the user chooses in the current schema.
+            if (schema_version == kSettingsSchemaVersion) {
+                snapshot_.values.interface_palette = unitymem::ParseCabbirdUiPalette(
+                    values.value("interface.palette", std::string{"naiwa"}));
+            }
             ReadColorValue(values, "interface.custom_accent",
                 snapshot_.values.interface_custom_colors.accent);
             ReadColorValue(values, "interface.custom_text",
@@ -367,6 +373,17 @@ public:
             if (IsKnownRoute(route)) snapshot_.last_route = route;
             const auto errors = ValidatePlatformSettings(snapshot_.values);
             if (!errors.empty()) throw std::invalid_argument(errors.front().message);
+            if (schema_version < kSettingsSchemaVersion) {
+                document["schemaVersion"] = kSettingsSchemaVersion;
+                document["values"]["interface.palette"] = "naiwa";
+                document["revision"] = ++snapshot_.revision;
+                const std::string migrated = document.dump(2);
+                if (!storage_.WriteAtomic(kSettingsPath,
+                        std::as_bytes(std::span(migrated.data(), migrated.size())))) {
+                    snapshot_.reason = "default palette migration could not be written atomically";
+                    return false;
+                }
+            }
             snapshot_.ready = true;
             snapshot_.reason.clear();
             return true;

@@ -40,7 +40,7 @@ enum class PlatformMinimumLogLevel : std::uint8_t {
 
 struct PlatformSettingsValues final {
     LanguagePreference interface_language{LanguagePreference::Auto};
-    CabbirdUiPalette interface_palette{CabbirdUiPalette::Paper};
+    CabbirdUiPalette interface_palette{CabbirdUiPalette::Naiwa};
     CabbirdUiCustomColors interface_custom_colors;
     std::uint32_t interface_scale_percent{kPlatformInterfaceScaleDefaultPercent};
     std::uint32_t interface_opacity_percent{100};
