@@ -4,7 +4,7 @@ Cabbird 的主要配置都在包自己的目录里，**不写注册表**。
 
 | 文件 | 谁读它 | 说明 |
 |---|---|---|
-| `CabbirdLauncher.json` | 启动器 | 游戏路径、独立主题、语言、背景与帧率；默认使用奶蛙（Naiwa） |
+| `CabbirdLauncher.json` | 启动器 | 游戏路径、直接启动游戏、独立主题、语言、背景与帧率；默认使用奶蛙（Naiwa） |
 | [`config/cabbird.ini`](../../config/cabbird.ini) | 宿主（`AnalyzerConfig::Load`）与启动器 | 平台、性能、Profile 目录 |
 | [`assets/cabbird_overlay.ini`](../../assets/cabbird_overlay.ini) | 宿主运行时 | 钩子/覆盖层/日志开关 |
 | `Cabbird\config\plugin-enablement.json` | `PluginManager` | 每个插件的启用状态，**热加载** |
@@ -15,6 +15,9 @@ Cabbird 的主要配置都在包自己的目录里，**不写注册表**。
 支持背景图片及居中/裁剪/拉伸、
 独立语言、交互帧率和主窗口快捷键。帧率可选 15、30、60、120、240 FPS，默认 120；
 静止时每秒检查八次界面变化，最小化时暂停绘制。
+
+启动页的 **直接启动游戏** 默认开启，保存为 `CabbirdLauncher.json` 的 `skipOfficialLauncher`；
+开启时向游戏传入 `-start=azurpromilia_launcher`，关闭时通过官方启动器启动游戏，旧配置缺少此项时默认开启。
 
 旧版启动器配置（schema 1 / 2）和游戏内界面配置（schema 1）首次加载时会切换为奶蛙，
 并分别保存为 schema 3 和 schema 2；其余设置保留，之后手动选择的配色会照常保存。

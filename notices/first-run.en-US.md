@@ -21,8 +21,8 @@ Read and accept these notes each time Cabbird starts; plugin features stay locke
 ## Official Links
 
 - Website: [https://cabbird.com](https://cabbird.com)
-- GitHub: [https://github.com/CabbirdAP/Cabbird](https://github.com/CabbirdAP/Cabbird)
 - Community: [https://discord.gg/tfeh8QQ9Vy](https://discord.gg/tfeh8QQ9Vy)
+- GitHub: [https://github.com/CabbirdAP/Cabbird](https://github.com/CabbirdAP/Cabbird)
 
 ## Data and Privacy
 

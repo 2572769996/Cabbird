@@ -21,8 +21,8 @@
 ## 官方渠道
 
 - 官网：[https://cabbird.com](https://cabbird.com)
-- GitHub：[https://github.com/CabbirdAP/Cabbird](https://github.com/CabbirdAP/Cabbird)
 - 社群：[https://discord.gg/tfeh8QQ9Vy](https://discord.gg/tfeh8QQ9Vy)
+- GitHub：[https://github.com/CabbirdAP/Cabbird](https://github.com/CabbirdAP/Cabbird)
 
 ## 数据与隐私
 

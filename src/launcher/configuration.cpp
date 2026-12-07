@@ -607,6 +607,7 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
         } else {
             throw std::invalid_argument("unsupported launcher configuration shape");
         }
+        result.configuration.skip_official_launcher = document.value("skipOfficialLauncher", true);
         if (const auto language = document.find("language");
             language != document.end() && language->is_string()) {
             const auto& value = language->get_ref<const std::string&>();
@@ -689,6 +690,7 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
         };
         const nlohmann::json document{
             {"schemaVersion", kConfigurationSchemaVersion},
+            {"skipOfficialLauncher", configuration.skip_official_launcher},
             {"theme", ValidLauncherTheme(configuration.theme)},
             {"language", configuration.language.empty() ? std::string{} : std::string(
                 LanguagePreferenceName(ParseLanguagePreference(configuration.language).preference))},

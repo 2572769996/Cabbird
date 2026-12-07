@@ -1995,8 +1995,10 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
         }
 
         if (stop.stop_requested()) return cancelled();
+        const std::wstring requested_target = Fold(options.target_executable_name);
         DWORD launcher_cleanup_error{};
-        if (!TerminateExistingLauncherProcesses(
+        if (Fold(launcher.filename().wstring()) != requested_target &&
+            !TerminateExistingLauncherProcesses(
                 launcher.parent_path(), launcher_cleanup_error)) {
             result.mapping = Failure(
                 ManualMapError::ProcessControlFailure, launcher_cleanup_error,
@@ -2015,7 +2017,6 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
             return result;
         }
 
-        const std::wstring requested_target = Fold(options.target_executable_name);
         const auto discovery_timeout = std::clamp<std::int64_t>(
             options.target_timeout.count(), 1, std::chrono::minutes(10).count() * 60'000LL);
         STARTUPINFOW startup{.cb = sizeof(startup)};
@@ -2030,7 +2031,7 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
             const DWORD launch_error = GetLastError();
             result.mapping = Failure(
                 ManualMapError::ProcessLaunchFailure, launch_error,
-                "official launcher could not be started for target capture");
+                "launch executable could not be started for target capture");
             return result;
         }
 
@@ -2060,7 +2061,7 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
                 captured.error == ERROR_ACCESS_DENIED
                     ? "new target process was detected after mapping access was filtered"
                     : captured.error == ERROR_TIMEOUT
-                        ? "official launcher did not create a new target process before the timeout"
+                        ? "new target process did not become available before the timeout"
                         : "low-latency target capture failed");
             return result;
         }
