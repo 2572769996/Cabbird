@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/config.hpp"
 #include "cabbird/platform_host.hpp"
 #include "cabbird/platform_ui_input_policy.hpp"

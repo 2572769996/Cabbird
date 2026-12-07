@@ -4,10 +4,14 @@
 
 #include <TlHelp32.h>
 #include <Psapi.h>
+#include <objbase.h>
+#include <taskschd.h>
 #include <winternl.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <cstdio>
@@ -520,6 +524,344 @@ DWORD NtStatusToWin32(NTSTATUS status) noexcept {
     return convert != nullptr ? convert(status) : ERROR_GEN_FAILURE;
 }
 
+using NtCreateSectionFn = NTSTATUS(NTAPI*)(
+    PHANDLE, ACCESS_MASK, PVOID, PLARGE_INTEGER, ULONG, ULONG, HANDLE);
+using NtMapViewOfSectionFn = NTSTATUS(NTAPI*)(
+    HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
+using NtUnmapViewOfSectionFn = NTSTATUS(NTAPI*)(HANDLE, VOID*);
+using NtCreateThreadExFn = NTSTATUS(NTAPI*)(
+    PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID, ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
+
+template <typename T>
+T NtProcedure(const char* name) noexcept {
+    const auto module = GetModuleHandleW(L"ntdll.dll");
+    return module != nullptr ? reinterpret_cast<T>(GetProcAddress(module, name)) : T{};
+}
+
+constexpr ULONG kSectionCommit = 0x08000000UL;
+constexpr ULONG kViewUnmap = 2;
+constexpr ACCESS_MASK kSectionAllAccess = 0x000F001FUL;
+constexpr ULONG kThreadHideFromDebugger = 0x00000004UL;
+
+std::size_t PageSize() noexcept {
+    SYSTEM_INFO system{};
+    GetNativeSystemInfo(&system);
+    return system.dwPageSize == 0 ? 0x1000 : static_cast<std::size_t>(system.dwPageSize);
+}
+
+std::size_t AlignUp(std::size_t value, std::size_t alignment) noexcept {
+    return alignment == 0 ? value : (value + alignment - 1) / alignment * alignment;
+}
+
+HANDLE CreateRemoteThreadHidden(
+    HANDLE process, void* start, void* argument) noexcept {
+    const auto create = NtProcedure<NtCreateThreadExFn>("NtCreateThreadEx");
+    if (create != nullptr) {
+        HANDLE thread{};
+        const NTSTATUS status = create(
+            &thread, THREAD_ALL_ACCESS, nullptr, process, start, argument,
+            kThreadHideFromDebugger, 0, 0, 0, nullptr);
+        if (status >= 0 && thread != nullptr) return thread;
+        if (thread != nullptr) CloseHandle(thread);
+    }
+    return CreateRemoteThread(
+        process, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(start),
+        argument, 0, nullptr);
+}
+
+template <typename T>
+T ApiProcedure(const wchar_t* module_name, const char* name) noexcept {
+    const HMODULE module = LoadLibraryW(module_name);
+    return module != nullptr ? reinterpret_cast<T>(GetProcAddress(module, name)) : T{};
+}
+
+std::uint64_t SeedEntropy() noexcept {
+    std::uint64_t seed{};
+    using RtlGenRandomFn = BOOLEAN(NTAPI*)(PVOID, ULONG);
+    const auto generator = ApiProcedure<RtlGenRandomFn>(L"advapi32.dll", "SystemFunction036");
+    if (generator == nullptr ||
+        generator(&seed, static_cast<ULONG>(sizeof(seed))) == FALSE) {
+        LARGE_INTEGER counter{};
+        QueryPerformanceCounter(&counter);
+        seed = static_cast<std::uint64_t>(counter.QuadPart) ^
+            (static_cast<std::uint64_t>(GetCurrentProcessId()) << 32) ^ GetTickCount64();
+    }
+    return seed == 0 ? 0x9e3779b97f4a7c15ULL : seed;
+}
+
+std::uint64_t RandomValue() noexcept {
+    static std::atomic<std::uint64_t> state{SeedEntropy()};
+    std::uint64_t current = state.load(std::memory_order_relaxed);
+    for (;;) {
+        const std::uint64_t next =
+            current * 6364136223846793005ULL + 1442695040888963407ULL;
+        if (state.compare_exchange_weak(
+                current, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return next + (next >> 31);
+        }
+    }
+}
+
+std::size_t RandomPages(std::size_t minimum, std::size_t maximum) noexcept {
+    if (maximum <= minimum) return minimum;
+    const auto span = static_cast<std::uint64_t>(maximum - minimum + 1);
+    return minimum + static_cast<std::size_t>(RandomValue() % span);
+}
+
+class RemoteChunk final {
+public:
+    RemoteChunk() = default;
+    ~RemoteChunk() { Reset(); }
+    RemoteChunk(const RemoteChunk&) = delete;
+    RemoteChunk& operator=(const RemoteChunk&) = delete;
+
+    [[nodiscard]] HANDLE Process() const noexcept { return process_; }
+    [[nodiscard]] void* Local() const noexcept { return local_; }
+    [[nodiscard]] void* Remote() const noexcept { return remote_; }
+    [[nodiscard]] std::size_t Size() const noexcept { return size_; }
+    [[nodiscard]] bool Valid() const noexcept {
+        return local_ != nullptr && remote_ != nullptr;
+    }
+
+    [[nodiscard]] bool Create(HANDLE process, std::size_t size, DWORD& error) noexcept {
+        Reset();
+        if (process == nullptr || size == 0) {
+            error = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+        const auto create_section = NtProcedure<NtCreateSectionFn>("NtCreateSection");
+        const auto map_view = NtProcedure<NtMapViewOfSectionFn>("NtMapViewOfSection");
+        if (create_section == nullptr || map_view == nullptr) {
+            error = ERROR_PROC_NOT_FOUND;
+            return false;
+        }
+        process_ = process;
+        size_ = size;
+        LARGE_INTEGER maximum{};
+        maximum.QuadPart = static_cast<LONGLONG>(size);
+        HANDLE section{};
+        NTSTATUS status = create_section(
+            &section, kSectionAllAccess, nullptr, &maximum,
+            PAGE_EXECUTE_READWRITE, kSectionCommit, nullptr);
+        if (status < 0 || section == nullptr) {
+            error = status < 0 ? NtStatusToWin32(status) : ERROR_NOT_ENOUGH_MEMORY;
+            return false;
+        }
+        section_ = section;
+
+        void* remote{};
+        SIZE_T mapped{};
+        status = map_view(
+            section_, process_, &remote, 0, 0, nullptr, &mapped,
+            kViewUnmap, 0, PAGE_EXECUTE_READWRITE);
+        if (status >= 0 && remote != nullptr) remote_ = remote;
+        if (status < 0 || remote == nullptr || mapped < size) {
+            error = status < 0 ? NtStatusToWin32(status) : ERROR_INVALID_ADDRESS;
+            Reset();
+            return false;
+        }
+        DWORD previous{};
+        if (VirtualProtectEx(process_, remote_, size_, PAGE_NOACCESS, &previous) == FALSE) {
+            error = GetLastError();
+            Reset();
+            return false;
+        }
+
+        void* local{};
+        mapped = 0;
+        status = map_view(
+            section_, GetCurrentProcess(), &local, 0, 0, nullptr, &mapped,
+            kViewUnmap, 0, PAGE_READWRITE);
+        if (status >= 0 && local != nullptr) local_ = local;
+        if (status < 0 || local == nullptr || mapped < size) {
+            error = status < 0 ? NtStatusToWin32(status) : ERROR_INVALID_ADDRESS;
+            Reset();
+            return false;
+        }
+        error = ERROR_SUCCESS;
+        return true;
+    }
+
+    [[nodiscard]] bool Protect(
+        std::size_t offset, std::size_t length, DWORD protection) noexcept {
+        if (remote_ == nullptr || offset >= size_ || length == 0 ||
+            length > size_ - offset) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        DWORD previous{};
+        return VirtualProtectEx(
+            process_, static_cast<std::byte*>(remote_) + offset, length,
+            protection, &previous) != FALSE;
+    }
+
+    void KeepRemote() noexcept {
+        retained_ = true;
+        ReleaseLocal();
+    }
+
+    void ReleaseLocal() noexcept {
+        if (local_ == nullptr) return;
+        const auto unmap = NtProcedure<NtUnmapViewOfSectionFn>("NtUnmapViewOfSection");
+        if (unmap != nullptr) {
+            static_cast<void>(unmap(GetCurrentProcess(), local_));
+        } else {
+            static_cast<void>(UnmapViewOfFile(local_));
+        }
+        local_ = nullptr;
+    }
+
+    void Reset() noexcept {
+        ReleaseLocal();
+        if (remote_ != nullptr && !retained_) {
+            const auto unmap = NtProcedure<NtUnmapViewOfSectionFn>("NtUnmapViewOfSection");
+            if (unmap != nullptr) static_cast<void>(unmap(process_, remote_));
+        }
+        remote_ = nullptr;
+        if (section_ != nullptr) {
+            CloseHandle(section_);
+            section_ = nullptr;
+        }
+        process_ = nullptr;
+        size_ = 0;
+        retained_ = false;
+    }
+
+private:
+    HANDLE process_{};
+    HANDLE section_{};
+    void* local_{};
+    void* remote_{};
+    std::size_t size_{};
+    bool retained_{};
+};
+
+class AddressPerturbation final {
+public:
+    AddressPerturbation() = default;
+    ~AddressPerturbation() { Release(); }
+    AddressPerturbation(const AddressPerturbation&) = delete;
+    AddressPerturbation& operator=(const AddressPerturbation&) = delete;
+
+    void Bind(HANDLE process) noexcept { process_ = process; }
+
+    void ReserveBeforeMapping() noexcept {
+        if (process_ == nullptr || count_ >= blocks_.size()) return;
+        const std::size_t pages = RandomPages(2, 96);
+        if (void* block = VirtualAllocEx(
+                process_, nullptr, pages * PageSize(),
+                MEM_RESERVE, PAGE_NOACCESS);
+            block != nullptr) {
+            blocks_[count_++] = block;
+        }
+    }
+
+    void Release() noexcept {
+        for (std::size_t index = 0; index < count_; ++index) {
+            if (blocks_[index] != nullptr) {
+                static_cast<void>(VirtualFreeEx(process_, blocks_[index], 0, MEM_RELEASE));
+                blocks_[index] = nullptr;
+            }
+        }
+        count_ = 0;
+    }
+
+private:
+    HANDLE process_{};
+    std::array<void*, 8> blocks_{};
+    std::size_t count_{};
+};
+
+constexpr std::uint32_t kAttachRecordVersion = 0x43424131u;
+
+struct AttachRecord final {
+    std::uint32_t version;
+    std::uint32_t process_id;
+    std::uint64_t creation_time;
+    std::uint64_t image_base;
+};
+
+static_assert(sizeof(AttachRecord) == 24);
+
+std::filesystem::path AttachRecordPath(const std::filesystem::path& runtime_root) {
+    return runtime_root / L"state" / L"cabbird-attach.state";
+}
+
+bool QueryCreationTime(HANDLE process, std::uint64_t& value) noexcept {
+    FILETIME created{};
+    FILETIME exited{};
+    FILETIME kernel{};
+    FILETIME user{};
+    if (GetProcessTimes(process, &created, &exited, &kernel, &user) == FALSE) return false;
+    value = (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    return true;
+}
+
+bool ReadAttachRecord(
+    const std::filesystem::path& path, AttachRecord& record) noexcept {
+    try {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return false;
+        AttachRecord loaded{};
+        input.read(reinterpret_cast<char*>(&loaded), sizeof(loaded));
+        if (!input) return false;
+        record = loaded;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool WriteAttachRecord(
+    const std::filesystem::path& path, const AttachRecord& record) noexcept {
+    try {
+        std::error_code error;
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error) return false;
+        const auto temporary = path.parent_path() / L"cabbird-attach.pending";
+        {
+            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+            output.write(
+                reinterpret_cast<const char*>(&record), static_cast<std::streamsize>(sizeof(record)));
+            output.flush();
+            if (!output) return false;
+        }
+        if (MoveFileExW(
+                temporary.c_str(), path.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
+            std::filesystem::remove(temporary, error);
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+struct RemoteMappingLayout final {
+    std::size_t page_size{};
+    std::size_t image_size{};
+    std::size_t header_span{};
+};
+
+std::optional<RemoteMappingLayout> BuildMappingLayout(
+    const IMAGE_NT_HEADERS64& headers) noexcept {
+    const std::size_t page = PageSize();
+    const std::size_t image_size = AlignUp(headers.OptionalHeader.SizeOfImage, page);
+    if (page == 0 || image_size < headers.OptionalHeader.SizeOfImage || image_size == 0) {
+        return std::nullopt;
+    }
+    std::size_t header_span = headers.OptionalHeader.SizeOfHeaders;
+    const auto* sections = IMAGE_FIRST_SECTION(&headers);
+    for (WORD index = 0; index < headers.FileHeader.NumberOfSections; ++index) {
+        if (header_span > sections[index].VirtualAddress) {
+            header_span = sections[index].VirtualAddress;
+        }
+    }
+    if (header_span > image_size) header_span = image_size;
+    return RemoteMappingLayout{page, image_size, header_span};
+}
+
 class ScopedCaptureThreadPriority final {
 public:
     ScopedCaptureThreadPriority() noexcept
@@ -1024,11 +1366,141 @@ std::optional<std::uintptr_t> RemoteAddressForLocalProcedure(
          reinterpret_cast<std::uintptr_t>(owner->first));
 }
 
+template <typename T>
+const T* LoadedImageRva(
+    const std::byte* base, std::size_t image_size, DWORD rva, std::size_t count = 1) noexcept {
+    if (base == nullptr || rva == 0 || count == 0 ||
+        count > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) {
+        return nullptr;
+    }
+    const std::size_t bytes = count * sizeof(T);
+    if (static_cast<std::size_t>(rva) > image_size ||
+        bytes > image_size - static_cast<std::size_t>(rva)) {
+        return nullptr;
+    }
+    return reinterpret_cast<const T*>(base + rva);
+}
+
+// Reads the DLL's own PE export table rather than calling GetProcAddress so that
+// Windows AppCompat shims attached to the launcher process (e.g. apphelp.dll
+// InsHook_*/MbHook_* wrappers) are never copied into the target process where
+// the shim engine is uninitialized.
+FARPROC ResolveLocalExportDirect(
+    HMODULE module, const char* symbol_name, std::optional<WORD> symbol_ordinal,
+    const std::filesystem::path& image_directory,
+    std::vector<LocalModule>& retained_modules, std::size_t depth = 0) {
+    constexpr std::size_t kMaxForwardDepth = 16;
+    if (module == nullptr || depth >= kMaxForwardDepth) return nullptr;
+
+    const auto* base = reinterpret_cast<const std::byte*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < sizeof(IMAGE_DOS_HEADER) ||
+        dos->e_lfanew > 0x100000) {
+        return nullptr;
+    }
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (headers->Signature != IMAGE_NT_SIGNATURE ||
+        headers->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return nullptr;
+    }
+    const std::size_t image_size = headers->OptionalHeader.SizeOfImage;
+    const auto& data = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (data.VirtualAddress == 0 || data.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+        static_cast<std::size_t>(data.VirtualAddress) > image_size ||
+        data.Size > image_size - data.VirtualAddress) {
+        return nullptr;
+    }
+    const auto* exports = LoadedImageRva<IMAGE_EXPORT_DIRECTORY>(
+        base, image_size, data.VirtualAddress);
+    if (exports == nullptr || exports->NumberOfFunctions == 0) return nullptr;
+    const auto* functions = LoadedImageRva<DWORD>(
+        base, image_size, exports->AddressOfFunctions, exports->NumberOfFunctions);
+    if (functions == nullptr) return nullptr;
+
+    DWORD rva{};
+    if (symbol_ordinal.has_value()) {
+        if (*symbol_ordinal < exports->Base) return nullptr;
+        const DWORD index = *symbol_ordinal - exports->Base;
+        if (index >= exports->NumberOfFunctions) return nullptr;
+        rva = functions[index];
+    } else {
+        if (symbol_name == nullptr || *symbol_name == '\0' || exports->NumberOfNames == 0) {
+            return nullptr;
+        }
+        const auto* names = LoadedImageRva<DWORD>(
+            base, image_size, exports->AddressOfNames, exports->NumberOfNames);
+        const auto* ordinals = LoadedImageRva<WORD>(
+            base, image_size, exports->AddressOfNameOrdinals, exports->NumberOfNames);
+        if (names == nullptr || ordinals == nullptr) return nullptr;
+        bool found{};
+        for (DWORD index = 0; index < exports->NumberOfNames; ++index) {
+            const char* candidate = LoadedImageRva<char>(base, image_size, names[index]);
+            if (candidate == nullptr ||
+                std::memchr(candidate, '\0', image_size - names[index]) == nullptr) {
+                return nullptr;
+            }
+            if (std::strcmp(candidate, symbol_name) == 0) {
+                const WORD ordinal_index = ordinals[index];
+                if (ordinal_index >= exports->NumberOfFunctions) return nullptr;
+                rva = functions[ordinal_index];
+                found = true;
+                break;
+            }
+        }
+        if (!found) return nullptr;
+    }
+    if (rva == 0 || static_cast<std::size_t>(rva) >= image_size) return nullptr;
+
+    const bool forwarded =
+        rva >= data.VirtualAddress && rva < data.VirtualAddress + data.Size;
+    if (!forwarded) {
+        return reinterpret_cast<FARPROC>(const_cast<std::byte*>(base + rva));
+    }
+
+    const char* forwarder_ptr = LoadedImageRva<char>(base, image_size, rva);
+    const std::size_t forwarder_limit = data.VirtualAddress + data.Size - rva;
+    if (forwarder_ptr == nullptr ||
+        std::memchr(forwarder_ptr, '\0', forwarder_limit) == nullptr) {
+        return nullptr;
+    }
+    const std::string_view forwarder(forwarder_ptr);
+    const std::size_t dot = forwarder.rfind('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= forwarder.size()) {
+        return nullptr;
+    }
+    std::string dll_name(forwarder.substr(0, dot));
+    if (dll_name.find('.') == std::string::npos) dll_name += ".dll";
+    const std::wstring wide_dll(dll_name.begin(), dll_name.end());
+    LocalModule target = LoadLocalDependency(image_directory, wide_dll);
+    if (target.Get() == nullptr) return nullptr;
+    HMODULE target_handle = target.Get();
+    retained_modules.push_back(std::move(target));
+
+    const std::string_view target_symbol = forwarder.substr(dot + 1);
+    if (!target_symbol.empty() && target_symbol.front() == '#') {
+        if (target_symbol.size() == 1) return nullptr;
+        std::uint32_t parsed{};
+        for (std::size_t i = 1; i < target_symbol.size(); ++i) {
+            if (target_symbol[i] < '0' || target_symbol[i] > '9') return nullptr;
+            parsed = parsed * 10U + static_cast<std::uint32_t>(target_symbol[i] - '0');
+            if (parsed > 0xffffU) return nullptr;
+        }
+        return ResolveLocalExportDirect(
+            target_handle, nullptr, static_cast<WORD>(parsed),
+            image_directory, retained_modules, depth + 1);
+    }
+    const std::string target_name(target_symbol);
+    return ResolveLocalExportDirect(
+        target_handle, target_name.c_str(), std::nullopt,
+        image_directory, retained_modules, depth + 1);
+}
+
 bool RemoteLoadLibrary(
     HANDLE process, const std::filesystem::path& path,
     RemoteModuleMap& modules, std::string& failure, DWORD& loader_result) {
-    const FARPROC local_load_library = GetProcAddress(
-        GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+    std::vector<LocalModule> retained;
+    const FARPROC local_load_library = ResolveLocalExportDirect(
+        GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW", std::nullopt, {}, retained);
     const auto remote_load_library =
         RemoteAddressForLocalProcedure(local_load_library, modules);
     if (!remote_load_library) {
@@ -1045,10 +1517,8 @@ bool RemoteLoadLibrary(
         failure = "remote dependency path could not be written";
         return false;
     }
-    Handle thread(CreateRemoteThread(
-        process, nullptr, 0,
-        reinterpret_cast<LPTHREAD_START_ROUTINE>(*remote_load_library),
-        argument.address, 0, nullptr));
+    Handle thread(CreateRemoteThreadHidden(
+        process, reinterpret_cast<void*>(*remote_load_library), argument.address));
     if (!thread) {
         failure = "remote dependency loader thread could not be created";
         return false;
@@ -1092,15 +1562,16 @@ bool EnsureRemoteModule(
 }
 
 bool ResolveOneImport(
-    HANDLE process, HMODULE local_module,
+    HANDLE process, HMODULE local_module, const std::filesystem::path& image_directory,
     const IMAGE_THUNK_DATA64& source, IMAGE_THUNK_DATA64& destination,
     RemoteModuleMap& modules, std::string& failure,
     const std::vector<std::byte>& image, ImportOverride* import_override) {
+    std::vector<LocalModule> retained_forwarders;
     FARPROC procedure{};
     if (IMAGE_SNAP_BY_ORDINAL64(source.u1.Ordinal)) {
-        procedure = GetProcAddress(
-            local_module,
-            reinterpret_cast<const char*>(IMAGE_ORDINAL64(source.u1.Ordinal)));
+        procedure = ResolveLocalExportDirect(
+            local_module, nullptr, static_cast<WORD>(IMAGE_ORDINAL64(source.u1.Ordinal)),
+            image_directory, retained_forwarders);
     } else {
         const auto* import = Rva<IMAGE_IMPORT_BY_NAME>(
             image, static_cast<std::uint32_t>(source.u1.AddressOfData));
@@ -1120,7 +1591,9 @@ bool ResolveOneImport(
             import_override->applied = true;
             return true;
         }
-        procedure = GetProcAddress(local_module, reinterpret_cast<const char*>(import->Name));
+        procedure = ResolveLocalExportDirect(
+            local_module, reinterpret_cast<const char*>(import->Name), std::nullopt,
+            image_directory, retained_forwarders);
     }
     const auto owner = OwningModule(procedure);
     if (!owner) {
@@ -1141,6 +1614,7 @@ bool ResolveOneImport(
 
 bool ResolveThunkTable(
     HANDLE process, std::vector<std::byte>& image, HMODULE local_module,
+    const std::filesystem::path& image_directory,
     DWORD source_rva, DWORD destination_rva,
     RemoteModuleMap& modules, std::string& failure,
     ImportOverride* import_override) {
@@ -1157,7 +1631,7 @@ bool ResolveThunkTable(
         if (source->u1.AddressOfData == 0) return true;
         const IMAGE_THUNK_DATA64 source_value = *source;
         if (!ResolveOneImport(
-                process, local_module, source_value, *destination,
+                process, local_module, image_directory, source_value, *destination,
                 modules, failure, image, import_override)) {
             return false;
         }
@@ -1213,7 +1687,7 @@ bool ResolveImports(
             const DWORD source = descriptor->OriginalFirstThunk != 0
                 ? descriptor->OriginalFirstThunk : descriptor->FirstThunk;
             if (!ResolveThunkTable(
-                    process, parsed.mapped, local.Get(),
+                    process, parsed.mapped, local.Get(), image_directory,
                     source, descriptor->FirstThunk, modules, failure,
                     import_override)) {
                 return false;
@@ -1266,7 +1740,7 @@ bool ResolveImports(
         if (remote_request.empty() || !EnsureRemoteModule(
                 process, remote_request, modules, failure) ||
             !ResolveThunkTable(
-                process, parsed.mapped, local.Get(),
+                process, parsed.mapped, local.Get(), image_directory,
                 descriptor->import_name_table, descriptor->import_address_table,
                 modules, failure, import_override)) {
             if (failure.empty()) failure = "delay import dependency could not be resolved";
@@ -1321,33 +1795,55 @@ DWORD SectionProtection(DWORD characteristics) noexcept {
     return read ? PAGE_READONLY : PAGE_NOACCESS;
 }
 
-bool ProtectImage(HANDLE process, void* remote, std::vector<std::byte>& image) {
+
+bool ProtectMappedImage(
+    RemoteChunk& chunk, const RemoteMappingLayout& layout,
+    std::vector<std::byte>& image) {
     auto* headers = Headers(image);
     if (headers == nullptr) return false;
-    DWORD previous{};
-    if (VirtualProtectEx(
-            process, remote, image.size(), PAGE_NOACCESS, &previous) == FALSE) {
-        return false;
-    }
-    if (VirtualProtectEx(
-            process, remote, headers->OptionalHeader.SizeOfHeaders,
-            PAGE_READONLY, &previous) == FALSE) {
-        return false;
-    }
+    const std::size_t header_pages = (std::min)(
+        AlignUp(layout.header_span, layout.page_size), layout.image_size);
+    if (header_pages != 0 && !chunk.Protect(0, header_pages, PAGE_READONLY)) return false;
     const auto* sections = IMAGE_FIRST_SECTION(headers);
     for (WORD index = 0; index < headers->FileHeader.NumberOfSections; ++index) {
         const auto& section = sections[index];
-        const SIZE_T size = (std::max)(section.Misc.VirtualSize, section.SizeOfRawData);
+        const std::size_t size = (std::max)(
+            static_cast<std::size_t>(section.Misc.VirtualSize),
+            static_cast<std::size_t>(section.SizeOfRawData));
         if (size == 0) continue;
-        if (VirtualProtectEx(
-                process,
-                static_cast<std::byte*>(remote) + section.VirtualAddress,
-                size, SectionProtection(section.Characteristics), &previous) == FALSE) {
+        if (!chunk.Protect(
+                section.VirtualAddress, size, SectionProtection(section.Characteristics))) {
             return false;
         }
     }
-    return FlushInstructionCache(process, remote, image.size()) != FALSE;
+    return FlushInstructionCache(chunk.Process(), chunk.Remote(), layout.image_size) != FALSE;
 }
+
+bool ScrubMappedImage(
+    const RemoteChunk& chunk, const RemoteMappingLayout& layout,
+    const std::vector<std::byte>& image) {
+    auto* const local = static_cast<std::byte*>(chunk.Local());
+    if (local == nullptr) return false;
+    const auto* headers = Headers(image);
+    if (headers == nullptr) return false;
+
+    const auto& exports = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    std::uint32_t export_rva{};
+    std::uint32_t export_size{};
+    if (exports.VirtualAddress != 0 && exports.Size != 0 &&
+        exports.VirtualAddress < layout.image_size) {
+        export_rva = exports.VirtualAddress;
+        export_size = static_cast<std::uint32_t>(
+            (std::min)(static_cast<std::size_t>(exports.Size),
+                       layout.image_size - exports.VirtualAddress));
+    }
+
+    const std::size_t header_bytes = (std::min)(layout.header_span, layout.image_size);
+    if (header_bytes != 0) std::memset(local, 0, header_bytes);
+    if (export_size != 0) std::memset(local + export_rva, 0, export_size);
+    return true;
+}
+
 
 bool ReadRemote(HANDLE process, std::uintptr_t address, void* output, std::size_t size) {
     SIZE_T read{};
@@ -1403,7 +1899,17 @@ bool RemoteImageExportsCabbirdStart(
     return false;
 }
 
-bool HasPrivateMappedCore(HANDLE process) {
+bool HasMappedCore(
+    HANDLE process, const std::filesystem::path& state_path) {
+    AttachRecord record{};
+    std::uint64_t creation_time{};
+    if (ReadAttachRecord(state_path, record) &&
+        record.version == kAttachRecordVersion &&
+        QueryCreationTime(process, creation_time) &&
+        record.creation_time == creation_time &&
+        record.process_id == GetProcessId(process)) {
+        return true;
+    }
     SYSTEM_INFO system{};
     GetNativeSystemInfo(&system);
     std::uintptr_t address = reinterpret_cast<std::uintptr_t>(system.lpMinimumApplicationAddress);
@@ -1416,8 +1922,9 @@ bool HasPrivateMappedCore(HANDLE process) {
             break;
         }
         const auto base = reinterpret_cast<std::uintptr_t>(region.AllocationBase);
-        if (region.State == MEM_COMMIT && region.Type == MEM_PRIVATE &&
-            base != 0 && base != inspected_allocation &&
+        const bool fresh_allocation = base != 0 && base != inspected_allocation;
+        if (region.State == MEM_COMMIT && fresh_allocation &&
+            region.Protect != PAGE_NOACCESS &&
             RemoteImageExportsCabbirdStart(process, base, region.RegionSize)) {
             return true;
         }
@@ -1429,17 +1936,207 @@ bool HasPrivateMappedCore(HANDLE process) {
     return false;
 }
 
-[[maybe_unused]] RemoteAllocation WriteRemoteWideString(HANDLE process, const std::filesystem::path& path) {
-    const std::wstring value = path.wstring();
-    const std::size_t bytes = (value.size() + 1) * sizeof(wchar_t);
-    RemoteAllocation result(
-        process, VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE),
-        bytes);
-    if (result.address == nullptr || WriteProcessMemory(
-            process, result.address, value.c_str(), bytes, nullptr) == FALSE) {
-        result = {};
+bool IsCurrentProcessElevated() noexcept {
+    HANDLE raw_token{};
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token) == FALSE) {
+        return false;
     }
-    return result;
+    Handle token(raw_token);
+    TOKEN_ELEVATION elevation{};
+    DWORD size{};
+    return GetTokenInformation(
+               token.Get(), TokenElevation, &elevation, sizeof(elevation), &size) != FALSE &&
+        elevation.TokenIsElevated != 0;
+}
+
+class TaskLaunchSession final {
+public:
+    TaskLaunchSession() = default;
+    ~TaskLaunchSession() { Cleanup(); }
+    TaskLaunchSession(const TaskLaunchSession&) = delete;
+    TaskLaunchSession& operator=(const TaskLaunchSession&) = delete;
+
+    [[nodiscard]] bool Launch(
+        const wchar_t* application_name,
+        const wchar_t* arguments,
+        const wchar_t* working_directory) noexcept {
+        Cleanup();
+        const DWORD attributes = GetFileAttributesW(application_name);
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return false;
+        }
+
+        const HRESULT com_hr = CoInitializeEx(
+            nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
+        if (SUCCEEDED(com_hr)) {
+            com_initialized_ = true;
+        } else if (com_hr != RPC_E_CHANGED_MODE) {
+            return false;
+        }
+
+        if (!LaunchWithCom(application_name, arguments, working_directory)) {
+            Cleanup();
+            return false;
+        }
+        return true;
+    }
+
+    void Cleanup() noexcept {
+        if (root_folder_ && task_name_ != nullptr) {
+            static_cast<void>(root_folder_->DeleteTask(task_name_, 0));
+        }
+        if (task_name_ != nullptr) {
+            SysFreeString(task_name_);
+            task_name_ = nullptr;
+        }
+        root_folder_.Reset();
+        if (com_initialized_) {
+            CoUninitialize();
+            com_initialized_ = false;
+        }
+    }
+
+private:
+    [[nodiscard]] bool LaunchWithCom(
+        const wchar_t* application_name,
+        const wchar_t* arguments,
+        const wchar_t* working_directory) noexcept {
+        struct ScopedBstr final {
+            BSTR value{};
+            explicit ScopedBstr(const wchar_t* text) noexcept
+                : value(text != nullptr ? SysAllocString(text) : nullptr) {}
+            ~ScopedBstr() { if (value != nullptr) SysFreeString(value); }
+            ScopedBstr(const ScopedBstr&) = delete;
+            ScopedBstr& operator=(const ScopedBstr&) = delete;
+        };
+
+        using Microsoft::WRL::ComPtr;
+        ComPtr<ITaskService> service;
+        if (FAILED(CoCreateInstance(
+                CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&service))) ||
+            !service) {
+            return false;
+        }
+
+        VARIANT empty{};
+        VariantInit(&empty);
+        if (FAILED(service->Connect(empty, empty, empty, empty))) return false;
+
+        ComPtr<ITaskFolder> root_folder;
+        ScopedBstr root_path(L"\\");
+        if (root_path.value == nullptr ||
+            FAILED(service->GetFolder(root_path.value, &root_folder)) || !root_folder) {
+            return false;
+        }
+
+        ComPtr<ITaskDefinition> definition;
+        if (FAILED(service->NewTask(0, &definition)) || !definition) return false;
+
+        ComPtr<IPrincipal> principal;
+        if (FAILED(definition->get_Principal(&principal)) || !principal ||
+            FAILED(principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN)) ||
+            FAILED(principal->put_RunLevel(
+                IsCurrentProcessElevated() ? TASK_RUNLEVEL_HIGHEST : TASK_RUNLEVEL_LUA))) {
+            return false;
+        }
+
+        ComPtr<ITaskSettings> settings;
+        if (FAILED(definition->get_Settings(&settings)) || !settings) return false;
+        static_cast<void>(settings->put_Enabled(VARIANT_TRUE));
+        static_cast<void>(settings->put_AllowDemandStart(VARIANT_TRUE));
+        static_cast<void>(settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE));
+        static_cast<void>(settings->put_StopIfGoingOnBatteries(VARIANT_FALSE));
+        static_cast<void>(settings->put_RunOnlyIfIdle(VARIANT_FALSE));
+        static_cast<void>(settings->put_RunOnlyIfNetworkAvailable(VARIANT_FALSE));
+        static_cast<void>(settings->put_StartWhenAvailable(VARIANT_FALSE));
+        static_cast<void>(settings->put_MultipleInstances(TASK_INSTANCES_PARALLEL));
+        static_cast<void>(settings->put_Priority(4));
+        ScopedBstr no_limit(L"PT0S");
+        if (no_limit.value != nullptr) {
+            static_cast<void>(settings->put_ExecutionTimeLimit(no_limit.value));
+        }
+
+        ComPtr<IActionCollection> actions;
+        ComPtr<IAction> action;
+        ComPtr<IExecAction> exec_action;
+        if (FAILED(definition->get_Actions(&actions)) || !actions ||
+            FAILED(actions->Create(TASK_ACTION_EXEC, &action)) || !action ||
+            FAILED(action.As(&exec_action)) || !exec_action) {
+            return false;
+        }
+
+        ScopedBstr path_bstr(application_name);
+        if (path_bstr.value == nullptr || FAILED(exec_action->put_Path(path_bstr.value))) {
+            return false;
+        }
+        if (arguments != nullptr && *arguments != L'\0') {
+            ScopedBstr args_bstr(arguments);
+            if (args_bstr.value == nullptr ||
+                FAILED(exec_action->put_Arguments(args_bstr.value))) {
+                return false;
+            }
+        }
+        if (working_directory != nullptr && *working_directory != L'\0') {
+            ScopedBstr dir_bstr(working_directory);
+            if (dir_bstr.value == nullptr ||
+                FAILED(exec_action->put_WorkingDirectory(dir_bstr.value))) {
+                return false;
+            }
+        }
+
+        std::wstring name_storage;
+        try {
+            name_storage = L"Launch-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                std::to_wstring(GetTickCount64());
+        } catch (...) {
+            return false;
+        }
+        BSTR task_name = SysAllocString(name_storage.c_str());
+        if (task_name == nullptr) return false;
+
+        ComPtr<IRegisteredTask> registered;
+        if (FAILED(root_folder->RegisterTaskDefinition(
+                task_name, definition.Get(), TASK_CREATE_OR_UPDATE,
+                empty, empty, TASK_LOGON_INTERACTIVE_TOKEN, empty, &registered)) ||
+            !registered) {
+            SysFreeString(task_name);
+            return false;
+        }
+
+        root_folder_ = std::move(root_folder);
+        task_name_ = task_name;
+
+        ComPtr<IRunningTask> running;
+        return SUCCEEDED(registered->Run(empty, &running));
+    }
+
+    Microsoft::WRL::ComPtr<ITaskFolder> root_folder_;
+    BSTR task_name_{};
+    bool com_initialized_{};
+};
+
+bool LaunchProcessForCapture(
+    const wchar_t* application_name,
+    const std::wstring& arguments,
+    const std::wstring& command_line,
+    DWORD creation_flags,
+    const wchar_t* working_directory,
+    PROCESS_INFORMATION& created,
+    TaskLaunchSession& task_session) noexcept {
+    if (creation_flags == 0 &&
+        task_session.Launch(application_name, arguments.c_str(), working_directory)) {
+        return true;
+    }
+    try {
+        std::wstring mutable_command = command_line;
+        STARTUPINFOW startup{.cb = sizeof(startup)};
+        return CreateProcessW(
+            application_name, mutable_command.data(), nullptr, nullptr, FALSE,
+            creation_flags, nullptr, working_directory, &startup, &created) != FALSE;
+    } catch (...) {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return false;
+    }
 }
 
 }  // namespace
@@ -1546,7 +2243,14 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
     const ManualMapOptions& options, const AttachableProcess& inspected,
     const Handle& process) noexcept {
     try {
-        if (HasPrivateMappedCore(process.Get())) {
+        const auto runtime_root = options.runtime_root.empty()
+            ? std::filesystem::absolute(options.core_path).parent_path()
+            : std::filesystem::absolute(options.runtime_root);
+        const auto log_directory = options.log_directory.empty()
+            ? runtime_root / L"logs" : std::filesystem::absolute(options.log_directory);
+        const auto attach_state = AttachRecordPath(runtime_root);
+
+        if (HasMappedCore(process.Get(), attach_state)) {
             return Failure(
                 ManualMapError::AlreadyAttached, ERROR_ALREADY_EXISTS,
                 "an externally mapped Cabbird overlay is already present");
@@ -1595,27 +2299,101 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
                 "core image does not export the manual-map C++ exception bridge");
         }
 
-        void* remote_base = VirtualAllocEx(
-            process.Get(), reinterpret_cast<void*>(headers->OptionalHeader.ImageBase),
-            parsed->mapped.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (remote_base == nullptr) {
-            remote_base = VirtualAllocEx(
-                process.Get(), nullptr, parsed->mapped.size(),
-                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        }
-        RemoteAllocation remote_image(process.Get(), remote_base, parsed->mapped.size());
-        if (remote_image.address == nullptr) {
+        const auto layout = BuildMappingLayout(*headers);
+        if (!layout) {
             return Failure(
-                ManualMapError::AllocationFailure, GetLastError(),
-                "remote core image could not be allocated");
+                ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                "core image size cannot be expressed as a remote mapping");
+        }
+        const std::size_t page = layout->page_size;
+        const auto page_count = [page](std::size_t bytes) {
+            return bytes == 0 ? std::size_t{0} : (bytes + page - 1) / page;
+        };
+
+        const std::wstring root_text = runtime_root.wstring();
+        const std::wstring log_text = log_directory.wstring();
+        const std::size_t root_bytes = (root_text.size() + 1) * sizeof(wchar_t);
+        const std::size_t log_bytes = (log_text.size() + 1) * sizeof(wchar_t);
+        const std::size_t string_pages = page_count(root_bytes + log_bytes);
+        if (string_pages == 0 || string_pages > 8) {
+            return Failure(
+                ManualMapError::AllocationFailure, ERROR_INSUFFICIENT_BUFFER,
+                "runtime paths do not fit the mapped view");
+        }
+
+        AddressPerturbation perturbation;
+        perturbation.Bind(process.Get());
+
+        DWORD chunk_error{};
+        perturbation.ReserveBeforeMapping();
+        RemoteChunk image_chunk;
+        const std::size_t image_padding = RandomPages(0, 4);
+        if (!image_chunk.Create(
+                process.Get(), layout->image_size + image_padding * page, chunk_error)) {
+            return Failure(
+                ManualMapError::AllocationFailure, chunk_error,
+                "remote core mapping could not be created");
         }
         const auto remote_image_address =
-            reinterpret_cast<std::uintptr_t>(remote_image.address);
+            reinterpret_cast<std::uintptr_t>(image_chunk.Remote());
         if (!RelocateImage(parsed->mapped, remote_image_address, image_failure)) {
             return Failure(
                 ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
                 std::move(image_failure));
         }
+
+        perturbation.ReserveBeforeMapping();
+        RemoteChunk strings_chunk;
+        const std::size_t strings_offset = RandomPages(0, 2) * page;
+        if (!strings_chunk.Create(
+                process.Get(),
+                strings_offset + string_pages * page + RandomPages(0, 2) * page,
+                chunk_error)) {
+            return Failure(
+                ManualMapError::AllocationFailure, chunk_error,
+                "remote runtime path strings could not be mapped");
+        }
+
+        perturbation.ReserveBeforeMapping();
+        RemoteChunk start_info_chunk;
+        const std::size_t start_info_offset = RandomPages(0, 1) * page;
+        if (!start_info_chunk.Create(
+                process.Get(),
+                start_info_offset + page + RandomPages(0, 1) * page, chunk_error)) {
+            return Failure(
+                ManualMapError::AllocationFailure, chunk_error,
+                "remote CabbirdStartInfo could not be mapped");
+        }
+
+        perturbation.ReserveBeforeMapping();
+        RemoteChunk stub_chunk;
+        const std::size_t stub_offset = RandomPages(0, 1) * page;
+        if (!stub_chunk.Create(
+                process.Get(),
+                stub_offset + page + RandomPages(0, 1) * page, chunk_error)) {
+            return Failure(
+                ManualMapError::AllocationFailure, chunk_error,
+                "remote bootstrap code could not be mapped");
+        }
+
+        perturbation.ReserveBeforeMapping();
+        RemoteChunk context_chunk;
+        const std::size_t context_offset = RandomPages(0, 1) * page;
+        if (!context_chunk.Create(
+                process.Get(),
+                context_offset + page + RandomPages(0, 1) * page, chunk_error)) {
+            return Failure(
+                ManualMapError::AllocationFailure, chunk_error,
+                "remote bootstrap context could not be mapped");
+        }
+        perturbation.Release();
+
+        const auto offset_address = [](const RemoteChunk& chunk, std::size_t offset) {
+            return reinterpret_cast<std::uintptr_t>(chunk.Remote()) + offset;
+        };
+        const auto offset_bytes = [](const RemoteChunk& chunk, std::size_t offset) {
+            return static_cast<std::byte*>(chunk.Local()) + offset;
+        };
 
         DWORD module_error{};
         auto modules = SnapshotModules(process.Get(), module_error);
@@ -1636,72 +2414,40 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
                 std::move(image_failure));
         }
         if (!cxx_throw_override.applied) {
-            /* REFUSED, exactly as upstream does.  Do not soften this back into a
-             * "skip the bridge" warning.
-             *
-             * A /MT (static CRT) image resolves _CxxThrowException at link time, so
-             * there is no import entry to redirect and the bridge cannot be
-             * installed.  This project used to accept such an image with a
-             * "C++ exception bridge skipped" note, justified by the untested claim
-             * that a static-CRT image has "no cross-module unwinding problem
-             * either".  That claim is false: inside a manually mapped /MT image
-             * NO C++ exception is caught at all -- a bare
-             * `try { throw 42; } catch (...) {}` reached
-             * std::terminate -> abort -> __fastfail(FAST_FAIL_FATAL_APP_EXIT) and
-             * took the whole host process down with 0xC0000409.  That is the
-             * reported symptom: the game exits silently a few seconds after
-             * injection, because the first throw anywhere in the runtime kills it.
-             *
-             * Upstream makes this configuration impossible.  Accepting it is what
-             * turned a manifest-data diagnostic into a dead host process, so the
-             * refusal is restored. */
             return Failure(
                 ManualMapError::ImageInvalid, ERROR_PROC_NOT_FOUND,
                 "core image does not import _CxxThrowException");
         }
         headers = Headers(parsed->mapped);
-        if (headers == nullptr || WriteProcessMemory(
-                process.Get(), remote_image.address, parsed->mapped.data(),
-                parsed->mapped.size(), nullptr) == FALSE) {
+        if (headers == nullptr) {
             return Failure(
-                ManualMapError::WriteFailure, GetLastError(),
-                "remote core image could not be written");
+                ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                "core image headers became invalid during relocation");
         }
-        if (!ProtectImage(process.Get(), remote_image.address, parsed->mapped)) {
-            return Failure(
-                ManualMapError::ProtectionFailure, GetLastError(),
-                "remote core section protections could not be applied");
-        }
+        std::memcpy(image_chunk.Local(), parsed->mapped.data(), parsed->mapped.size());
 
-        const auto rtl_add = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlAddFunctionTable");
-        const auto rtl_delete = GetProcAddress(
-            GetModuleHandleW(L"ntdll.dll"), "RtlDeleteFunctionTable");
-        const auto remote_rtl_add = RemoteAddressForLocalProcedure(rtl_add, modules);
-        const auto remote_rtl_delete = RemoteAddressForLocalProcedure(rtl_delete, modules);
+        std::memcpy(offset_bytes(strings_chunk, strings_offset), root_text.c_str(), root_bytes);
+        std::memcpy(
+            offset_bytes(strings_chunk, strings_offset) + root_bytes,
+            log_text.c_str(), log_bytes);
+
+        std::vector<LocalModule> retained_ntdll;
+        const auto remote_rtl_add = RemoteAddressForLocalProcedure(
+            ResolveLocalExportDirect(
+                GetModuleHandleW(L"ntdll.dll"), "RtlAddFunctionTable",
+                std::nullopt, {}, retained_ntdll),
+            modules);
+        const auto remote_rtl_delete = RemoteAddressForLocalProcedure(
+            ResolveLocalExportDirect(
+                GetModuleHandleW(L"ntdll.dll"), "RtlDeleteFunctionTable",
+                std::nullopt, {}, retained_ntdll),
+            modules);
         if (!remote_rtl_add || !remote_rtl_delete) {
             return Failure(
                 ManualMapError::BootstrapFailure, ERROR_PROC_NOT_FOUND,
                 "remote unwind registration functions could not be resolved");
         }
 
-        const auto runtime_root = options.runtime_root.empty()
-            ? std::filesystem::absolute(options.core_path).parent_path()
-            : std::filesystem::absolute(options.runtime_root);
-        const auto log_directory = options.log_directory.empty()
-            ? runtime_root / L"logs" : std::filesystem::absolute(options.log_directory);
-        /* Both wide strings are allocated INSIDE the target process, because CabbirdStartInfo
-         * stores pointers and the runtime dereferences them.  They must outlive the start
-         * call, which is why they are RemoteAllocation locals here rather than being freed
-         * after the struct is written.  This is upstream's arrangement verbatim; an earlier
-         * version of this file inlined the paths into fixed-size arrays instead and asserted
-         * in a comment that pointers could not be used. */
-        RemoteAllocation remote_root = WriteRemoteWideString(process.Get(), runtime_root);
-        RemoteAllocation remote_log = WriteRemoteWideString(process.Get(), log_directory);
-        if (remote_root.address == nullptr || remote_log.address == nullptr) {
-            return Failure(
-                ManualMapError::AllocationFailure, GetLastError(),
-                "remote runtime paths could not be allocated");
-        }
         DWORD snapshot_error{};
         modules = SnapshotModules(process.Get(), snapshot_error);
         const auto main_module = modules.find(Fold(inspected.executable_name));
@@ -1719,21 +2465,14 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
             .flags = 0,
             .bootstrap_module = nullptr,
             .game_module = reinterpret_cast<HMODULE>(main_module->second.base),
-            .runtime_root = reinterpret_cast<const WCHAR*>(remote_root.address),
-            .log_directory = reinterpret_cast<const WCHAR*>(remote_log.address),
+            .runtime_root = reinterpret_cast<const WCHAR*>(
+                offset_address(strings_chunk, strings_offset)),
+            .log_directory = reinterpret_cast<const WCHAR*>(
+                offset_address(strings_chunk, strings_offset) + root_bytes),
             .external_stop_event = nullptr,
         };
-        RemoteAllocation remote_start_info(
-            process.Get(), VirtualAllocEx(
-                process.Get(), nullptr, sizeof(start_info),
-                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), sizeof(start_info));
-        if (remote_start_info.address == nullptr || WriteProcessMemory(
-                process.Get(), remote_start_info.address, &start_info,
-                sizeof(start_info), nullptr) == FALSE) {
-            return Failure(
-                ManualMapError::WriteFailure, GetLastError(),
-                "remote CabbirdStartInfo could not be written");
-        }
+        std::memcpy(offset_bytes(start_info_chunk, start_info_offset),
+                    &start_info, sizeof(start_info));
 
         const auto& exception =
             headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
@@ -1805,57 +2544,42 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
             .entry_point = headers->OptionalHeader.AddressOfEntryPoint == 0
                 ? 0 : remote_image_address + headers->OptionalHeader.AddressOfEntryPoint,
             .cabbird_start = remote_image_address + *start_rva,
-            .start_info = reinterpret_cast<std::uintptr_t>(remote_start_info.address),
+            .start_info = offset_address(start_info_chunk, start_info_offset),
         };
-        RemoteAllocation remote_context(
-            process.Get(), VirtualAllocEx(
-                process.Get(), nullptr, sizeof(context),
-                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), sizeof(context));
-        if (remote_context.address == nullptr || WriteProcessMemory(
-                process.Get(), remote_context.address, &context, sizeof(context), nullptr) == FALSE) {
-            return Failure(
-                ManualMapError::WriteFailure, GetLastError(),
-                "remote bootstrap context could not be written");
-        }
+        std::memcpy(offset_bytes(context_chunk, context_offset), &context, sizeof(context));
 
         const auto* bootstrap_begin = reinterpret_cast<const std::byte*>(
             reinterpret_cast<const void*>(&CabbirdRemoteBootstrapBegin));
         const auto* bootstrap_end = reinterpret_cast<const std::byte*>(
             reinterpret_cast<const void*>(&CabbirdRemoteBootstrapEnd));
         if (bootstrap_end <= bootstrap_begin ||
-            static_cast<std::size_t>(bootstrap_end - bootstrap_begin) > 4096) {
+            static_cast<std::size_t>(bootstrap_end - bootstrap_begin) > page) {
             return Failure(
                 ManualMapError::BootstrapFailure, ERROR_INVALID_ADDRESS,
                 "remote bootstrap code range is invalid");
         }
-        const std::size_t bootstrap_size =
-            static_cast<std::size_t>(bootstrap_end - bootstrap_begin);
-        RemoteAllocation remote_bootstrap(
-            process.Get(), VirtualAllocEx(
-                process.Get(), nullptr, bootstrap_size,
-                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), bootstrap_size);
-        if (remote_bootstrap.address == nullptr || WriteProcessMemory(
-                process.Get(), remote_bootstrap.address, bootstrap_begin,
-                bootstrap_size, nullptr) == FALSE) {
-            return Failure(
-                ManualMapError::WriteFailure, GetLastError(),
-                "remote bootstrap code could not be written");
-        }
-        DWORD previous{};
-        if (VirtualProtectEx(
-                process.Get(), remote_bootstrap.address, bootstrap_size,
-                PAGE_EXECUTE_READ, &previous) == FALSE ||
+        std::memcpy(
+            offset_bytes(stub_chunk, stub_offset), bootstrap_begin,
+            static_cast<std::size_t>(bootstrap_end - bootstrap_begin));
+
+        if (!ProtectMappedImage(image_chunk, *layout, parsed->mapped) ||
+            !strings_chunk.Protect(strings_offset, string_pages * page, PAGE_READONLY) ||
+            !start_info_chunk.Protect(start_info_offset, page, PAGE_READONLY) ||
+            !stub_chunk.Protect(stub_offset, page, PAGE_EXECUTE_READ) ||
+            !context_chunk.Protect(context_offset, page, PAGE_READWRITE) ||
             FlushInstructionCache(
-                process.Get(), remote_bootstrap.address, bootstrap_size) == FALSE) {
+                process.Get(),
+                reinterpret_cast<const void*>(offset_address(stub_chunk, stub_offset)),
+                page) == FALSE) {
             return Failure(
                 ManualMapError::ProtectionFailure, GetLastError(),
-                "remote bootstrap code could not be made executable");
+                "remote core section protections could not be applied");
         }
 
-        Handle thread(CreateRemoteThread(
-            process.Get(), nullptr, 0,
-            reinterpret_cast<LPTHREAD_START_ROUTINE>(remote_bootstrap.address),
-            remote_context.address, 0, nullptr));
+        const auto remote_context_address = offset_address(context_chunk, context_offset);
+        Handle thread(CreateRemoteThreadHidden(
+            process.Get(), reinterpret_cast<void*>(offset_address(stub_chunk, stub_offset)),
+            reinterpret_cast<void*>(remote_context_address)));
         if (!thread) {
             return Failure(
                 ManualMapError::BootstrapFailure, GetLastError(),
@@ -1866,10 +2590,11 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
         const DWORD wait = WaitForSingleObject(
             thread.Get(), static_cast<DWORD>(bounded_timeout));
         if (wait != WAIT_OBJECT_0) {
-            remote_image.retained = true;
-            remote_context.retained = true;
-            remote_bootstrap.retained = true;
-            remote_start_info.retained = true;
+            image_chunk.KeepRemote();
+            strings_chunk.KeepRemote();
+            start_info_chunk.KeepRemote();
+            stub_chunk.KeepRemote();
+            context_chunk.KeepRemote();
             return Failure(
                 ManualMapError::Timeout,
                 wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT,
@@ -1881,19 +2606,8 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
             GetExitCodeThread(thread.Get(), &thread_exit_code) != FALSE;
         const DWORD thread_exit_error =
             thread_exit_available ? ERROR_SUCCESS : GetLastError();
-        if (ReadProcessMemory(
-            process.Get(), remote_context.address, &context, sizeof(context), nullptr) == FALSE) {
-            if (thread_exit_available && thread_exit_code != ERROR_SUCCESS) {
-                return Failure(
-                    ManualMapError::BootstrapFailure, thread_exit_code,
-                    "remote bootstrap thread terminated unexpectedly (exit=" +
-                        std::to_string(thread_exit_code) + ")",
-                    thread_exit_code, remote_image_address);
-            }
-            return Failure(
-                ManualMapError::BootstrapFailure, GetLastError(),
-                "remote bootstrap result could not be read");
-        }
+        std::memcpy(
+            &context, offset_bytes(context_chunk, context_offset), sizeof(context));
         if (context.bootstrap_error != ERROR_SUCCESS ||
             context.runtime_start_error != ERROR_SUCCESS) {
             const DWORD error = context.bootstrap_error != ERROR_SUCCESS
@@ -1912,7 +2626,29 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
                 thread_exit_available ? thread_exit_code : ERROR_UNHANDLED_EXCEPTION,
                 remote_image_address);
         }
-        remote_image.retained = true;
+        const bool scrubbed = ScrubMappedImage(image_chunk, *layout, parsed->mapped);
+        strings_chunk.Reset();
+        start_info_chunk.Reset();
+        stub_chunk.Reset();
+        context_chunk.Reset();
+        image_chunk.KeepRemote();
+        if (!scrubbed) {
+            return Failure(
+                ManualMapError::WriteFailure, ERROR_INVALID_DATA,
+                "mapped overlay could not be scrubbed after start",
+                ERROR_SUCCESS, remote_image_address);
+        }
+
+        std::uint64_t creation_time{};
+        if (QueryCreationTime(process.Get(), creation_time)) {
+            static_cast<void>(WriteAttachRecord(
+                attach_state,
+                AttachRecord{
+                    kAttachRecordVersion,
+                    GetProcessId(process.Get()),
+                    creation_time,
+                    remote_image_address}));
+        }
         return {ManualMapError::None, ERROR_SUCCESS, ERROR_SUCCESS,
                 remote_image_address, "Cabbird overlay attached"};
     } catch (...) {
@@ -2019,15 +2755,15 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
 
         const auto discovery_timeout = std::clamp<std::int64_t>(
             options.target_timeout.count(), 1, std::chrono::minutes(10).count() * 60'000LL);
-        STARTUPINFOW startup{.cb = sizeof(startup)};
         PROCESS_INFORMATION created{};
+        TaskLaunchSession task_session;
         constexpr DWORD incompatible_flags =
             DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED;
         if (stop.stop_requested()) return cancelled();
-        if (CreateProcessW(
-                launcher.c_str(), command_line.data(), nullptr, nullptr, FALSE,
+        if (!LaunchProcessForCapture(
+                launcher.c_str(), options.launcher_arguments, command_line,
                 options.creation_flags & ~incompatible_flags,
-                nullptr, working_directory.c_str(), &startup, &created) == FALSE) {
+                working_directory.c_str(), created, task_session)) {
             const DWORD launch_error = GetLastError();
             result.mapping = Failure(
                 ManualMapError::ProcessLaunchFailure, launch_error,

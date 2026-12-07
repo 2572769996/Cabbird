@@ -69,38 +69,19 @@ PluginShadowResult PluginShadowStore::Stage(const PluginCatalogEntry& entry) {
         error.clear();
     } while (std::filesystem::exists(destination, error) && !error);
     if (error) return {{}, "shadow generation availability check failed"};
-    const std::wstring suffix = L"-" + std::to_wstring(generation);
-    const std::filesystem::path staging =
-        plugin_root / (L".staging-" + std::to_wstring(GetCurrentProcessId()) + suffix);
-    std::filesystem::remove_all(staging, error);
-    error.clear();
+    // Stage directly into the per-process unique generation directory without a
+    // directory rename: on Windows, renaming a newly populated directory inside
+    // the game process can stall 40s waiting on a directory oplock break.
     std::string failure;
-    if (!CopyPackageTree(entry.package_root, staging, failure)) {
-        std::filesystem::remove_all(staging, error);
+    if (!CopyPackageTree(entry.package_root, destination, failure)) {
+        std::filesystem::remove_all(destination, error);
         return {{}, std::move(failure)};
-    }
-    const PluginPackagePathResult confined = OpenConfinedPluginPackageFile(
-        staging, entry.manifest->entry, true);
-    if (!confined.Ok()) {
-        std::filesystem::remove_all(staging, error);
-        return {{}, "shadow entry validation failed: " + confined.message};
-    }
-    for (unsigned attempt = 0; attempt != 10; ++attempt) {
-        error.clear();
-        std::filesystem::rename(staging, destination, error);
-        if (!error) break;
-        Sleep(10u * (attempt + 1u));
-    }
-    if (error) {
-        const std::string detail = error.message();
-        std::filesystem::remove_all(staging, error);
-        return {{}, "shadow generation publish failed: " + detail};
     }
     const PluginPackagePathResult published = OpenConfinedPluginPackageFile(
         destination, entry.manifest->entry, true);
     if (!published.Ok()) {
         std::filesystem::remove_all(destination, error);
-        return {{}, "published shadow entry validation failed"};
+        return {{}, "published shadow entry validation failed: " + published.message};
     }
     return {PluginShadowGeneration{
         entry.manifest->id, generation, destination, published.path, *entry.manifest}, {}};

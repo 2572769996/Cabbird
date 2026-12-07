@@ -1,3 +1,4 @@
+#include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/unitymem_compat.hpp"
 #include "embedded_host_internal.hpp"
 #include "embedded_present_scope.hpp"
@@ -529,7 +530,7 @@ void RunEmbeddedPlatform(
     // before publishing hooks. Present and device recovery only use memory.
     static_cast<void>(PrepareCabbirdUiFontSources(root));
     ReliableStorage ui_storage(root.native());
-    const auto initial_ini = ui_storage.Read(L"cabbird-imgui.ini", 1024U * 1024U);
+    const auto initial_ini = ui_storage.Read(CABBIRD_TEXT(L"cabbird-imgui.ini"), 1024U * 1024U);
     std::shared_ptr<const std::string> persisted_ini;
     if (initial_ini && !initial_ini.bytes.empty()) {
         persisted_ini = std::make_shared<const std::string>(
@@ -541,7 +542,7 @@ void RunEmbeddedPlatform(
         try {
             const auto snapshot = state.imgui_ini_snapshot.load(std::memory_order_acquire);
             if (snapshot != nullptr && snapshot != persisted_ini) {
-                const auto saved = ui_storage.WriteAtomic(L"cabbird-imgui.ini",
+                const auto saved = ui_storage.WriteAtomic(CABBIRD_TEXT(L"cabbird-imgui.ini"),
                     std::as_bytes(std::span(snapshot->data(), snapshot->size())));
                 // A failed publish stays dirty for the next maintenance pass
                 // and for the final flush after the graphics generation stops.
@@ -554,7 +555,7 @@ void RunEmbeddedPlatform(
                 diagnostics.swap(state.pending_diagnostics);
             }
             if (!diagnostics.empty()) {
-                std::ofstream log(root / L"cabbird-platform.log", std::ios::app);
+                std::ofstream log(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app);
                 for (const auto& message : diagnostics) {
                     log << "pid=" << GetCurrentProcessId() << ' ' << message << '\n';
                 }
@@ -657,7 +658,7 @@ void RunEmbeddedPlatform(
                         static_cast<void>(g_hooks->DisableOwner(
                             kRendererHookOwner, kRendererHookGeneration));
                     }
-                    std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+                    std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
                         << "embedded tick shutdown deadline exceeded; "
                            "retaining renderer generation\n";
                     state.quarantined_plugin_owner = plugin_owner;
@@ -666,7 +667,7 @@ void RunEmbeddedPlatform(
                 }
             }
             if (hooks_owned && !RemoveHooks()) {
-                std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+                std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
                     << "embedded hook shutdown deadline exceeded; "
                        "retaining renderer generation\n";
                 state.quarantined_plugin_owner = plugin_owner;
@@ -688,7 +689,7 @@ void RunEmbeddedPlatform(
                 }
                 if (!released && !ReleaseGraphics(
                         state, RendererLifecycle::Stopping, true)) {
-                    std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+                    std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
                         << "embedded UI quarantine deferred; "
                            "retaining graphics generation\n";
                     state.quarantined_plugin_owner = plugin_owner;
@@ -792,7 +793,7 @@ void RunEmbeddedPlatform(
     hooks_owned = true;
     const bool installed = InstallHooks();
     if (g_hooks == nullptr) hooks_owned = false;
-    std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+    std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
         // Named for what it actually installs.  This read `d3d12_hooks=` since the D3D12 days and
         // was never renamed when the renderer moved to D3D11, so anyone diagnosing a D3D11 title
         // saw "d3d12_hooks=1" and had to go read InstallHooks() to discover that was misleading:

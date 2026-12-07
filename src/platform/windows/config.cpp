@@ -1,3 +1,4 @@
+#include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/unitymem_compat.hpp"
 #include "cabbird/config.hpp"
 
@@ -57,7 +58,7 @@ bool ReadBool(
 
 AnalyzerConfig AnalyzerConfig::Load(const std::filesystem::path& path) {
     AnalyzerConfig result;
-    result.pipe_prefix = ReadWide(path, L"Analyzer", L"PipePrefix", L"Cabbird");
+    result.pipe_prefix = ReadWide(path, L"Analyzer", L"PipePrefix", L"");
     result.max_scan_results = ReadSize(path, L"Analyzer", L"MaxScanResults", 1024);
     result.telemetry_enabled = ReadBool(path, L"Telemetry", L"Enabled", true);
     result.telemetry_endpoint = ReadWide(path, L"Telemetry", L"Endpoint", L"");

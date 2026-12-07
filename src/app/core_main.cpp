@@ -1,3 +1,5 @@
+#include "cabbird/obfuscated_literal.hpp"
+#include "cabbird/pipe_identity.hpp"
 #include "cabbird/unitymem_compat.hpp"
 #include "cabbird/analyzer.hpp"
 #include "cabbird/json.hpp"
@@ -123,7 +125,7 @@ void RuntimeLog(
     std::string event_id,
     std::string message,
     cabbird::LogThreadDomain thread_domain = cabbird::LogThreadDomain::Lifecycle) {
-    std::ofstream(context->log_directory / L"cabbird-runtime.log", std::ios::app)
+    std::ofstream(context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.log"), std::ios::app)
         << "pid=" << GetCurrentProcessId() << ' ' << message << '\n';
     if (context->logger == nullptr) return;
     cabbird::LogDetails details;
@@ -276,7 +278,7 @@ DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_toke
         logger_options.retention.max_age = std::chrono::hours{24 * 3};
         logger_options.retention.max_total_bytes = 48U * 1024U * 1024U;
         auto logger = std::make_shared<cabbird::StructuredLogger>(std::move(logger_options));
-        if (logger->Start(context->log_directory / L"cabbird-runtime.jsonl")) {
+        if (logger->Start(context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.jsonl"))) {
             context->logger = std::move(logger);
         } else if (const auto failure = logger->LastError()) {
             logger_failure = "operation=" +
@@ -289,7 +291,7 @@ DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_toke
     } catch (...) {
     }
     if (context->logger == nullptr) {
-        std::ofstream(context->log_directory / L"cabbird-runtime.log", std::ios::app)
+        std::ofstream(context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.log"), std::ios::app)
             << "pid=" << GetCurrentProcessId() << " structured_logger=disabled error="
             << logger_failure << '\n';
     }
@@ -306,7 +308,7 @@ DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_toke
         context->crash_reporter = std::move(crash_reporter);
     }
 
-    context->config = unitymem::AnalyzerConfig::Load(context->runtime_root / L"cabbird.ini");
+    context->config = unitymem::AnalyzerConfig::Load(context->runtime_root / CABBIRD_TEXT(L"cabbird.ini"));
     for (const auto& diagnostic : context->config.diagnostics) {
         RuntimeLog(
             context, cabbird::LogLevel::Warning, "config.invalid_value",
@@ -486,8 +488,20 @@ DWORD PrepareDiagnosticPipe(
     const std::weak_ptr<cabbird::ServiceGraph>& services,
     std::stop_token stop_token) {
     if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    const auto pipe_name =
-        unitymem::BuildPipeName(context->config.pipe_prefix, GetCurrentProcessId());
+    std::wstring image_path(32768, L'\0');
+    DWORD image_length = static_cast<DWORD>(image_path.size());
+    if (QueryFullProcessImageNameW(
+            GetCurrentProcess(), 0, image_path.data(), &image_length) != FALSE &&
+        image_length < image_path.size()) {
+        image_path.resize(image_length);
+    } else {
+        const DWORD module_length = GetModuleFileNameW(
+            nullptr, image_path.data(), static_cast<DWORD>(image_path.size()));
+        image_path.resize(module_length < image_path.size() ? module_length : 0);
+    }
+    const auto pipe_name = context->config.pipe_prefix.empty()
+        ? cabbird::BuildDerivedPipeName(image_path, GetCurrentProcessId())
+        : unitymem::BuildPipeName(context->config.pipe_prefix, GetCurrentProcessId());
     auto analyzer = std::make_shared<const unitymem::Analyzer>(
         context->runtime_root,
         context->config,
@@ -679,7 +693,7 @@ DWORD PrepareDiagnosticPipe(
         },
         [](std::string_view arguments) {
             static_cast<void>(arguments);
-            return std::string{"{\"ok\":false,\"error\":\"Use cabbird.il2cpp for Unity reflection queries\"}"};
+            return std::string{CABBIRD_TEXT("{\"ok\":false,\"error\":\"Use cabbird.il2cpp for Unity reflection queries\"}")};
         });
     auto pipe = std::make_shared<cabbird::DiagnosticPipeService>(
         cabbird::PipeServiceOptions{std::move(analyzer), pipe_name});
@@ -855,7 +869,7 @@ DWORD PreparePluginHost(
                 std::vector<unitymem::PluginUsageObservation> observations) {
                 if (const auto runtime = session.lock()) {
                     static_cast<void>(runtime->Dispatchers().Post(
-                        cabbird::ExecutionDomain::Worker, "cabbird.telemetry", 1,
+                        cabbird::ExecutionDomain::Worker, CABBIRD_TEXT("cabbird.telemetry"), 1,
                         [telemetry, observations = std::move(observations)] {
                             for (const auto& observation : observations)
                                 telemetry->ObservePlugins({observation.id}, observation.observed_at);
@@ -963,7 +977,7 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
     unitymem::PlatformDiagnostics diagnostics;
     diagnostics.translator = context->translator;
     diagnostics.runtime_root = context->runtime_root;
-    diagnostics.log_file = context->runtime_root / L"cabbird-platform.log";
+    diagnostics.log_file = context->runtime_root / CABBIRD_TEXT(L"cabbird-platform.log");
     diagnostics.service_graph = [weak = context->services] {
         const auto graph = weak.lock();
         return graph ? graph->Snapshot() : cabbird::ServiceGraphSnapshot{};
@@ -1086,7 +1100,7 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
         }
         const auto task = session->Dispatchers().Post(
             cabbird::ExecutionDomain::Lifecycle,
-            "cabbird.platform.ui", 1, std::move(operation));
+            CABBIRD_TEXT("cabbird.platform.ui"), 1, std::move(operation));
         return task ? ERROR_SUCCESS : ERROR_NOT_READY;
     };
     diagnostics.lifecycle_drain = [context](std::chrono::milliseconds timeout) -> bool {
@@ -1109,8 +1123,8 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
         // otherwise a stopped pump would strand their owner captures until
         // dispatcher destruction.
         static_cast<void>(session->Dispatchers().CancelOwnerGeneration(
-            "cabbird.platform.ui", 1));
-        if (!session->Dispatchers().Drain("cabbird.platform.ui", 1, remaining())) {
+            CABBIRD_TEXT("cabbird.platform.ui"), 1));
+        if (!session->Dispatchers().Drain(CABBIRD_TEXT("cabbird.platform.ui"), 1, remaining())) {
             return false;
         }
         return session->Dispatchers().DrainInvocations(remaining());
@@ -1152,7 +1166,7 @@ void ShutdownCore(const std::shared_ptr<CoreContext>& context) noexcept {
             const auto stats = context->logger->Stats();
             if (!stopped || stats.error_count != 0 || stats.dropped != 0) {
                 std::ofstream output(
-                    context->log_directory / L"cabbird-runtime.log", std::ios::app);
+                    context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.log"), std::ios::app);
                 output << "pid=" << GetCurrentProcessId()
                        << " structured_logger=degraded stopped=" << (stopped ? 1 : 0)
                        << " errors=" << stats.error_count
@@ -1164,9 +1178,12 @@ void ShutdownCore(const std::shared_ptr<CoreContext>& context) noexcept {
                 output << '\n';
             }
         } catch (...) {
-            std::ofstream(context->log_directory / L"cabbird-runtime.log", std::ios::app)
-                << "pid=" << GetCurrentProcessId()
-                << " structured_logger=stop_exception\n";
+            try {
+                std::ofstream(context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.log"), std::ios::app)
+                    << "pid=" << GetCurrentProcessId()
+                    << " structured_logger=stop_exception\n";
+            } catch (...) {
+            }
         }
         context->logger.reset();
     }
@@ -1199,7 +1216,7 @@ cabbird::RuntimeStartContext BuildStartContext(const CabbirdStartInfo& start_inf
     if (start_info.runtime_root != nullptr && start_info.runtime_root[0] != L'\0') {
         result.runtime_root = start_info.runtime_root;
     } else if (start_info.bootstrap_module != nullptr) {
-        result.runtime_root = ModuleDirectory(start_info.bootstrap_module) / L"Cabbird";
+        result.runtime_root = ModuleDirectory(start_info.bootstrap_module) / CABBIRD_TEXT(L"Cabbird");
     } else {
         result.runtime_root = ModuleDirectory(g_core_module);
     }
@@ -1226,7 +1243,7 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     context->memory_services = cabbird::CreateCoreMemoryServices();
 
     cabbird::ServiceDescriptor runtime_info;
-    runtime_info.id = "cabbird.runtime.info";
+    runtime_info.id = CABBIRD_TEXT("cabbird.runtime.info");
     runtime_info.lifetime = cabbird::ServiceLifetime::Provided;
     DWORD result = services->Register(std::move(runtime_info));
     if (result != ERROR_SUCCESS) {
@@ -1235,10 +1252,10 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }
 
     cabbird::ServiceDescriptor config;
-    config.id = "cabbird.config";
+    config.id = CABBIRD_TEXT("cabbird.config");
     config.startup = cabbird::ServiceStartup::Blocking;
     config.affinity = cabbird::ServiceAffinity::Lifecycle;
-    config.required_dependencies.push_back({"cabbird.runtime.info", 1});
+    config.required_dependencies.push_back({CABBIRD_TEXT("cabbird.runtime.info"), 1});
     config.start = [context](std::stop_token stop_token) {
         return InitializeCore(context, stop_token);
     };
@@ -1250,7 +1267,7 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }
 
     cabbird::ServiceDescriptor module_memory;
-    module_memory.id = "cabbird.internal.module-memory";
+    module_memory.id = CABBIRD_TEXT("cabbird.internal.module-memory");
     module_memory.lifetime = cabbird::ServiceLifetime::Provided;
     module_memory.affinity = cabbird::ServiceAffinity::Any;
     result = services->Register(std::move(module_memory));
@@ -1263,7 +1280,7 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     cabbird::ServiceDescriptor websocket;
     websocket.id = CABBIRD_WEBSOCKET_SERVICE_V1_ID;
     websocket.affinity = cabbird::ServiceAffinity::Lifecycle;
-    websocket.required_dependencies.push_back({"cabbird.config", 1});
+    websocket.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
     websocket.start = [context](std::stop_token token) {
         return PrepareWebSocketService(context, token);
     };
@@ -1279,7 +1296,7 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     cabbird::ServiceDescriptor web;
     web.id = cabbird::kWebServerServiceId;
     web.affinity = cabbird::ServiceAffinity::Lifecycle;
-    web.required_dependencies.push_back({"cabbird.config", 1});
+    web.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
     web.start = [context](std::stop_token token) { return PrepareWebService(context, token); };
     web.stop = [context] { StopWebService(context); };
     result = services->Register(std::move(web));
@@ -1289,10 +1306,10 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }
 
     cabbird::ServiceDescriptor pattern;
-    pattern.id = "cabbird.internal.pattern";
+    pattern.id = CABBIRD_TEXT("cabbird.internal.pattern");
     pattern.lifetime = cabbird::ServiceLifetime::Provided;
     pattern.affinity = cabbird::ServiceAffinity::Any;
-    pattern.required_dependencies.push_back({"cabbird.internal.module-memory", 1});
+    pattern.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.module-memory"), 1});
     result = services->Register(std::move(pattern));
     if (result != ERROR_SUCCESS) {
         throw std::system_error(
@@ -1301,13 +1318,13 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }
 
     cabbird::ServiceDescriptor pipe;
-    pipe.id = "cabbird.internal.pipe";
+    pipe.id = CABBIRD_TEXT("cabbird.internal.pipe");
     pipe.startup = cabbird::ServiceStartup::Blocking;
     pipe.affinity = cabbird::ServiceAffinity::Worker;
-    pipe.required_dependencies.push_back({"cabbird.config", 1});
-    pipe.required_dependencies.push_back({"cabbird.internal.module-memory", 1});
-    pipe.required_dependencies.push_back({"cabbird.internal.pattern", 1});
-    pipe.required_dependencies.push_back({"cabbird.internal.unity-profile", 1});
+    pipe.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
+    pipe.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.module-memory"), 1});
+    pipe.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.pattern"), 1});
+    pipe.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.unity-profile"), 1});
     const std::weak_ptr<cabbird::ServiceGraph> weak_services = services;
     pipe.start = [context, weak_services](std::stop_token stop_token) {
         return PrepareDiagnosticPipe(context, weak_services, stop_token);
@@ -1321,13 +1338,13 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }
 
     cabbird::ServiceDescriptor profile;
-    profile.id = "cabbird.internal.unity-profile";
+    profile.id = CABBIRD_TEXT("cabbird.internal.unity-profile");
     profile.startup = cabbird::ServiceStartup::Blocking;
     profile.affinity = cabbird::ServiceAffinity::Worker;
-    profile.required_dependencies.push_back({"cabbird.config", 1});
-    profile.required_dependencies.push_back({"cabbird.internal.module-memory", 1});
-    profile.required_dependencies.push_back({"cabbird.internal.pattern", 1});
-    profile.required_dependencies.push_back({"cabbird.repository.coordinator", 1});
+    profile.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
+    profile.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.module-memory"), 1});
+    profile.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.pattern"), 1});
+    profile.required_dependencies.push_back({CABBIRD_TEXT("cabbird.repository.coordinator"), 1});
     profile.start = [context](std::stop_token stop_token) {
         return PrepareUnityProfile(context, stop_token);
     };
@@ -1345,10 +1362,10 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }
 
     cabbird::ServiceDescriptor repository;
-    repository.id = "cabbird.repository.coordinator";
+    repository.id = CABBIRD_TEXT("cabbird.repository.coordinator");
     repository.startup = cabbird::ServiceStartup::Blocking;
     repository.affinity = cabbird::ServiceAffinity::Worker;
-    repository.required_dependencies.push_back({"cabbird.config", 1});
+    repository.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
     repository.start = [context](std::stop_token stop_token) {
         return PrepareRepository(context, stop_token);
     };
@@ -1361,14 +1378,14 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }
 
     cabbird::ServiceDescriptor plugin_host;
-    plugin_host.id = "cabbird.plugin.host";
+    plugin_host.id = CABBIRD_TEXT("cabbird.plugin.host");
     plugin_host.startup = cabbird::ServiceStartup::Blocking;
     plugin_host.affinity = cabbird::ServiceAffinity::Lifecycle;
-    plugin_host.required_dependencies.push_back({"cabbird.config", 1});
+    plugin_host.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
     plugin_host.required_dependencies.push_back({CABBIRD_WEBSOCKET_SERVICE_V1_ID, 1});
     plugin_host.optional_dependencies.push_back({cabbird::kWebServerServiceId, 1});
-    plugin_host.required_dependencies.push_back({"cabbird.internal.unity-profile", 1});
-    plugin_host.required_dependencies.push_back({"cabbird.repository.coordinator", 1});
+    plugin_host.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.unity-profile"), 1});
+    plugin_host.required_dependencies.push_back({CABBIRD_TEXT("cabbird.repository.coordinator"), 1});
     plugin_host.start = [context](std::stop_token stop_token) {
         return PreparePluginHost(context, stop_token);
     };
@@ -1402,19 +1419,19 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
                 "register production boundary service");
         }
     };
-    register_provided("cabbird.dispatchers.lifecycle", cabbird::ServiceAffinity::Lifecycle);
-    register_provided("cabbird.dispatchers.worker", cabbird::ServiceAffinity::Worker);
-    register_provided("cabbird.dispatchers.game", cabbird::ServiceAffinity::Game);
-    register_provided("cabbird.dispatchers.render", cabbird::ServiceAffinity::Render);
+    register_provided(CABBIRD_TEXT("cabbird.dispatchers.lifecycle"), cabbird::ServiceAffinity::Lifecycle);
+    register_provided(CABBIRD_TEXT("cabbird.dispatchers.worker"), cabbird::ServiceAffinity::Worker);
+    register_provided(CABBIRD_TEXT("cabbird.dispatchers.game"), cabbird::ServiceAffinity::Game);
+    register_provided(CABBIRD_TEXT("cabbird.dispatchers.render"), cabbird::ServiceAffinity::Render);
     register_provided(
-        "cabbird.platform.host", cabbird::ServiceAffinity::Render,
-        {{"cabbird.plugin.host", 1}});
+        CABBIRD_TEXT("cabbird.platform.host"), cabbird::ServiceAffinity::Render,
+        {{CABBIRD_TEXT("cabbird.plugin.host"), 1}});
     register_provided(
-        "cabbird.platform.input", cabbird::ServiceAffinity::Render,
-        {{"cabbird.platform.host", 1}});
+        CABBIRD_TEXT("cabbird.platform.input"), cabbird::ServiceAffinity::Render,
+        {{CABBIRD_TEXT("cabbird.platform.host"), 1}});
     register_provided(
-        "cabbird.platform.ui", cabbird::ServiceAffinity::Render,
-        {{"cabbird.platform.host", 1}});
+        CABBIRD_TEXT("cabbird.platform.ui"), cabbird::ServiceAffinity::Render,
+        {{CABBIRD_TEXT("cabbird.platform.host"), 1}});
     options.services = std::move(services);
     options.stop_plugins = [context](std::chrono::milliseconds timeout) {
         return StopPluginHost(context, timeout);

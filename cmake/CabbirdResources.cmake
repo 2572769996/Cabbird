@@ -157,6 +157,12 @@ set(CABBIRD_PLATFORM_UI_RESOURCES_RC "${CABBIRD_GENERATED_DIR}/platform_ui_resou
 configure_file("${CMAKE_SOURCE_DIR}/cmake/platform_ui_resources.rc.in"
     "${CABBIRD_PLATFORM_UI_RESOURCES_RC}" @ONLY)
 
+file(READ "${CMAKE_SOURCE_DIR}/logo-header.png" cabbird_platform_logo_hex HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," cabbird_platform_logo_bytes
+    "${cabbird_platform_logo_hex}")
+file(WRITE "${CABBIRD_GENERATED_DIR}/platform_logo_embedded.hpp"
+    "#pragma once\n\n#include <cstddef>\n#include <cstdint>\n\nnamespace cabbird::embedded {\n\ninline constexpr std::uint8_t kPlatformLogoBytes[]{\n${cabbird_platform_logo_bytes}};\n\ninline constexpr std::size_t kPlatformLogoSize = sizeof(kPlatformLogoBytes);\n\n}  // namespace cabbird::embedded\n")
+
 set(CABBIRD_SOURCE_COMMIT "")
 set(CABBIRD_SOURCE_DIRTY true)
 find_package(Git QUIET)

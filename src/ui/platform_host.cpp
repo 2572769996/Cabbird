@@ -1,3 +1,6 @@
+#include "platform_logo_embedded.hpp"
+
+#include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/unitymem_compat.hpp"
 #include "cabbird/platform_host.hpp"
 #include "cabbird/platform_notice.hpp"
@@ -614,7 +617,7 @@ enum class ShellGlyph : std::size_t {
 constexpr std::string_view kPlatformUiWindowOwner = "cabbird.host.platform-ui";
 constexpr std::string_view kPlatformUiWindowId = "management-shell";
 constexpr std::uint64_t kPlatformUiWindowGeneration = 1;
-constexpr int kPlatformLogoResourceId = 101;
+const std::string kCabbirdHubPaletteLabel{CABBIRD_TEXT("CabbirdHub")};
 constexpr float kPlatformHeaderHeight = 52.0f;
 constexpr float kPlatformHeaderLogoSize = 30.0f;
 constexpr float kPlatformHeaderActionColumnWidth = 110.0f;
@@ -662,7 +665,7 @@ struct ContactInformation final {
 void LoadStandaloneImGuiSettings(const std::filesystem::path& root) noexcept {
     ImGui::GetIO().IniFilename = nullptr;
     try {
-        std::ifstream input(root / L"cabbird-imgui.ini", std::ios::binary);
+        std::ifstream input(root / CABBIRD_TEXT(L"cabbird-imgui.ini"), std::ios::binary);
         const std::string settings{std::istreambuf_iterator<char>(input), {}};
         if (!settings.empty()) ImGui::LoadIniSettingsFromMemory(settings.data(), settings.size());
     } catch (...) { }
@@ -675,7 +678,7 @@ void SaveStandaloneImGuiSettings(const std::filesystem::path& root) noexcept {
     try {
         std::size_t size{};
         const char* const settings = ImGui::SaveIniSettingsToMemory(&size);
-        std::ofstream output(root / L"cabbird-imgui.ini", std::ios::binary | std::ios::trunc);
+        std::ofstream output(root / CABBIRD_TEXT(L"cabbird-imgui.ini"), std::ios::binary | std::ios::trunc);
         output.write(settings, static_cast<std::streamsize>(size));
     } catch (...) { }
 }
@@ -757,21 +760,10 @@ bool ImportThemeImage(const std::filesystem::path& root, const std::filesystem::
     return true;
 }
 
-[[nodiscard]] std::vector<std::uint8_t> LoadEmbeddedLogoBytes() noexcept {
-    try {
-        const auto module = reinterpret_cast<HMODULE>(&__ImageBase);
-        const HRSRC resource = FindResourceW(
-            module, MAKEINTRESOURCEW(kPlatformLogoResourceId), RT_RCDATA);
-        if (resource == nullptr) return {};
-        const HGLOBAL loaded = LoadResource(module, resource);
-        const DWORD size = SizeofResource(module, resource);
-        const void* const bytes = loaded == nullptr ? nullptr : LockResource(loaded);
-        if (bytes == nullptr || size == 0) return {};
-        const auto* const first = static_cast<const std::uint8_t*>(bytes);
-        return {first, first + size};
-    } catch (...) {
-        return {};
-    }
+[[nodiscard]] std::vector<std::uint8_t> LoadEmbeddedLogoBytes() {
+    return {
+        embedded::kPlatformLogoBytes,
+        embedded::kPlatformLogoBytes + embedded::kPlatformLogoSize};
 }
 
 [[nodiscard]] bool StartsWith(
@@ -849,7 +841,7 @@ bool ImportThemeImage(const std::filesystem::path& root, const std::filesystem::
 cabbird::UiWindowRequest PlatformUiWindowRequest() {
     cabbird::UiWindowRequest request;
     request.id = std::string(kPlatformUiWindowId);
-    request.title = "Cabbird Plugin Platform";
+    request.title = CABBIRD_TEXT("Cabbird Plugin Platform");
     request.persist_settings = true;
     request.initial_width = kPlatformInitialShellWidth;
     request.initial_height = kPlatformInitialShellHeight;
@@ -5513,7 +5505,7 @@ private:
             return Text(cabbird::MessageId::SettingsPaletteEmber);
         case cabbird::CabbirdUiPalette::Paper:
             return Text(cabbird::MessageId::SettingsPalettePaper);
-        case cabbird::CabbirdUiPalette::CabbirdHub: return "CabbirdHub";
+        case cabbird::CabbirdUiPalette::CabbirdHub: return kCabbirdHubPaletteLabel.c_str();
         case cabbird::CabbirdUiPalette::Custom:
             return Text(cabbird::MessageId::SettingsPaletteCustom);
         }
@@ -5824,7 +5816,7 @@ private:
                 }, Text(cabbird::MessageId::SettingsRestartRequired));
             row("interface.palette", Text(cabbird::MessageId::SettingsPalette),
                 Text(cabbird::MessageId::SettingsPaletteHint),
-                "palette theme color naiwa moss aurora ember paper cabbirdhub custom", [&] {
+                CABBIRD_TEXT("palette theme color naiwa moss aurora ember paper cabbirdhub custom").c_str(), [&] {
                     if (cabbird::glass::BeginCombo("##value", PaletteLabel(values.interface_palette))) {
                         constexpr std::array<cabbird::CabbirdUiPalette, 7> options{
                             cabbird::CabbirdUiPalette::Naiwa,
@@ -8571,7 +8563,7 @@ void RunPlatform(
             const bool tick_drained = adapter->ClearTickCallback(std::chrono::seconds(5));
             tick_callback_installed = false;
             if (!tick_drained) {
-                std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+                std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
                     << "standalone tick shutdown deadline exceeded; "
                        "retaining host generation\n";
                 if (ui_initialized) {
@@ -8699,10 +8691,10 @@ void RunPlatform(
     const DWORD extended_style = host.attached ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW;
     const DWORD window_style = host.attached ? WS_POPUP : WS_OVERLAPPEDWINDOW;
     host.window = CreateWindowExW(
-        extended_style, window_class.lpszClassName, L"Cabbird Plugin Platform", window_style,
+        extended_style, window_class.lpszClassName, CABBIRD_TEXT(L"Cabbird Plugin Platform").c_str(), window_style,
         120, 100, 1080, 720, host.attached ? host.target : nullptr, nullptr, instance, nullptr);
     if (host.window == nullptr || !CreateDevice(host)) {
-        std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+        std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
             << "platform window/device creation failed: " << GetLastError() << '\n';
         return;
     }
@@ -8733,7 +8725,7 @@ void RunPlatform(
     host.alpha_composited = host.attached && EnableHostWindowTransparency(host.window);
     const bool alpha_composited = host.alpha_composited;
     {
-        std::ofstream log(root / L"cabbird-platform.log", std::ios::app);
+        std::ofstream log(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app);
         log << "pid=" << GetCurrentProcessId() << " window=" << host.window
             << " attached=" << (host.attached ? 1 : 0) << " target=" << host.target
             << " alphaComposited=" << (alpha_composited ? 1 : 0)
@@ -8951,7 +8943,7 @@ void RunPlatform(
 
     plugins.ResetInput(InputResetReason::Explicit);
     if (FAILED(present_error)) {
-        std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+        std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
             << "standalone presentation failed; stopping UI: "
             << static_cast<unsigned long>(present_error) << '\n';
     }
@@ -8962,7 +8954,7 @@ void RunPlatform(
         const bool tick_drained = adapter->ClearTickCallback(std::chrono::seconds(5));
         tick_callback_installed = false;
         if (!tick_drained) {
-            std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+            std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
                 << "standalone tick shutdown deadline exceeded; retaining host generation\n";
             if (ui_initialized) {
                 try { static_cast<void>(QuarantinePlatformUi(std::chrono::milliseconds(100))); }
@@ -8981,13 +8973,13 @@ void RunPlatform(
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (!ui_shutdown) {
-        std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+        std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
             << "standalone UI shutdown deadline exceeded; continuing host cleanup\n";
         // Quarantine never proves that callbacks have drained. Do not destroy
         // the ImGui context from this worker regardless of whether the bounded
         // handoff succeeds or another transition still owns the active UI.
         static_cast<void>(QuarantinePlatformUi(std::chrono::milliseconds(100)));
-        std::ofstream(root / L"cabbird-platform.log", std::ios::app)
+        std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
             << "standalone UI quarantine recorded; retaining graphics generation\n";
         retain_generation();
         return;

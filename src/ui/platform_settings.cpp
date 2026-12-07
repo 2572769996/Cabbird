@@ -1,3 +1,4 @@
+#include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/unitymem_compat.hpp"
 #include "cabbird/platform_settings.hpp"
 
@@ -20,7 +21,7 @@ namespace cabbird {
 namespace {
 
 constexpr std::wstring_view kSettingsPath = L"config/platform-settings.json";
-constexpr std::wstring_view kAnalyzerConfigPath = L"cabbird.ini";
+[[nodiscard]] std::wstring AnalyzerConfigPath() { return CABBIRD_TEXT(L"cabbird.ini"); }
 constexpr std::size_t kMaximumSettingsBytes = 64U * 1024U;
 constexpr int kSettingsSchemaVersion = 2;
 constexpr std::uint32_t kLegacyInterfaceScaleMinimumPercent = 75;
@@ -274,10 +275,10 @@ public:
         std::scoped_lock lock(mutex_);
         snapshot_ = {};
         const LanguagePreference configured_language = ReadLanguagePreference(
-            runtime_root_ / kAnalyzerConfigPath);
+            runtime_root_ / AnalyzerConfigPath());
         snapshot_.values.interface_language = configured_language;
-        const auto configured_toggle = ReadMenuKey(runtime_root_ / kAnalyzerConfigPath, L"ToggleKey");
-        const auto configured_hide_all = ReadMenuKey(runtime_root_ / kAnalyzerConfigPath, L"HideAllKey");
+        const auto configured_toggle = ReadMenuKey(runtime_root_ / AnalyzerConfigPath(), L"ToggleKey");
+        const auto configured_hide_all = ReadMenuKey(runtime_root_ / AnalyzerConfigPath(), L"HideAllKey");
         if (configured_hide_all) snapshot_.values.input_hide_all_toggle = *configured_hide_all;
         if (configured_toggle) snapshot_.values.input_menu_toggle = *configured_toggle;
         snapshot_.revision = 1;
@@ -440,7 +441,7 @@ public:
             request.values.input_menu_toggle != snapshot_.values.input_menu_toggle;
         const bool hide_all_changed =
             request.values.input_hide_all_toggle != snapshot_.values.input_hide_all_toggle;
-        const std::filesystem::path config_path = runtime_root_ / kAnalyzerConfigPath;
+        const std::filesystem::path config_path = runtime_root_ / AnalyzerConfigPath();
         if (language_changed &&
             !WriteLanguagePreference(config_path, request.values.interface_language)) {
             result.code = PlatformSettingsApplyCode::IoFailure;

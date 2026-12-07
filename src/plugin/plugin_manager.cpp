@@ -1,3 +1,4 @@
+#include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/plugin_manager.hpp"
 
 #include "cabbird/json.hpp"
@@ -532,7 +533,7 @@ std::string NamespacedPluginWindowTitle(
     const std::string_view local_id = marker == std::string_view::npos
         ? raw : raw.substr(marker + 3U);
     std::string result(visible);
-    result += "###cabbird-plugin:";
+    result += CABBIRD_TEXT("###cabbird-plugin:");
     AppendHexIdentifier(result, context.plugin_id);
     result.push_back(':');
     AppendHexIdentifier(result, local_id);
@@ -1923,7 +1924,7 @@ CabbirdStatusV1 CABBIRD_CALL SubscribeOverlayV1(
         registration->active.store(true, std::memory_order_release);
         registration->ledger_token = context->scope->Register(
             cabbird::PluginResourceKind::Subscription,
-            "cabbird.unity.overlay.draw",
+            CABBIRD_TEXT("cabbird.unity.overlay.draw"),
             [registration] { RevokeOverlayRegistration(registration); });
         if (registration->ledger_token == 0) {
             RevokeOverlayRegistration(registration);
@@ -2461,7 +2462,7 @@ CabbirdStatusV1 CABBIRD_CALL PlayerMotionAcquireV1(void* user,
             ~Adoption() { if (token && !complete) static_cast<void>(scope->Release(token)); }
         } adoption{context->scope};
         const auto resource = context->scope->Register(cabbird::PluginResourceKind::PlayerMotion,
-            "cabbird.unity.player-motion.request", [context, token] { RevokePlayerMotion(context, *token); });
+            CABBIRD_TEXT("cabbird.unity.player-motion.request"), [context, token] { RevokePlayerMotion(context, *token); });
         if (!resource) {
             return StatusV1(CABBIRD_STATUS_V1_UNAVAILABLE, "plugin scope is stopping");
         }
@@ -3753,7 +3754,7 @@ CabbirdStatusV1 RegisterJsonNode(
     auto token = std::make_shared<std::uint64_t>(0);
     const std::uint64_t resource =
         context.scope->Register(
-            cabbird::PluginResourceKind::Json, "cabbird.json.value",
+            cabbird::PluginResourceKind::Json, CABBIRD_TEXT("cabbird.json.value"),
             [&context, token] { EraseJsonNode(&context, *token); });
     if (resource == 0) {
         return StatusV1(CABBIRD_STATUS_V1_UNAVAILABLE, "plugin scope is stopping");

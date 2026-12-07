@@ -1,4 +1,5 @@
 #include "cabbird/launcher/configuration.hpp"
+#include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/launcher/release_update.hpp"
 #include "cabbird/cabbird_ui_theme.hpp"
 #include "cabbird/i18n.hpp"
@@ -545,7 +546,7 @@ std::filesystem::path LauncherConfigurationPath(
     try {
         return payload_root.empty()
             ? std::filesystem::path{}
-            : payload_root.lexically_normal() / L"CabbirdLauncher.json";
+            : payload_root.lexically_normal() / CABBIRD_TEXT(L"CabbirdLauncher.json");
     } catch (...) {
         return {};
     }
@@ -608,6 +609,7 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
             throw std::invalid_argument("unsupported launcher configuration shape");
         }
         result.configuration.skip_official_launcher = document.value("skipOfficialLauncher", true);
+        result.configuration.close_after_attach = document.value("closeAfterAttach", true);
         if (const auto language = document.find("language");
             language != document.end() && language->is_string()) {
             const auto& value = language->get_ref<const std::string&>();
@@ -691,6 +693,7 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
         const nlohmann::json document{
             {"schemaVersion", kConfigurationSchemaVersion},
             {"skipOfficialLauncher", configuration.skip_official_launcher},
+            {"closeAfterAttach", configuration.close_after_attach},
             {"theme", ValidLauncherTheme(configuration.theme)},
             {"language", configuration.language.empty() ? std::string{} : std::string(
                 LanguagePreferenceName(ParseLanguagePreference(configuration.language).preference))},
