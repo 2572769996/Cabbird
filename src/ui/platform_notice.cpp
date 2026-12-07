@@ -1,4 +1,5 @@
 #include "cabbird/platform_notice.hpp"
+#include "cabbird/embedded_notice_payload.hpp"
 
 #include <Windows.h>
 #include <winhttp.h>
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <utility>
 
@@ -401,6 +403,30 @@ std::optional<NoticeDocument> LoadNoticeDocument(
         return localized;
     }
     return LoadNoticeMarkdown(NoticeDocumentPath(root, document, "en-US"), version);
+}
+
+std::optional<NoticeDocument> LoadEmbeddedNoticeDocument(
+    const std::string_view locale_name, const std::uint32_t version) {
+    const std::span<const std::uint8_t> encoded = locale_name == "zh-CN"
+        ? std::span<const std::uint8_t>(detail::kEmbeddedBlobB)
+        : std::span<const std::uint8_t>(detail::kEmbeddedBlobA);
+    if (encoded.empty() || encoded.size() > kNoticeDocumentMaximumBytes) {
+        return std::nullopt;
+    }
+    std::string decoded(encoded.size(), '\0');
+    for (std::size_t index = 0; index < encoded.size(); ++index) {
+        const std::uint64_t t =
+            (static_cast<std::uint64_t>(index) + 1ULL) * 1103515245ULL + 12345ULL;
+        const std::uint8_t mask = static_cast<std::uint8_t>(
+            ((t >> 16U) ^ (t >> 8U) ^ (index * 37U + 91U)) & 0xFFU);
+        const std::uint8_t unshifted = static_cast<std::uint8_t>(
+            encoded[index] - static_cast<std::uint8_t>(index & 31U));
+        decoded[index] = static_cast<char>(unshifted ^ mask);
+    }
+    NoticeDocument parsed = ParseNoticeMarkdown(decoded, version);
+    std::fill(decoded.begin(), decoded.end(), '\0');
+    if (parsed.blocks.empty()) return std::nullopt;
+    return parsed;
 }
 
 }  // namespace cabbird

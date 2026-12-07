@@ -72,6 +72,7 @@ Game=ap
 启动器的 `设置 → 主窗口快捷键` 改的就是 `[Platform] ToggleKey`，写回的是
 `RuntimeSettingsRoot()` 指向的那份 `cabbird.ini`（优先 `<游戏目录>\Cabbird\cabbird.ini`）。
 `Delete` 是隐藏或恢复全部 UI 的独立快捷键；主窗口快捷键只控制主面板。
+每次启动的使用须知必须重新同意，确认前这两个快捷键都不能隐藏它；配置文件不能跳过须知。
 
 ## 2. `cabbird_overlay.ini`
 

@@ -878,9 +878,8 @@ public:
                 cabbird::ParseHostCatalog(cabbird::Locale::EnUs).translator;
         }
         cabbird::SetHostUiDeveloperMode(false);
-        // Read once, off the render thread.
-        if (auto document = cabbird::LoadNoticeDocument(diagnostics_.runtime_root,
-                cabbird::kFirstRunNoticeDocument,
+        // Decode the compiled-in startup notice once, off the render thread.
+        if (auto document = cabbird::LoadEmbeddedNoticeDocument(
                 cabbird::LocaleName(diagnostics_.translator->locale()),
                 cabbird::kPlatformNoticeVersion)) {
             notice_document_ = std::make_shared<const cabbird::NoticeDocument>(
@@ -1169,16 +1168,13 @@ public:
         // Set before the early returns: it must answer while the shell is closed.
         const bool notice_pending = NoticeGateClosed();
         cabbird::SetHostUiPluginDrawSuppressed(notice_pending);
-        // First sight of an unanswered notice: open the shell and take the mouse
-        // the way an expanded menu does, so the card is clickable without pressing
-        // the toggle key first. The key still hides and restores it.
+        // Every session must accept the notice before the shell can be hidden.
         if (notice_pending && !notice_revealed_) {
             notice_revealed_ = true;
             static_cast<void>(plugins_.UiResources().OpenWindow(
                 management_window_scope_, management_window_));
             cabbird::SetHostUiMenusCollapsed(false);
         }
-        const bool notice_visible = notice_pending && !cabbird::HostUiMenusCollapsed();
 
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
@@ -1287,7 +1283,7 @@ public:
         const std::string title = window->title + "###" + window->stable_id;
         // Keep the native host title bar only. The shell owns its outer border,
         // its 4px layout grid, and every internal fixed-height band.
-        const float interface_alpha = settings_draft_
+        const float interface_alpha = !notice_pending && settings_draft_
             ? static_cast<float>(settings_draft_->interface_opacity_percent) / 100.0f
             : 1.0f;
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, interface_alpha);
@@ -1339,7 +1335,7 @@ public:
         }
         // The notice owns a modal window; it must still be submitted when the
         // shell's placeholder is clipped or skips its contents.
-        DrawFirstRunNoticePopup(notice_visible);
+        DrawFirstRunNoticePopup(notice_pending);
         if (!notice_pending && !shell_collapsed && !ManagementShellCollapsed()) {
             float width{};
             float height{};
@@ -1678,11 +1674,6 @@ private:
     struct RepositoryChannelRow {
         std::array<char, 1024> url{};
         bool enabled{true};
-    };
-
-    struct NoticeAcceptMailbox final {
-        std::mutex mutex;
-        std::optional<bool> result;
     };
 
     struct SettingsApplyMailbox final {
@@ -2253,6 +2244,11 @@ private:
                 model_.State().route == Route::Plugins) {
                 model_.State().route = RouteFromKey(published.last_route);
             }
+        }
+        if (!notice_scrolled_to_bottom_ && published.ready &&
+            published.values.interface_notice_scrolled_version >=
+                cabbird::kPlatformNoticeVersion) {
+            notice_scrolled_to_bottom_ = true;
         }
     }
 
@@ -6215,21 +6211,22 @@ private:
     static constexpr ImVec4 kNoticeCautionMark{0.949f, 0.718f, 0.020f, 1.0f};
     static constexpr ImVec4 kNoticeLinkInk{0.078f, 0.404f, 0.784f, 1.0f};
     static constexpr ImVec4 kNoticeDangerInk{0.702f, 0.149f, 0.118f, 1.0f};
+    static constexpr ImVec4 kNoticeDangerMark{0.859f, 0.216f, 0.180f, 1.0f};
 
     [[nodiscard]] bool NoticeGateClosed() const {
-        if (notice_accepted_) return false;
-        const cabbird::PlatformSettingsSnapshot published = diagnostics_.settings_snapshot
-            ? diagnostics_.settings_snapshot() : settings_snapshot_;
-        return published.ready &&
-            published.values.interface_notice_accepted_version <
-                cabbird::kPlatformNoticeVersion;
+        return !notice_accepted_;
     }
 
     void AcceptNotice() {
         notice_accepted_ = true;
-        notice_accept_pending_ = cabbird::kPlatformNoticeVersion;
-        status_ = Text(cabbird::MessageId::NoticeWelcome);
-        status_failure_ = false;
+        cabbird::SetHostUiPluginDrawSuppressed(false);
+        if (diagnostics_.settings_record_notice_scroll &&
+            (!settings_snapshot_.ready ||
+             settings_snapshot_.values.interface_notice_scrolled_version <
+                 cabbird::kPlatformNoticeVersion)) {
+            // Draw() already holds operation_mutex_.
+            notice_scroll_version_to_record_ = cabbird::kPlatformNoticeVersion;
+        }
     }
 
     void DrawNoticeEmphasis(const char* text, const char* text_end) const {
@@ -6351,13 +6348,17 @@ private:
                 continue;
             }
             // Alert lines are indented and carry a rule, so consecutive blocks
-            // read as one callout. A caution or warning is the one thing on the
-            // card that must be impossible to skim past, so it is set in gold and
-            // marked with the bright yellow rule; the informational alerts keep
-            // the body ink and only mark themselves with a muted rule.
-            const bool severe = block.alert == cabbird::NoticeAlert::Caution ||
-                block.alert == cabbird::NoticeAlert::Warning;
-            const ImVec4 alert_ink = severe ? kNoticeCautionInk : kNoticeInk;
+            // read as one callout. Caution alerts are rendered in red, Warning
+            // alerts stay amber/gold, and informational alerts keep body ink
+            // with a muted rule.
+            const bool is_caution = block.alert == cabbird::NoticeAlert::Caution;
+            const bool is_warning = block.alert == cabbird::NoticeAlert::Warning;
+            const ImVec4 alert_ink = is_caution
+                ? kNoticeDangerInk
+                : (is_warning ? kNoticeCautionInk : kNoticeInk);
+            const ImVec4 alert_mark = is_caution
+                ? kNoticeDangerMark
+                : (is_warning ? kNoticeCautionMark : kNoticeMutedInk);
             const float indent = Scaled(14.0f);
             const ImVec2 start = ImGui::GetCursorScreenPos();
             ImGui::PushStyleColor(ImGuiCol_Text, alert_ink);
@@ -6369,9 +6370,47 @@ private:
             ImGui::GetWindowDrawList()->AddRectFilled(
                 ImVec2(start.x, start.y - Scaled(2.0f)),
                 ImVec2(start.x + Scaled(3.0f), end.y - Scaled(4.0f)),
-                ImGui::GetColorU32(severe ? kNoticeCautionMark : kNoticeMutedInk),
+                ImGui::GetColorU32(alert_mark),
                 Scaled(1.5f));
         }
+    }
+
+    enum class NoticeQuizChoice : std::uint8_t {
+        FreeOpenSource = 0,
+        XianyuPurchase = 1,
+        PaidLicenseKey = 2,
+    };
+
+    static constexpr std::array<NoticeQuizChoice, 3> kNoticeQuizChoices{
+        NoticeQuizChoice::XianyuPurchase,
+        NoticeQuizChoice::PaidLicenseKey,
+        NoticeQuizChoice::FreeOpenSource,
+    };
+
+    [[nodiscard]] static cabbird::MessageId NoticeQuizChoiceMessage(
+        const NoticeQuizChoice choice) noexcept {
+        switch (choice) {
+        case NoticeQuizChoice::FreeOpenSource:
+            return cabbird::MessageId::NoticeQuizOptionFree;
+        case NoticeQuizChoice::XianyuPurchase:
+            return cabbird::MessageId::NoticeQuizOptionXianyu;
+        case NoticeQuizChoice::PaidLicenseKey:
+            return cabbird::MessageId::NoticeQuizOptionPaidKey;
+        }
+        return cabbird::MessageId::NoticeQuizOptionFree;
+    }
+
+    [[nodiscard]] static std::string_view NoticeQuizChoiceId(
+        const NoticeQuizChoice choice) noexcept {
+        switch (choice) {
+        case NoticeQuizChoice::FreeOpenSource:
+            return "first-run-notice-choice-free";
+        case NoticeQuizChoice::XianyuPurchase:
+            return "first-run-notice-choice-xianyu";
+        case NoticeQuizChoice::PaidLicenseKey:
+            return "first-run-notice-choice-paid";
+        }
+        return "first-run-notice-choice-free";
     }
 
     void DrawFirstRunNoticePopup(const bool pending) {
@@ -6431,18 +6470,58 @@ private:
         ImGui::PushStyleColor(ImGuiCol_Text, kNoticeInk);
         ImFont* const footer_font = FontForScale(PlatformUiScale() * 1.12f);
         const bool footer_pushed = footer_font != nullptr;
+        const float avail_width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        const ImVec2 item_spacing = ImGui::GetStyle().ItemSpacing;
+        const float frame_padding = ImGui::GetStyle().FramePadding.x * 2.0f;
+        const float choice_gap = Scaled(10.0f);
+        const std::string_view prompt_text = Text(cabbird::MessageId::NoticeQuizPrompt);
+        const bool wrong_selected = notice_selected_choice_.has_value() &&
+            *notice_selected_choice_ != NoticeQuizChoice::FreeOpenSource;
+        const std::string_view wrong_hint_text = wrong_selected
+            ? Text(cabbird::MessageId::NoticeQuizWrongHint)
+            : std::string_view{};
         if (footer_pushed) ImGui::PushFont(footer_font);
         const float button_height = std::max(Scaled(40.0f), ImGui::GetFrameHeight());
-        const float agree_height = std::max(ImGui::GetFrameHeight(), cabbird::glass::SwitchSize().y);
+        const float choice_height = std::max(Scaled(36.0f), ImGui::GetFrameHeight());
+        const float three_col_width = (avail_width - choice_gap * 2.0f) / 3.0f;
+        float max_choice_width = 0.0f;
+        for (const NoticeQuizChoice choice : kNoticeQuizChoices) {
+            const std::string_view text = Text(NoticeQuizChoiceMessage(choice));
+            max_choice_width = std::max(max_choice_width,
+                ImGui::CalcTextSize(text.data(), text.data() + text.size()).x +
+                    frame_padding + Scaled(12.0f));
+        }
+        const bool stack_choices = three_col_width < max_choice_width;
+        const float choices_height = stack_choices
+            ? choice_height * 3.0f + item_spacing.y * 2.0f
+            : choice_height;
+        const float prompt_height = ImGui::CalcTextSize(
+            prompt_text.data(), prompt_text.data() + prompt_text.size(),
+            false, avail_width).y;
+        const float wrong_hint_height = wrong_selected
+            ? ImGui::CalcTextSize(
+                  wrong_hint_text.data(), wrong_hint_text.data() + wrong_hint_text.size(),
+                  false, avail_width).y + item_spacing.y
+            : 0.0f;
         if (footer_pushed) ImGui::PopFont();
         // Reserve the actual footer rows and leave ten logical pixels below the buttons.
-        const float footer_height = agree_height + button_height +
-            ImGui::GetStyle().ItemSpacing.y * 3.0f + Scaled(10.0f) - ImGui::GetStyle().WindowPadding.y;
+        const float footer_height = 1.0f + prompt_height + choices_height + wrong_hint_height +
+            button_height + item_spacing.y * 4.0f + Scaled(10.0f) -
+            ImGui::GetStyle().WindowPadding.y;
         const float body_height = std::max(
             1.0f, ImGui::GetContentRegionAvail().y - footer_height);
         ImGui::BeginChild("FirstRunNoticeBody", ImVec2(0.0f, body_height), false);
         if (notice_document_ != nullptr) {
             DrawNoticeDocument(*notice_document_);
+            if (notice_body_layout_ready_) {
+                const float scroll_max_y = ImGui::GetScrollMaxY();
+                if (scroll_max_y <= 1.0f ||
+                    ImGui::GetScrollY() >= scroll_max_y - Scaled(8.0f)) {
+                    notice_scrolled_to_bottom_ = true;
+                }
+            } else {
+                notice_body_layout_ready_ = true;
+            }
         } else {
             // Missing document: show the expected path, keep the gate closed.
             ImGui::TextColored(kNoticeDangerInk, "!  %s",
@@ -6456,35 +6535,21 @@ private:
         ImGui::Separator();
         ImGui::PopStyleColor();
         if (footer_pushed) ImGui::PushFont(footer_font);
-        const std::string agree = StableLabel(
-            cabbird::MessageId::NoticeAgree, "first-run-notice-agree");
-        cabbird::glass::Switch(agree.c_str(), &notice_agreed_);
-        const std::string exit_label =
-            StableLabel(cabbird::MessageId::NoticeExit, "first-run-notice-exit");
-        const std::string confirm_label =
-            StableLabel(cabbird::MessageId::NoticeConfirm, "first-run-notice-confirm");
-        const float frame_padding = ImGui::GetStyle().FramePadding.x * 2.0f;
-        const float spacing = Scaled(20.0f);
-        const float button_width = std::min(std::max({Scaled(160.0f),
-            ImGui::CalcTextSize(exit_label.c_str(), nullptr, true).x + frame_padding,
-            ImGui::CalcTextSize(confirm_label.c_str(), nullptr, true).x + frame_padding}),
-            std::max(1.0f, (ImGui::GetContentRegionAvail().x - spacing) * 0.5f));
-        const ImVec2 button_size(button_width, button_height);
-        const float footer_width = button_width * 2.0f + spacing;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-            std::max(0.0f, (ImGui::GetContentRegionAvail().x - footer_width) * 0.5f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(button_size));
-        const auto notice_button = [&](const std::string& label, const bool primary) {
-            const auto& theme = cabbird::CabbirdUiTheme();
-            ImGui::PushStyleColor(ImGuiCol_Button,
-                primary ? AccentColor() : ImVec4(0.0f, 0.0f, 0.0f, 0.07f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                primary ? AccentColor() : ImVec4(0.0f, 0.0f, 0.0f, 0.12f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive,
-                primary ? ThemeColor(theme.accent_active) : ImVec4(0.0f, 0.0f, 0.0f, 0.18f));
+        const auto draw_pill_button = [&](const std::string& label, const ImVec2 size,
+                                          const ImVec4& bg, const ImVec4& bg_hover,
+                                          const ImVec4& bg_active, const ImVec4& border,
+                                          const ImVec4& text_color, const bool draw_border) {
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(size));
+            ImGui::PushStyleVar(
+                ImGuiStyleVar_FrameBorderSize, draw_border ? Scaled(1.0f) : 0.0f);
+            ImGui::PushStyleColor(ImGuiCol_Button, bg);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, bg_hover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, bg_active);
+            ImGui::PushStyleColor(ImGuiCol_Border, border);
             ImGui::PushStyleColor(ImGuiCol_Text, kClear);
-            const bool pressed = ImGui::Button(label.c_str(), button_size);
-            ImGui::PopStyleColor(4);
+            const bool pressed = ImGui::Button(label.c_str(), size);
+            ImGui::PopStyleColor(5);
+            ImGui::PopStyleVar(2);
             // Centre the visible glyphs rather than the font's ascent/descent box.
             ImFont* const font = ImGui::GetFont();
             const float font_size = ImGui::GetFontSize();
@@ -6504,28 +6569,84 @@ private:
                 }
                 advance += glyph->AdvanceX * font_scale;
             }
-            const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddText(font, font_size,
-                ImVec2((min.x + max.x - ink_min.x - ink_max.x) * 0.5f,
-                    (min.y + max.y - ink_min.y - ink_max.y) * 0.5f),
-                ImGui::GetColorU32(primary ? ThemeColor(theme.inverse_text) : kNoticeInk),
-                label.c_str(), text_end);
+            if (ink_min.x <= ink_max.x) {
+                const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+                ImGui::GetWindowDrawList()->AddText(font, font_size,
+                    ImVec2((min.x + max.x - ink_min.x - ink_max.x) * 0.5f,
+                        (min.y + max.y - ink_min.y - ink_max.y) * 0.5f),
+                    ImGui::GetColorU32(text_color),
+                    label.c_str(), text_end);
+            }
             return pressed;
         };
-        if (notice_button(exit_label, false)) {
-            notice_agreed_ = false;
-            ImGui::CloseCurrentPopup();
-            if (plugins_.UiResources().CloseWindow(management_window_scope_, management_window_))
-                cabbird::SetHostUiMenusCollapsed(true);
+        const auto& theme = cabbird::CabbirdUiTheme();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(prompt_text.data(), prompt_text.data() + prompt_text.size());
+        ImGui::PopTextWrapPos();
+        const float choice_width = stack_choices ? avail_width : three_col_width;
+        const ImVec2 choice_size(choice_width, choice_height);
+        for (std::size_t index = 0; index < kNoticeQuizChoices.size(); ++index) {
+            if (!stack_choices && index > 0) ImGui::SameLine(0.0f, choice_gap);
+            const NoticeQuizChoice choice = kNoticeQuizChoices[index];
+            const bool selected = notice_selected_choice_ == choice;
+            const bool correct = choice == NoticeQuizChoice::FreeOpenSource;
+            const std::string label = StableLabel(
+                NoticeQuizChoiceMessage(choice), NoticeQuizChoiceId(choice));
+            ImVec4 bg{0.0f, 0.0f, 0.0f, 0.055f};
+            ImVec4 bg_hover{0.0f, 0.0f, 0.0f, 0.105f};
+            ImVec4 bg_active{0.0f, 0.0f, 0.0f, 0.155f};
+            ImVec4 border{0.0f, 0.0f, 0.0f, 0.14f};
+            ImVec4 text_color = kNoticeInk;
+            bool draw_border = true;
+            if (selected && correct) {
+                bg = AccentColor();
+                bg_hover = AccentColor();
+                bg_active = ThemeColor(theme.accent_active);
+                border = kClear;
+                text_color = ThemeColor(theme.inverse_text);
+                draw_border = false;
+            } else if (selected) {
+                bg = ImVec4(kNoticeDangerInk.x, kNoticeDangerInk.y, kNoticeDangerInk.z, 0.14f);
+                bg_hover = ImVec4(kNoticeDangerInk.x, kNoticeDangerInk.y, kNoticeDangerInk.z, 0.20f);
+                bg_active = ImVec4(kNoticeDangerInk.x, kNoticeDangerInk.y, kNoticeDangerInk.z, 0.26f);
+                border = kNoticeDangerInk;
+                text_color = kNoticeDangerInk;
+            }
+            if (draw_pill_button(
+                    label, choice_size, bg, bg_hover, bg_active, border, text_color, draw_border)) {
+                notice_selected_choice_ = choice;
+            }
         }
-        ImGui::SameLine(0.0f, spacing);
-        ImGui::BeginDisabled(!notice_agreed_ || notice_document_ == nullptr);
-        if (notice_button(confirm_label, true)) {
+        if (wrong_selected) {
+            ImGui::PushStyleColor(ImGuiCol_Text, kNoticeDangerInk);
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(
+                wrong_hint_text.data(), wrong_hint_text.data() + wrong_hint_text.size());
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+        }
+        const std::string confirm_label = StableLabel(
+            notice_scrolled_to_bottom_
+                ? cabbird::MessageId::NoticeConfirm
+                : cabbird::MessageId::NoticeScrollRequired,
+            "first-run-notice-confirm");
+        const float button_width = std::min(std::max(Scaled(160.0f),
+            ImGui::CalcTextSize(confirm_label.c_str(), nullptr, true).x + frame_padding),
+            std::max(1.0f, ImGui::GetContentRegionAvail().x));
+        const ImVec2 button_size(button_width, button_height);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+            std::max(0.0f, (ImGui::GetContentRegionAvail().x - button_width) * 0.5f));
+        const bool can_accept = notice_scrolled_to_bottom_ &&
+            notice_selected_choice_ == NoticeQuizChoice::FreeOpenSource &&
+            notice_document_ != nullptr;
+        ImGui::BeginDisabled(!can_accept);
+        if (draw_pill_button(confirm_label, button_size, AccentColor(), AccentColor(),
+                ThemeColor(theme.accent_active), kClear, ThemeColor(theme.inverse_text), false) &&
+            can_accept) {
             AcceptNotice();
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
-        ImGui::PopStyleVar();
         if (footer_pushed) ImGui::PopFont();
         ImGui::PopStyleColor();
         ImGui::EndPopup();
@@ -7435,17 +7556,17 @@ private:
     }
 
     void FlushSettingsActions() {
-        std::optional<std::uint32_t> notice_version;
         std::optional<cabbird::PlatformSettingsApplyRequest> apply;
         std::optional<cabbird::PluginRepositoryConfig> repository_configure;
         std::optional<std::string> route;
+        std::optional<std::uint32_t> notice_scroll_version;
         std::optional<std::string> external_url;
         {
             std::scoped_lock operation_lock(operation_mutex_);
             apply.swap(pending_settings_apply_);
-            notice_version.swap(notice_accept_pending_);
             repository_configure.swap(pending_repository_configure_);
             route.swap(settings_route_to_record_);
+            notice_scroll_version.swap(notice_scroll_version_to_record_);
             external_url.swap(pending_external_url_);
         }
         if (!external_url) external_url = cabbird::ConsumeHostUiExternalUrlRequest();
@@ -7503,27 +7624,18 @@ private:
                     *repository_configure, std::move(submission)};
             }
         }
-        if (notice_version) {
-            // File I/O goes through the lifecycle domain and reports via the mailbox.
-            const auto mailbox = notice_accept_mailbox_;
-            const auto provider = diagnostics_.settings_record_notice;
-            const auto operation = [mailbox, provider, version = *notice_version] {
-                const bool stored = provider ? provider(version) : false;
-                std::scoped_lock lock(mailbox->mutex);
-                mailbox->result = stored;
-            };
-            std::uint32_t error = ERROR_SUCCESS;
-            if (submit) error = submit(operation);
-            else operation();
-            if (error != ERROR_SUCCESS) {
-                std::scoped_lock lock(mailbox->mutex);
-                mailbox->result = false;
-            }
-        }
         if (route && diagnostics_.settings_record_route) {
             const auto provider = diagnostics_.settings_record_route;
             const auto operation = [provider, route = *route] {
                 static_cast<void>(provider(route));
+            };
+            if (submit) static_cast<void>(submit(operation));
+            else operation();
+        }
+        if (notice_scroll_version && diagnostics_.settings_record_notice_scroll) {
+            const auto provider = diagnostics_.settings_record_notice_scroll;
+            const auto operation = [provider, version = *notice_scroll_version] {
+                static_cast<void>(provider(version));
             };
             if (submit) static_cast<void>(submit(operation));
             else operation();
@@ -8073,6 +8185,7 @@ private:
     std::optional<cabbird::PlatformSettingsApplyRequest> pending_settings_apply_;
     std::optional<cabbird::PluginRepositoryConfig> pending_repository_configure_;
     std::optional<std::string> settings_route_to_record_;
+    std::optional<std::uint32_t> notice_scroll_version_to_record_;
     std::optional<Route> settings_pending_route_;
     std::optional<Route> settings_route_after_save_;
     std::vector<cabbird::PlatformSettingsValidationError> settings_validation_errors_;
@@ -8080,13 +8193,12 @@ private:
     bool settings_save_pending_{};
     bool settings_route_restored_{};
     bool notice_accepted_{};
-    bool notice_agreed_{};
     bool notice_revealed_{};
+    bool notice_body_layout_ready_{};
+    bool notice_scrolled_to_bottom_{};
+    std::optional<NoticeQuizChoice> notice_selected_choice_;
     // Notice document; null when the installation is missing it.
     std::shared_ptr<const cabbird::NoticeDocument> notice_document_;
-    std::optional<std::uint32_t> notice_accept_pending_;
-    std::shared_ptr<NoticeAcceptMailbox> notice_accept_mailbox_{
-        std::make_shared<NoticeAcceptMailbox>()};
     std::optional<std::string> pending_external_url_;
     bool settings_hotkey_capture_{};
     bool settings_hotkey_hide_all_{};
@@ -8222,6 +8334,7 @@ bool InitializePlatformUi(
             plugins, std::move(diagnostics), std::move(state), std::move(plugin_owner));
         if (!ui->Ready()) return false;
         g_platform_ui = std::move(ui);
+        cabbird::SetHostUiPluginDrawSuppressed(true);
     }
     return true;
 }
@@ -8342,6 +8455,7 @@ bool ShutdownPlatformUi() {
         g_platform_ui_state = *result.state;
         g_platform_ui.reset();
         g_platform_ui_shutdown_pending = false;
+        cabbird::SetHostUiPluginDrawSuppressed(false);
     }
     return true;
 }
@@ -8736,7 +8850,8 @@ void RunPlatform(
             host.hide_all_key != host.toggle_key) {
             cabbird::SetHostUiAllHidden(!cabbird::HostUiAllHidden());
         }
-        if (host.menu_hotkey.Consume(recording_hotkey, menu_focus, toggle_state)) {
+        if (host.menu_hotkey.Consume(recording_hotkey, menu_focus, toggle_state) &&
+            !cabbird::HostUiPluginDrawSuppressed()) {
             if (!host.attached) {
                 // A desktop host remains reachable through its taskbar entry.
                 // Hiding it would make this focus-gated hotkey unable to reveal it.

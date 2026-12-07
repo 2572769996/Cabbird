@@ -1051,11 +1051,11 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
             const auto settings = weak.lock();
             return settings != nullptr && settings->RecordLastRoute(route);
         };
-    diagnostics.settings_record_notice =
+    diagnostics.settings_record_notice_scroll =
         [weak = std::weak_ptr<cabbird::PlatformSettingsStore>(context->settings)](
             const std::uint32_t version) {
             const auto settings = weak.lock();
-            return settings != nullptr && settings->RecordNoticeAcceptance(version);
+            return settings != nullptr && settings->RecordNoticeScrollCompletion(version);
         };
     diagnostics.lifecycle_invoke = [context](std::function<void()> operation) -> std::uint32_t {
         const auto session = context->session.lock();

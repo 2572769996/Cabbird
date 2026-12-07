@@ -137,26 +137,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::filesystem::create_directories(root / L"config");
     auto settings = std::make_shared<cabbird::PlatformSettingsStore>(root);
     static_cast<void>(settings->Start());
-    // Every preview run starts at the notice; acceptance belongs to this session only.
-    auto notice_version = std::make_shared<std::atomic<std::uint32_t>>(0);
-    diagnostics.settings_snapshot = [settings, notice_version] {
-        auto snapshot = settings->Snapshot();
-        snapshot.values.interface_notice_accepted_version = notice_version->load();
-        return snapshot;
+    diagnostics.settings_snapshot = [settings] {
+        return settings->Snapshot();
     };
-    diagnostics.settings_apply = [settings, notice_version](const cabbird::PlatformSettingsApplyRequest& request) {
-        auto result = settings->Apply(request);
-        result.snapshot.values.interface_notice_accepted_version = notice_version->load();
-        return result;
+    diagnostics.settings_apply = [settings](const cabbird::PlatformSettingsApplyRequest& request) {
+        return settings->Apply(request);
     };
     diagnostics.settings_record_route = [settings](const std::string_view route) {
         return settings->RecordLastRoute(route);
     };
-
-    diagnostics.settings_record_notice = [notice_version](const std::uint32_t version) {
-        notice_version->store(version);
-        return true;
+    diagnostics.settings_record_notice_scroll = [settings](const std::uint32_t version) {
+        return settings->RecordNoticeScrollCompletion(version);
     };
+
     cabbird::RunPlatform(root, config, {}, {}, {}, std::move(diagnostics), plugins);
 
     // Cabbird addition #2, in the same spirit as --frames: a preview that cannot say what it

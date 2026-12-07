@@ -40,6 +40,53 @@ configure_file(
     "${CABBIRD_GENERATED_DIR}/cabbird/i18n_embedded_catalog.hpp"
     @ONLY)
 
+function(cabbird_encode_notice_payload input_file out_bytes_var out_size_var)
+    if(NOT EXISTS "${input_file}")
+        message(FATAL_ERROR "Missing notice document: ${input_file}")
+    endif()
+    file(READ "${input_file}" raw_hex HEX)
+    string(LENGTH "${raw_hex}" hex_len)
+    math(EXPR byte_count "${hex_len} / 2")
+    if(byte_count LESS 1)
+        message(FATAL_ERROR "Notice document is empty: ${input_file}")
+    endif()
+    set(result "")
+    set(idx 0)
+    while(idx LESS byte_count)
+        math(EXPR pos "${idx} * 2")
+        string(SUBSTRING "${raw_hex}" ${pos} 2 byte_hex)
+        math(EXPR t "(${idx} + 1) * 1103515245 + 12345")
+        math(EXPR mask "(((${t} >> 16) ^ (${t} >> 8) ^ (${idx} * 37 + 91)) & 255)")
+        math(EXPR enc "(((0x${byte_hex} ^ ${mask}) + (${idx} & 31)) & 255)")
+        if(idx GREATER 0)
+            math(EXPR col "${idx} % 16")
+            if(col EQUAL 0)
+                string(APPEND result ",\n    ")
+            else()
+                string(APPEND result ", ")
+            endif()
+        endif()
+        string(APPEND result "${enc}")
+        math(EXPR idx "${idx} + 1")
+    endwhile()
+    set(${out_bytes_var} "${result}" PARENT_SCOPE)
+    set(${out_size_var} "${byte_count}" PARENT_SCOPE)
+endfunction()
+
+set(CABBIRD_NOTICE_EN_US_FILE "${CMAKE_SOURCE_DIR}/notices/first-run.en-US.md")
+set(CABBIRD_NOTICE_ZH_CN_FILE "${CMAKE_SOURCE_DIR}/notices/first-run.zh-CN.md")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CABBIRD_NOTICE_EN_US_FILE}"
+    "${CABBIRD_NOTICE_ZH_CN_FILE}")
+cabbird_encode_notice_payload("${CABBIRD_NOTICE_EN_US_FILE}"
+    CABBIRD_NOTICE_EN_US_BYTES CABBIRD_NOTICE_EN_US_SIZE)
+cabbird_encode_notice_payload("${CABBIRD_NOTICE_ZH_CN_FILE}"
+    CABBIRD_NOTICE_ZH_CN_BYTES CABBIRD_NOTICE_ZH_CN_SIZE)
+configure_file(
+    "${CMAKE_SOURCE_DIR}/cmake/embedded_notice_payload.hpp.in"
+    "${CABBIRD_GENERATED_DIR}/cabbird/embedded_notice_payload.hpp"
+    @ONLY)
+
 set(CABBIRD_SCHEMA_DIR "${CMAKE_SOURCE_DIR}/schemas")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CABBIRD_SCHEMA_DIR}/plugin-manifest.schema.json"
