@@ -327,6 +327,18 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 
 源码来自 `LA-Sakuya/Cabbird` 的 `AzurPlugins/plugins/Capture`，作者 Azur，`AGPL-3.0-only`。
 
+## 角色模型放大（Character Scale）
+
+通过 `UnityEngine.Transform.localScale` 放大或缩小当前受控角色的模型，可用滑块、精确输入或小键盘
+方向键调整，倍率没有上限（只有防止矩阵除零的下限）。可选「相机随模型后退」，让相机跟着模型
+一起后退以保持屏幕上的大小。
+
+每个被缩放的模型各自记住原始尺寸，拍照模式的独立模型与大世界角色互不叠加，不会出现 2× 变 4×。
+窗口快捷键可自行绑定，默认不绑定。关闭或停止插件时恢复原始尺寸。
+
+只写引擎自身的 Transform 方法，按名称解析并校验签名，不携带任何固定游戏偏移。
+源码来自 `CabbirdAP/Cabbird` PR #42，`AGPL-3.0-only`。
+
 ## 后台静音（Background Mute）
 
 在插件管理器中启用后生效，默认关闭。游戏窗口不在前台（例如切换到桌面或其他窗口）时，

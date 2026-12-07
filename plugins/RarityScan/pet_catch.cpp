@@ -230,6 +230,43 @@ bool DerivesFrom(const Runtime& r, Class* klass, const char* fullName) {
     return false;
 }
 
+// A field of an object by name, checked before it is read.
+//
+// The game writes as many bytes into the buffer as the field holds, so a
+// field that is found by its name alone is only safe while its type is the
+// one the buffer was made for. The name of the type is therefore part of the
+// lookup, and so is the static flag. The names of the types are the ones the
+// game's metadata gives them.
+template <class T>
+bool ReadField(const Runtime& r, Object* object, const char* name, const char* type, T& out) {
+    if (!object) return false;
+    auto& api = r.Functions();
+    auto* field = r.FindField(api.il2cpp_object_get_class(object), name);
+    if (!field || r.TypeName(api.il2cpp_field_get_type(field)) != type ||
+        (api.il2cpp_field_get_flags(field) & 0x10u)) return false;
+    api.il2cpp_field_get_value(object, field, &out);
+    return true;
+}
+
+// The data of a thing of the game.
+//
+// The data is a field of a generic class, and the runtime knows it under
+// the type it was given, which is not the type the class was written with.
+// The value of the field is therefore read out of the object itself, and the
+// name of the type of it is not compared. What the value is, is checked
+// where it is used, by the class of the value and not by the type the field
+// was declared with.
+Object* ReadData(const Runtime& r, Object* entity) {
+    auto& api = r.Functions();
+    Require(entity != nullptr, "the entity of the game is not there");
+    auto* field = r.FindField(api.il2cpp_object_get_class(entity), "data");
+    Require(field != nullptr, "the data of the game is not there");
+    Object* data{};
+    api.il2cpp_field_get_value(entity, field, &data);
+    Require(data != nullptr, "the data of the game is not there");
+    return data;
+}
+
 // The identity the protocol of the game knows a monster by.  It is the uuid
 // of the data of the entity behind the handle.
 //
@@ -239,12 +276,8 @@ bool DerivesFrom(const Runtime& r, Class* klass, const char* fullName) {
 std::uint64_t ReadUuid(Metadata& m, const Runtime& r, Object* handle) {
     Root entity(r, m.Invoke(r, m.Member(r, handle, "get_entity", kEntity), handle));
     Require(entity.get() != nullptr, "the entity of the monster is not there");
+    auto* value = ReadData(r, entity.get());
     auto& api = r.Functions();
-    auto* data = r.FindField(api.il2cpp_object_get_class(entity.get()), "data");
-    Require(data != nullptr, "the data of the monster is not there");
-    Object* value{};
-    api.il2cpp_field_get_value(entity.get(), data, &value);
-    Require(value != nullptr, "the data of the monster is not there");
     auto* kind = api.il2cpp_object_get_class(value);
     const auto kindName = r.TypeName(api.il2cpp_class_get_type(kind));
     Require(DerivesFrom(r, kind, "Lens.Gameplay.Modules.BigWorld.BaseData"),
@@ -253,28 +286,10 @@ std::uint64_t ReadUuid(Metadata& m, const Runtime& r, Object* handle) {
     Require(uuid != nullptr, "the uuid of the monster is not there");
     const auto uuidType = r.TypeName(api.il2cpp_field_get_type(uuid));
     Require(uuidType == "System.UInt64", std::string("the uuid of the monster is of the type ") + uuidType);
+    Require((api.il2cpp_field_get_flags(uuid) & 0x10u) == 0, "the uuid of the monster is not a field of the monster");
     std::uint64_t identity{};
     api.il2cpp_field_get_value(value, uuid, &identity);
     return identity;
-}
-
-// The data of a thing of the game.
-//
-// The data is a field of a generic class, and the runtime knows it under the
-// type it was given, which is not the type the class was written with.  The
-// value of the field is therefore read out of the object itself, and the
-// name of the type of it is not compared.
-Object* ReadData(const Runtime& r, Object* entity) {
-    auto& api = r.Functions();
-    Require(entity != nullptr, "the entity of the game is not there");
-    auto* klass = api.il2cpp_object_get_class(entity);
-    Require(klass != nullptr, "the entity of the game is not there");
-    auto* field = r.FindField(klass, "data");
-    Require(field != nullptr, "the data of the game is not there");
-    Object* data{};
-    api.il2cpp_field_get_value(entity, field, &data);
-    Require(data != nullptr, "the data of the game is not there");
-    return data;
 }
 
 // The place of a thing of the game.
@@ -307,16 +322,15 @@ std::tuple<float, float, float> ReadVector3(const Runtime& r, Object* owner) {
     Require(boxed.get() != nullptr, "the place of the game is not there");
     auto* boxedClass = api.il2cpp_object_get_class(boxed.get());
     Require(boxedClass != nullptr, "the shape of the place is not there");
-    auto* fieldX = api.il2cpp_class_get_field_from_name(boxedClass, "x");
-    auto* fieldY = api.il2cpp_class_get_field_from_name(boxedClass, "y");
-    auto* fieldZ = api.il2cpp_class_get_field_from_name(boxedClass, "z");
-    Require(fieldX && fieldY && fieldZ, "the shape of the place is not there");
+    // The three numbers are read only when each field is a number of a
+    // single precision, for the game writes as many bytes as the field holds.
     float x{};
     float y{};
     float z{};
-    api.il2cpp_field_get_value(boxed.get(), fieldX, &x);
-    api.il2cpp_field_get_value(boxed.get(), fieldY, &y);
-    api.il2cpp_field_get_value(boxed.get(), fieldZ, &z);
+    Require(ReadField(r, boxed.get(), "x", "System.Single", x) &&
+            ReadField(r, boxed.get(), "y", "System.Single", y) &&
+            ReadField(r, boxed.get(), "z", "System.Single", z),
+            "the shape of the place is not there");
     return std::tuple<float, float, float>{x, y, z};
 }
 

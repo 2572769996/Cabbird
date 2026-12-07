@@ -232,6 +232,13 @@ cabbird_add_plugin(AlwaysCrit
     PACKAGE_NAME AlwaysCrit)
 target_link_libraries(AlwaysCrit PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(CharacterScale
+    SOURCES plugins/CharacterScale/plugin.cpp
+    MANIFEST plugins/CharacterScale/manifest.json
+    PACKAGE_NAME CharacterScale)
+target_link_libraries(CharacterScale PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(CharacterScale PRIVATE /utf-8)
+
 cabbird_add_plugin(BackgroundMute
     SOURCES plugins/BackgroundMute/plugin.cpp
     MANIFEST plugins/BackgroundMute/manifest.json

@@ -5,8 +5,6 @@ out/
 build/
 /graft/
 plugins/*/plugin.dll
-!plugins/MapMarkers/plugin.dll
-!plugins/RarityScan/plugin.dll
 
 # Python bytecode from the analysis scripts.
 __pycache__/
