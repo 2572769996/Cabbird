@@ -31,7 +31,7 @@
 | 更好的动作（BetterPose） | `cabbird.better-pose` | Cabbird / CarolBicsi | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | Cabbird | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | NEKONIKO | 清除当前角色与奇波的技能冷却与充能 |
-| 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环和无限冲刺 |
+| 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环（可保留一滴血、保护稀有种）、无限冲刺和奇波擂台（对战 NPC） |
 | Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
 | 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |

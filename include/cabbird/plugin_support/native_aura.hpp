@@ -5,10 +5,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -18,11 +20,15 @@
 namespace cabbird::plugins::native_aura {
 struct Compatibility {
     std::uint32_t elementId{}, formulaId{}, blockedPetId{}, blockedConfigId{};
+    // Pet table rarity (TDPet.petrare) from which a species is protected like a variant; 0 disables.
+    std::uint32_t rarePetRarity{};
 };
 struct Options {
     float radius{25};
     std::uint32_t targets{8}, maxHits{8};
     bool includeShiny{}, includeColorful{}, avoidMimics{};
+    // Hold every hit target at 0.01% HP with the game's own HP lock instead of killing it.
+    bool keepHp{};
 };
 struct Result {
     std::uint64_t hits{}, kills{}, shinySkipped{};
@@ -57,11 +63,12 @@ class Aura final {
 public:
     void Configure(Compatibility value) {
         native::Require(value.elementId && value.elementId <= INT32_MAX && value.formulaId && value.formulaId <= INT32_MAX &&
-            value.blockedPetId <= INT32_MAX && value.blockedConfigId <= INT32_MAX,
+            value.blockedPetId <= INT32_MAX && value.blockedConfigId <= INT32_MAX && value.rarePetRarity <= INT32_MAX,
             "Native aura configuration is unavailable");
         compatibility_ = value;
+        rareByConfig_.clear();
     }
-    bool Owned() const noexcept { return !pendingReturns_.empty(); }
+    bool Owned() const noexcept { return !pendingReturns_.empty() || !locks_.empty(); }
     Result Pass(const CabbirdIl2CppApiV2& api,const Options& options) {
         return PassSelected(api,options,{});
     }
@@ -71,10 +78,147 @@ public:
         return PassSelected(api,{200,1,maxHits,includeRare,includeRare,true},SelectedTarget{entityId,expectedUuid});
     }
     void Stop(const CabbirdIl2CppApiV2& api) {
-        if (pendingReturns_.empty()) { recent_.clear(); return; }
-        Runtime r(api,&cache_);Drain(r);recent_.clear();
+        if (pendingReturns_.empty() && locks_.empty()) { recent_.clear(); return; }
+        Runtime r(api,&cache_);Drain(r);Unlock(r);recent_.clear();
+    }
+    // Hits the given entities until they die, without the monster, camp or rarity filters of a pass.
+    // The caller decides which entities are valid opponents.
+    Result Strike(const CabbirdIl2CppApiV2& api,std::span<const std::int32_t> entityIds,std::uint32_t maxHits) {
+        native::Require(compatibility_.elementId && compatibility_.formulaId,"Native aura has no package configuration");
+        native::Require(maxHits>=1 && maxHits<=64,"Native aura options are invalid");
+        Runtime r(api,&cache_);
+        Drain(r);
+        Result result;
+        auto* me = r.Invoke(r.Method(kManager,"get_ControllingHeroEntity",kHandle,{},true));
+        auto* self = Data(r,me);
+        if (!self) return result;
+        BindEnums(r);
+        const auto kit = Prepare(r);
+        if (!kit) return result;
+        for (const auto id:entityIds) {
+            try {
+                auto* handle = Lookup(r,id);
+                auto* data = Data(r,handle);
+                if (!data || !Alive(r,data,id)) continue;
+                const auto hp=Hp(r,data).hp;
+                if (hp<=0) continue;
+                const auto base=Hit(r,me,self,handle,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,0);
+                ++result.hits;
+                const double estimated=base>0?std::ceil((static_cast<double>(hp)+1)/base*1.5)+1:maxHits;
+                const auto wanted=static_cast<std::uint32_t>(std::clamp(estimated,1.0,static_cast<double>(maxHits)));
+                for (std::uint32_t hit=2;hit<=wanted;++hit) {
+                    auto* next = Lookup(r,id);
+                    auto* nextData = Data(r,next);
+                    if (!nextData || !Alive(r,nextData,id) || Hp(r,nextData).hp<=0) break;
+                    Hit(r,me,self,next,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,hit);
+                    ++result.hits;
+                }
+                auto* after = Data(r,Lookup(r,id));
+                if (!after || !Alive(r,after,id)) ++result.kills;
+            } catch (const std::exception& error) { FirstError(result,error.what()); }
+        }
+        return result;
     }
 private:
+    struct Kit { Object *config{},*formula{},*source{},*collision{},*damageType{}; };
+    struct HpLock { std::int32_t id{}; bool total{}; };
+    // Lock floor in 1/10000 of the maximum HP: 0.01%, never 0, so the target stays alive.
+    static constexpr std::int32_t kKeepPercent = 1;
+    std::optional<Kit> Prepare(Runtime& r) {
+        auto elementId = static_cast<std::int32_t>(compatibility_.elementId);
+        auto* config = r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.SkillConfigManager","GetElement",
+            "Azur.Core.MMap.ConfigObject",{"System.Int32"},true),nullptr,{&elementId});
+        if (!config || !Get<bool>(r,config,"isValid","System.Boolean")) return {};
+        auto* formulaData = r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.BattleConfigManager","get_elementFormulaConfig",
+            "Lens.Gameplay.Modules.BigWorld.Config.ElementFormulaData",{},true));
+        auto formulaId = static_cast<std::int32_t>(compatibility_.formulaId);
+        auto* formula = formulaData?r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.Config.ElementFormulaData","GetId",
+            "Lens.Gameplay.Modules.BigWorld.Config.TElement_formula",{"System.Int32"}),formulaData,{&formulaId}):nullptr;
+        auto* source = StaticBox(r,"Lens.Gameplay.Modules.BigWorld.SkillSourceStruct","s_default",
+            "Lens.Gameplay.Modules.BigWorld.SkillSourceStruct",true);
+        auto* defaults = StaticBox(r,"Lens.Gameplay.Modules.BigWorld.AddElementStruct","DEFAULT",
+            "Lens.Gameplay.Modules.BigWorld.AddElementStruct");
+        auto* collision = FieldBox(r,defaults,"collisionInfo","Lens.Gameplay.Modules.BigWorld.CollisionInfo");
+        const auto& api = r.Api();
+        auto* damageType = r.Keep(api.v1.il2cpp_type_get_object(api.v1.il2cpp_class_get_type(const_cast<Class*>(r.Class(kElement)))));
+        native::Require(damageType!=nullptr,"Damage element runtime type is unavailable");
+        return Kit{config,formula,source,collision,damageType};
+    }
+    static Object* HpProperty(Runtime& r,Object* data) {
+        auto* property = Property(r,data,"aliveProperty","Lens.Gameplay.Modules.BigWorld.AliveProperty");
+        native::Require(property!=nullptr,"Aura alive property is unavailable");
+        return property;
+    }
+    // A multi-bar enemy is locked on its total HP; a bar lock would hold the first bar forever.
+    static bool MultiBar(Runtime& r,Object* data) { return Get<std::int32_t>(r,HpProperty(r,data),"hpCount","System.Int32")>1; }
+    static float KeptHp(Runtime& r,Object* data) {
+        auto* property=HpProperty(r,data);
+        const auto maximum=FloatProperty(r,property,Get<std::int32_t>(r,property,"hpCount","System.Int32")>1?"totalMaxHp":"maxHp");
+        return std::ceil(maximum*kKeepPercent/10000.0f);
+    }
+    // HP compared with the kept HP: a total lock holds the HP of all bars, not the current bar.
+    static float Left(const Health& health,bool total) { return total?health.total:health.hp; }
+    float Lock(Runtime& r,Object* data,const Identity& identity) {
+        auto* property=HpProperty(r,data);
+        const bool total=MultiBar(r,data);
+        auto found=locks_.find(identity);
+        if (found!=locks_.end() && found->second.total!=total) {
+            r.Invoke(r.Method(ClassOf(r,property),"RemoveLockHpData","System.Void",{"System.Int32"}),property,{&found->second.id});
+            locks_.erase(found);found=locks_.end();
+        }
+        if (found==locks_.end()) {
+            std::int32_t lower=kKeepPercent,upper=10000;bool lockTotal=total;
+            const auto id=r.Value<std::int32_t>(r.Invoke(r.Method(ClassOf(r,property),"AddLockHpData","System.Int32",
+                {"System.Int32","System.Int32","System.Boolean"}),property,{&lower,&upper,&lockTotal}));
+            locks_[identity]={id,total};
+        }
+        return KeptHp(r,data);
+    }
+    // Every lock is removed even when one target fails; the first failure is reported.
+    void Unlock(Runtime& r) {
+        std::exception_ptr first;
+        for (auto it=locks_.begin();it!=locks_.end();it=locks_.erase(it)) {
+            try {
+                auto* data=Data(r,Lookup(r,it->first.id));
+                if (!data || Identify(r,data)!=it->first) continue;
+                auto* property=HpProperty(r,data);
+                r.Invoke(r.Method(ClassOf(r,property),"RemoveLockHpData","System.Void",{"System.Int32"}),property,{&it->second.id});
+            } catch (...) { if (!first) first=std::current_exception(); }
+        }
+        if (first) std::rethrow_exception(first);
+    }
+    static Object* Row(Runtime& r,const char* table,const char* row,std::int32_t id) {
+        bool errors{};
+        auto* value=r.Invoke(r.Method(table,"GetData",row,{"System.Int32","System.Boolean"},true),nullptr,{&id,&errors});
+        return value && Read<std::int32_t>(r,value,"rowOffset","System.Int32")>0 ? value : nullptr;
+    }
+    static std::int32_t RowInt(Runtime& r,Object* row,const char* name) {
+        return row?Get<std::int32_t>(r,row,name,"System.Int32"):0;
+    }
+    // Rare species (星云伊欧, 绒心布里尼 ...) carry neither shiny nor variant flags; the pet table
+    // rarity is the only mark, reached from the monster config through the enemy tables.
+    bool Rare(Runtime& r,Object* data) {
+        const auto config=Get<std::int32_t>(r,data,"configId","System.Int32");
+        if (const auto found=rareByConfig_.find(config);found!=rareByConfig_.end()) return found->second;
+        std::int32_t pet{};
+        std::string type;
+        if (const auto* get=OptionalGetter(r,data,"config",type)) {
+            if (auto* value=r.Invoke(get,data)) if (const auto* id=r.TryMethod(ClassOf(r,value),"get_petId","System.Int32"))
+                pet=r.Value<std::int32_t>(r.Invoke(id,value));
+        }
+        if (pet<=0 && config>0) {
+            auto* enemy=Row(r,"Azur.Gameplay.Table.TDEnemyTable","Azur.Gameplay.Table.TDEnemy",config);
+            if (!enemy) {
+                const auto enemyId=RowInt(r,Row(r,"Azur.Gameplay.Table.TDEnemyPackTable","Azur.Gameplay.Table.TDEnemyPack",config),"enemyId");
+                if (enemyId>0) enemy=Row(r,"Azur.Gameplay.Table.TDEnemyTable","Azur.Gameplay.Table.TDEnemy",enemyId);
+            }
+            pet=RowInt(r,enemy,"petId");
+        }
+        const bool rare=pet>0 && RowInt(r,Row(r,"Azur.Gameplay.Table.TDPetTable","Azur.Gameplay.Table.TDPet",pet),"petrare")>=
+            static_cast<std::int32_t>(compatibility_.rarePetRarity);
+        if (config>0) rareByConfig_[config]=rare;
+        return rare;
+    }
     Result PassSelected(const CabbirdIl2CppApiV2& api,const Options& options,std::optional<SelectedTarget> selectedTarget) {
         native::Require(compatibility_.elementId && compatibility_.formulaId,"Native aura has no package configuration");
         native::Require(std::isfinite(options.radius) && options.radius >= 1 && options.radius <= 200 &&
@@ -96,23 +240,13 @@ private:
         native::Require(std::isfinite(now),"Game time is invalid");
         std::erase_if(recent_,[&](const auto& item){return now < item.second || now-item.second > 30;});
 
-        auto elementId = static_cast<std::int32_t>(compatibility_.elementId);
-        auto* config = r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.SkillConfigManager","GetElement",
-            "Azur.Core.MMap.ConfigObject",{"System.Int32"},true),nullptr,{&elementId});
-        if (!config || !Get<bool>(r,config,"isValid","System.Boolean")) return result;
-        auto* formulaData = r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.BattleConfigManager","get_elementFormulaConfig",
-            "Lens.Gameplay.Modules.BigWorld.Config.ElementFormulaData",{},true));
-        auto formulaId = static_cast<std::int32_t>(compatibility_.formulaId);
-        auto* formula = formulaData?r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.Config.ElementFormulaData","GetId",
-            "Lens.Gameplay.Modules.BigWorld.Config.TElement_formula",{"System.Int32"}),formulaData,{&formulaId}):nullptr;
-        auto* source = StaticBox(r,"Lens.Gameplay.Modules.BigWorld.SkillSourceStruct","s_default",
-            "Lens.Gameplay.Modules.BigWorld.SkillSourceStruct",true);
-        auto* defaults = StaticBox(r,"Lens.Gameplay.Modules.BigWorld.AddElementStruct","DEFAULT",
-            "Lens.Gameplay.Modules.BigWorld.AddElementStruct");
-        auto* collision = FieldBox(r,defaults,"collisionInfo","Lens.Gameplay.Modules.BigWorld.CollisionInfo");
-        const auto* damageClass = r.Class(kElement);
-        auto* damageType = r.Keep(api.v1.il2cpp_type_get_object(api.v1.il2cpp_class_get_type(const_cast<Class*>(damageClass))));
-        native::Require(damageType!=nullptr,"Damage element runtime type is unavailable");
+        const auto kit = Prepare(r);
+        if (!kit) return result;
+        if (!options.keepHp) Unlock(r);
+        else std::erase_if(locks_,[&](const auto& item){
+            auto* data=Data(r,Lookup(r,item.first.id));
+            return !data || Identify(r,data)!=item.first;
+        });
 
         std::vector<Object*> handles;
         if(selectedTarget)handles.push_back(Lookup(r,selectedTarget->id));
@@ -134,6 +268,11 @@ private:
                 if (!selectedTarget&&squared>radius2) continue;
                 const auto health=Hp(r,data);
                 if (health.hp<=0 && health.total<=0 && health.index<=0) continue;
+                // Already held at the kept HP: leave the slot to targets that still need hits.
+                if (options.keepHp) {
+                    const auto lock=locks_.find(identity);
+                    if (lock!=locks_.end() && lock->second.total==MultiBar(r,data) && Left(health,lock->second.total)<=KeptHp(r,data)) continue;
+                }
                 candidates.push_back({identity,squared});
             } catch (const std::exception& error) { FirstError(result,error.what()); }
         }
@@ -151,16 +290,18 @@ private:
                 if (health.hp<=0 && health.total<=0 && health.index<=0) continue;
                 if (Identify(r,self)!=selfIdentity || !Alive(r,self,selfIdentity.id)) break;
                 ++selected;recent_[target.identity]=now;
-                const auto base=Hit(r,me,self,current,damageType,config,source,collision,formula,0);
+                const float floor=options.keepHp?Lock(r,data,target.identity):0;
+                const bool total=options.keepHp&&locks_.at(target.identity).total;
+                const auto base=Hit(r,me,self,current,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,0);
                 ++result.hits;
                 const double estimated=base>0?std::ceil((static_cast<double>(health.hp)+1)/base*1.5)+1:options.maxHits;
                 const auto wanted=static_cast<std::uint32_t>(std::clamp(estimated,1.0,static_cast<double>(options.maxHits)));
                 for (std::uint32_t hit=2;hit<=wanted;++hit) {
                     auto* next = Lookup(r,target.identity.id);
                     auto* nextData = Data(r,next);
-                    if (!Fresh(r,nextData,target.identity,options) || Hp(r,nextData).hp<=0 ||
+                    if (!Fresh(r,nextData,target.identity,options) || Left(Hp(r,nextData),total)<=floor ||
                         Identify(r,self)!=selfIdentity || !Alive(r,self,selfIdentity.id)) break;
-                    Hit(r,me,self,next,damageType,config,source,collision,formula,hit);
+                    Hit(r,me,self,next,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,hit);
                     ++result.hits;
                 }
                 auto* afterHandle = Lookup(r,target.identity.id);
@@ -229,6 +370,7 @@ private:
         const auto colorful=OptionalInt(r,data,"ColorfulId"),special=OptionalInt(r,data,"SpecialParam"),kind=OptionalInt(r,data,"SpecialTypeParam");
         flash=flash||kind==rare_[1]||kind==rare_[2]||kind==rare_[4];
         const bool colored=colorful>0||special>0||kind==rare_[0]||kind==rare_[2]||kind==rare_[3]||kind==rare_[4];
+        if (!flash&&!colored&&!options.includeColorful&&compatibility_.rarePetRarity&&Rare(r,data)) return false;
         return (!flash||options.includeShiny)&&(!colored||options.includeColorful);
     }
     bool Target(Runtime& r,Object* data,const Options& options) {
@@ -289,6 +431,8 @@ private:
     std::int32_t alive_{};
     bool enumsReady_{};
     std::map<Identity,double> recent_;
+    std::map<Identity,HpLock> locks_;
+    std::map<std::int32_t,bool> rareByConfig_;
     std::vector<PendingReturn> pendingReturns_;
 };
 
