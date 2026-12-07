@@ -36,7 +36,7 @@
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
 | 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
-| 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird | 浇水、收获、补种、牧场与家园奖励 |
+| 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物 |
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
 | 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
@@ -493,6 +493,8 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 外观与角色试用提供主角衣柜、角色与奇波皮肤、宿舍外观和本地角色试用，支持记录保存、恢复、清除和角色属性设置。
 
 家园自动化可独立开启浇水、收获、补种、牧场与奖励，或执行一次农田操作、领取家园奖励。
+石磨页读取石磨自己的配方，同品质作物做出同品质产物；可按每种作物的目标份数或黑白名单逐单下单，
+设置每种作物保留数量，整台石磨做完后一次领取，并列出背包中的家园物品及其 ID。
 世界工具提供钓鱼、时间天气、战斗镜头、伤害数字、游戏界面、星脉恢复、迷雾、轮廓与常用界面入口。
 停用时在游戏线程恢复插件仍持有的临时状态。
 

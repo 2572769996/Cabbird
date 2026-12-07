@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "cabbird.home-automation",
   "name": "Home Automation",
-  "description": "Water and harvest crops, replant seeds, collect ranch drops and home rewards.",
-  "author": "Cabbird",
+  "description": "Water and harvest crops, replant seeds, collect ranch drops and home rewards, and run the stone mill.",
+  "author": "Cabbird / Sakuya",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -55,6 +55,16 @@
     {
       "id": "cabbird.input",
       "minVersion": 1
+    },
+    {
+      "id": "cabbird.profile",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.json",
+      "minVersion": 1,
+      "optional": true
     }
   ],
   "capabilities": [
@@ -63,6 +73,7 @@
     "configuration",
     "scheduler",
     "unity-il2cpp",
-    "input"
+    "input",
+    "json"
   ]
 }

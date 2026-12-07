@@ -203,6 +203,13 @@ public:
 
     template<class DrawFeatures>
     void DrawTabbed(const CabbirdUiServiceV1* ui, std::string_view feature_title, DrawFeatures&& draw_features) {
+        DrawTabbed(ui, feature_title, std::forward<DrawFeatures>(draw_features), {}, [] {});
+    }
+
+    // extra_title names one more tab drawn between the features and the hotkeys; empty draws none.
+    template<class DrawFeatures, class DrawExtra>
+    void DrawTabbed(const CabbirdUiServiceV1* ui, std::string_view feature_title, DrawFeatures&& draw_features,
+                    std::string_view extra_title, DrawExtra&& draw_extra) {
         bool drawn{};
         struct Capture {
             FeatureHotkeys& owner; bool& drawn;
@@ -216,6 +223,13 @@ public:
         if (ui->begin_tab_item(ui->user, StringView(features), nullptr, 0, 1)) {
             struct EndItem { const CabbirdUiServiceV1* ui; ~EndItem() { ui->end_tab_item(ui->user); } } item{ui};
             draw_features();
+        }
+        if (!extra_title.empty()) {
+            const auto extra = std::string(extra_title) + "###feature-hotkeys.extra";
+            if (ui->begin_tab_item(ui->user, StringView(extra), nullptr, 0, 1)) {
+                struct EndItem { const CabbirdUiServiceV1* ui; ~EndItem() { ui->end_tab_item(ui->user); } } item{ui};
+                draw_extra();
+            }
         }
         if (ui->begin_tab_item(ui->user, StringView(text_->Label("hotkeys.title", "Hotkeys", "feature-hotkeys.bindings")), nullptr, 0, 1)) {
             struct EndItem { const CabbirdUiServiceV1* ui; ~EndItem() { ui->end_tab_item(ui->user); } } item{ui};
