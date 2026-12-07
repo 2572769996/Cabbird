@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
+    "tab.features": "功能",
     "hotkeys.unavailable": "请选择其他快捷键",
     "window.title": "外观工具",
     "plugin.description": "本地主角衣柜、角色和奇波皮肤、宿舍外观及角色试用",

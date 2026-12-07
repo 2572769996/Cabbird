@@ -3,7 +3,7 @@
   "id": "cabbird.world-tools",
   "name": "World Tools",
   "description": "Automatic fishing, time and camera settings, game interface controls, star healing and portable pages.",
-  "author": "Cabbird / Kibo contributors",
+  "author": "Cabbird",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "entry": "plugin.dll",

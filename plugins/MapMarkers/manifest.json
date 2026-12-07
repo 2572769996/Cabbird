@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
-  "id": "cabbird.map-markers",
+  "id": "carolbicsi.map-markers",
   "name": "Map Markers",
-  "author": "Cabbird / CarolBicsi",
+  "author": "CarolBicsi",
   "license": "AGPL-3.0-only",
   "version": "1.3.1",
   "description": "Lists exploration markers, viewpoints, kibo eggs, and chests with completion filters, teleport actions, sequential collection, and daily chest discovery and opening.",

@@ -3,7 +3,7 @@
   "game": "ap",
   "module": "GameAssembly.dll",
   "section": "il2cpp",
-  "contract": "cabbird.buff-tools.v1",
+  "contract": "carolbicsi.buff-tools.v1",
   "layout": {
     "dataId": 304,
     "dataIndex": 576,

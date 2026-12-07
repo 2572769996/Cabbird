@@ -10,7 +10,7 @@
 #include <iterator>
 #include <exception>
 
-// SS_AutoCollect's independent traversal, pickup and aura composition
+// Sakuya's AutoCollect traversal, pickup and aura composition
 // Ported from LA-Sakuya/cabbird Farm/farm.inc, AGPL-3.0-only
 namespace exploration_farm {
 namespace sdk = cabbird::sdk;
@@ -167,47 +167,52 @@ public:
         return false;
     }
     bool Stop()noexcept{const bool saved=config_.Stop();return saved&&!Owned();}
-    void Draw(const CabbirdUiServiceV1* ui) {
+    enum class Page { Collection, Pickup, Aura };
+    void Draw(const CabbirdUiServiceV1* ui, Page page) {
         std::unique_lock lock(mutex_);
         const auto before = desired_;
-        if (ui->separator) ui->separator(ui->user);
-        ui->text(ui->user, sdk::StringView(text_->Text("farm.title", "Automatic collection")));
         const auto check = [&](const char* key, const char* english, int& field) { ui->checkbox(ui->user, sdk::StringView(text_->Text(key, english)), &field); };
-        for (int group = 1; group <= 4; ++group) {
-            constexpr const char* keys[]{"", "collection.chests", "collection.puzzles", "collection.resources", "collection.eggs"};
-            constexpr const char* names[]{"", "Chests", "Puzzles and oculi", "Resources", "Kibo eggs"};
-            int selected = (desired_.groups >> group) & 1;
-            check(keys[group], names[group], selected);
-            desired_.groups = selected ? desired_.groups | (1 << group) : desired_.groups & ~(1 << group);
-        }
-        if (ui->input_text && ui->input_text(ui->user, sdk::StringView(text_->Text("farm.keyword", "Collection name or ID")), keyword_.data(), keyword_.size(), 0)) desired_.keyword = keyword_.data();
         const auto slider = [&](const char* key, const char* english, float& field, float low, float high) { ui->slider_float(ui->user, sdk::StringView(text_->Text(key, english)), &field, low, high); };
         const auto number = [&](const char* key, const char* english, int& field, unsigned low, unsigned high) {
             if (!ui->input_uint32) return;
             auto value = static_cast<std::uint32_t>(field);
             if (ui->input_uint32(ui->user, sdk::StringView(text_->Text(key, english)), &value, 1, 1)) field = static_cast<int>(std::clamp(value, low, high));
         };
-        slider("farm.settle", "Settle after landing (s)", desired_.settle, 0.5f, 10);
-        slider("farm.stay", "Maximum time per target (s)", desired_.stay, 1.5f, 120);
-        const auto action = [&](const char* key, const char* english, Action command) {
-            if (ui->button(ui->user, sdk::StringView(text_->Text(key, english)), 0, 0)) action_.store(command);
-        };
-        action("farm.start", "Start automatic collection", Action::Start); action("farm.stop", "Stop automatic collection", Action::Stop);
-        action("farm.skip", "Skip current collection target", Action::Skip); action("farm.reset", "Reset collection visits and counters", Action::Reset);
-        action("farm.area", "Refresh nearby area", Action::Area);
-        check("farm.pick", "Range pickup", desired_.pick); check("farm.pick-items", "Collectibles and kibo eggs", desired_.pickItems);
-        check("farm.pick-chests", "Pick up chests", desired_.pickChests); check("farm.pick-oculus", "Pick up oculi", desired_.pickOculus);
-        check("farm.pick-breakable", "Harvest trees, ores and crates", desired_.pickBreakable); check("farm.pick-idle", "Pick up while stopped", desired_.pickIdle);
-        slider("farm.pick-range", "Pickup range (m)", desired_.pickRange, 3, 70); slider("farm.pick-interval", "Pickup interval (s)", desired_.pickInterval, 0.1f, 3);
-        number("farm.pick-budget", "Pickup requests per pass", desired_.pickMaxSends, 1, 8);
-        check("farm.aura", "Collection combat aura", desired_.aura); check("farm.aura-idle", "Combat aura while stopped", desired_.auraIdle);
-        check("farm.aura-flash", "Also attack shiny kibo", desired_.auraFlash); check("farm.aura-colorful", "Also attack colorful or special kibo", desired_.auraColorful);
-        slider("farm.aura-radius", "Combat aura range (m)", desired_.auraRadius, 1, 200); slider("farm.aura-interval", "Combat aura interval (s)", desired_.auraInterval, 0.2f, 2);
-        number("farm.aura-targets", "Combat targets per pass", desired_.auraTargets, 1, 20); number("farm.aura-hits", "Maximum hits per target", desired_.auraHits, 1, 64);
+        if (page == Page::Collection) {
+            for (int group = 1; group <= 4; ++group) {
+                constexpr const char* keys[]{"", "collection.chests", "collection.puzzles", "collection.resources", "collection.eggs"};
+                constexpr const char* names[]{"", "Chests", "Puzzles and oculi", "Resources", "Kibo eggs"};
+                int selected = (desired_.groups >> group) & 1;
+                check(keys[group], names[group], selected);
+                desired_.groups = selected ? desired_.groups | (1 << group) : desired_.groups & ~(1 << group);
+            }
+            if (ui->input_text && ui->input_text(ui->user, sdk::StringView(text_->Text("farm.keyword", "Collection name or ID")), keyword_.data(), keyword_.size(), 0)) desired_.keyword = keyword_.data();
+            slider("farm.settle", "Settle after landing (s)", desired_.settle, 0.5f, 10);
+            slider("farm.stay", "Maximum time per target (s)", desired_.stay, 1.5f, 120);
+            const auto action = [&](const char* key, const char* english, Action command) {
+                if (ui->button(ui->user, sdk::StringView(text_->Text(key, english)), 0, 0)) action_.store(command);
+            };
+            action("farm.start", "Start automatic collection", Action::Start); action("farm.stop", "Stop automatic collection", Action::Stop);
+            action("farm.skip", "Skip current collection target", Action::Skip); action("farm.reset", "Reset collection visits and counters", Action::Reset);
+            action("farm.area", "Refresh nearby area", Action::Area);
+        }
+        if (page == Page::Pickup) {
+            check("farm.pick", "Range pickup", desired_.pick); check("farm.pick-items", "Collectibles and kibo eggs", desired_.pickItems);
+            check("farm.pick-chests", "Pick up chests", desired_.pickChests); check("farm.pick-oculus", "Pick up oculi", desired_.pickOculus);
+            check("farm.pick-breakable", "Harvest trees, ores and crates", desired_.pickBreakable); check("farm.pick-idle", "Pick up while stopped", desired_.pickIdle);
+            slider("farm.pick-range", "Pickup range (m)", desired_.pickRange, 3, 70); slider("farm.pick-interval", "Pickup interval (s)", desired_.pickInterval, 0.1f, 3);
+            number("farm.pick-budget", "Pickup requests per pass", desired_.pickMaxSends, 1, 8);
+        }
+        if (page == Page::Aura) {
+            check("farm.aura", "Collection combat aura", desired_.aura); check("farm.aura-idle", "Combat aura while stopped", desired_.auraIdle);
+            check("farm.aura-flash", "Also attack shiny kibo", desired_.auraFlash); check("farm.aura-colorful", "Also attack colorful or special kibo", desired_.auraColorful);
+            slider("farm.aura-radius", "Combat aura range (m)", desired_.auraRadius, 1, 200); slider("farm.aura-interval", "Combat aura interval (s)", desired_.auraInterval, 0.2f, 2);
+            number("farm.aura-targets", "Combat targets per pass", desired_.auraTargets, 1, 20); number("farm.aura-hits", "Maximum hits per target", desired_.auraHits, 1, 64);
+        }
         if (desired_ != before) Require(config_.Queue(Json(desired_)), "Automatic collection settings could not be queued");
         lock.unlock();
         if (const auto model = model_.load(); model) {
-          if(model->value("done",std::uint64_t{})>0){
+          if(page == Page::Collection && model->value("done",std::uint64_t{})>0){
             const auto done = std::to_string(model->value("done", 0)), gone = std::to_string(model->value("gone", 0)), remaining = std::to_string(model->value("remaining", 0));
             const std::string_view args[]{done, gone, remaining};
             ui->text(ui->user, sdk::StringView(text_->Format("farm.progress", "{0} stops, {1} cleared, {2} left", args)));

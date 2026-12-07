@@ -1,3 +1,5 @@
+// Plugin origin: CarolBicsi.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/8f31e29
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/sdk/il2cpp.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -1447,7 +1449,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             !ui->text || !ui->text_wrapped || !ui->input_text || !ui->input_uint32 || !ui->same_line ||
             !ui->button_enabled || !ui->button_selected || !ui->checkbox || !ui->begin_child || !ui->end_child || !ui->separator)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        auto profile = LoadProfile(Host(host), "compatibility.profile.json", {"ap", "GameAssembly.dll", "il2cpp", "cabbird.buff-tools.v1"});
+        auto profile = LoadProfile(Host(host), "compatibility.profile.json", {"ap", "GameAssembly.dll", "il2cpp", "carolbicsi.buff-tools.v1"});
         if (!profile) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         c->profile = std::move(profile).value();
         c->idOffset = c->profile.Value("dataId", 4096, 4);
@@ -1523,7 +1525,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("cabbird.buff-tools"), StringView("Buff Tools"), StringView("Cabbird"), StringView("1.0.0"),
+        StringView("carolbicsi.buff-tools"), StringView("Buff Tools"), StringView("CarolBicsi"), StringView("1.0.0"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

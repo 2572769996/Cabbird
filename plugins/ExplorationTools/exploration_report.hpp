@@ -1,4 +1,5 @@
 #pragma once
+// Kibo collection/exploration redesign by sunxiaoshou (CarolBcsi/Kibo db74441)
 #include "exploration_targets.hpp"
 #include "cabbird/sdk/localization.hpp"
 #include <algorithm>
@@ -164,18 +165,11 @@ private:
             const auto parts = a.Ints(a.Get(row, "condition")); if (parts.size() >= 3 && parts[0] == 13059 && parts[1] == scene && parts[2] > 0) photos.insert(parts[2]);
         }
         std::map<std::pair<int, std::string>, int> bossExact; std::vector<std::tuple<int, std::string, int>> bosses;
-        for (const char* getter : {"getWorldFilterMarkTpl", "getWorldFilterTpl"}) if (a.Get(game, getter)) {
-            auto* marks = a.Call(game, getter); std::vector<Object*> marksRows;
-            if (a.Get(marks, "getTplListByWorldId")) for (const int type : {11, 96}) {
-                const auto list = a.Items(a.Call(marks, "getTplListByWorldId", {a.Box<std::int32_t>(scene), a.Box<std::int32_t>(type)})); marksRows.insert(marksRows.end(), list.begin(), list.end());
-            }
-            if (marksRows.empty()) marksRows = a.Items(a.Get(marks, "data"));
-            for (auto* row : marksRows) {
-                const int owner = By(a, marks, "getWorldId", row, "worldId"), type = By(a, marks, "getBossType", row, "bossType");
-                if (owner != scene || (type != 1 && type != 2)) continue;
-                const int id = By(a, marks, "getWorldmapId", row, "worldmapId"); const auto name = a.Text(a.Call(marks, "getName", {row}));
-                if (id > 0 && !name.empty()) { bossExact[{type, name}] = id; bosses.emplace_back(type, name, id); }
-            }
+        for (auto* row : WorldFilterMarks(a, scene)) {
+            const int owner = a.Int(a.Get(row, "worldId")), type = a.Int(a.Get(row, "bossType"));
+            if (owner != scene || (type != 1 && type != 2)) continue;
+            const int id = a.Int(a.Get(row, "worldmapId")); const auto name = a.Name(row);
+            if (id > 0 && !name.empty()) { bossExact[{type, name}] = id; bosses.emplace_back(type, name, id); }
         }
         const auto add = [&](Detail detail) { if (detail.id > 0 && detail.area > 0 && !detail.metric.empty() && detailKeys.emplace(detail.metric, detail.kind, detail.id).second) result.details.push_back(std::move(detail)); };
         std::set<int> groupIds;
@@ -312,10 +306,10 @@ private:
         const std::string key = kMetrics[metric - 1]; Json rows = Json::array(); const auto unlocks = metric == 6 ? TransferUnlocks(a, scene) : std::map<int,bool>{};
         std::map<int,std::string> markNames;
         if (metric == 6) {
-            auto* marks = a.Call(a.Global("L_GameTpl"),"getWorldFilterTpl");
-            auto* type = a.Get(a.Get(a.Global("L_MapConst"),"mapSievingType"),"transfer");
-            for (auto* row : a.Items(a.Call(marks,"getTplListByWorldId",{a.Box<std::int32_t>(scene),type})))
-                markNames[a.Int(a.Call(marks,"getWorldmapId",{row}))] = a.Text(a.Call(marks,"getName",{row}));
+            const int transfer = a.r.Enum("Azur.Gameplay.MapManager.mapSievingType", "transfer");
+            for (auto* row : WorldFilterMarks(a, scene))
+                if (a.Int(a.Get(row, "worldId")) == scene && a.Int(a.Get(row, "markType")) == transfer)
+                    markNames[a.Int(a.Get(row, "worldmapId"))] = a.Name(row);
         }
         Object* playables{};
         if (metric == 2) {

@@ -1,3 +1,5 @@
+// Plugin origin: CarolBicsi.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/37642c8
 // RarityScan -- 野生奇波稀有度扫描、传送与用户发起的捕捉。
 //
 // Derived from the Cabbird Collectibles plugin (AGPL-3.0-only, CabbirdAP/Cabbird).
@@ -10455,7 +10457,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
 CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* descriptor) {
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        cabbird::sdk::StringView("cabbird.rarity-scan"), cabbird::sdk::StringView("Rarity Scan"),
-        cabbird::sdk::StringView("Cabbird"), cabbird::sdk::StringView("1.3.1"), Load, Start, Stop, Unload, Update, Draw};
+        cabbird::sdk::StringView("carolbicsi.rarity-scan"), cabbird::sdk::StringView("Rarity Scan"),
+        cabbird::sdk::StringView("CarolBicsi"), cabbird::sdk::StringView("1.3.1"), Load, Start, Stop, Unload, Update, Draw};
     return {CABBIRD_STATUS_V1_OK, 0, {nullptr, 0}};
 }

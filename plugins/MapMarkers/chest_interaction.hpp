@@ -1,15 +1,10 @@
 #pragma once
 
-enum class NativeChestAction { None, Callback, Button };
-
-NativeChestAction ChestAction(std::string_view name) {
-    if (name == "Azur.Gameplay.World.WorldInteract.DefaultWorldInteractAction")
-        return NativeChestAction::Callback;
-    if (name == "Azur.Gameplay.World.WorldInteract.DirectSendMessageAction" ||
+bool ChestAction(std::string_view name) {
+    return name == "Azur.Gameplay.World.WorldInteract.DefaultWorldInteractAction" ||
+        name == "Azur.Gameplay.World.WorldInteract.DirectSendMessageAction" ||
         name == "Azur.Gameplay.World.WorldInteract.SetWorldObjComplete" ||
-        name == "Azur.Gameplay.World.WorldInteract.RandomChestAction")
-        return NativeChestAction::Button;
-    return NativeChestAction::None;
+        name == "Azur.Gameplay.World.WorldInteract.RandomChestAction";
 }
 
 std::int32_t ChestHostObjectId(const Runtime& runtime, Object* host) {
@@ -57,81 +52,96 @@ std::int32_t ChestHostObjectId(const Runtime& runtime, Object* host) {
         unitRoot.get(), nullptr, id) ? id : 0;
 }
 
-bool ChestButtonReason(const Runtime& runtime, const Method* click, std::int32_t& reason) {
-    const auto& api = runtime.Functions();
-    if (!click || !api.il2cpp_type_get_object) return false;
-    auto* type = api.il2cpp_type_get_object(api.il2cpp_method_get_param(click, 0));
-    Root name(runtime, api.il2cpp_string_new("BtnClick"));
-    auto* klass = runtime.FindClassAnyImage("System", "Enum");
-    void* args[]{const_cast<Object*>(type), name.get()};
-    Object* result{};
-    if (!type || !name.get() || !Invoke(runtime, Static(runtime, klass, "Parse",
-            {"System.Type", "System.String"}, "System.Object"), nullptr, args, result) || !result)
-        return false;
-    Root root(runtime, result);
-    return ReadInt(runtime, root.get(), "value__", reason);
-}
+// Use the same entry as the game's manual interaction button. It prepares the
+// action before invoking a default action callback; calling only that callback
+// does not prepare a newly streamed interaction.
+enum class ChestButtonStage : std::uint32_t {
+    Accepted, ManagerMissing, InteractionMissing, ActionMissing, Inactive, Disabled, NotReady, Rejected, Unavailable
+};
 
-bool PressChestButton(const Runtime& runtime, std::int32_t objectId) {
-    auto* world = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
-    Object* manager{};
-    if (!Invoke(runtime, Static(runtime, world, "get_InteractMgr", {},
-            "Azur.Gameplay.World.WorldInteract.WorldInteractManager"), nullptr, nullptr, manager) || !manager)
-        return false;
-    Root managerRoot(runtime, manager);
-    Root dictionary(runtime, ReadReference(runtime, managerRoot.get(), "m_AllWorldInteracts",
-        "System.Collections.Generic.Dictionary<"));
-    bool pressed{};
-    ForEachIntObjectDictionary(runtime, dictionary.get(), [&](std::int32_t, Object* object) {
-        Root objectRoot(runtime, object);
-        Object* host{};
-        if (!Invoke(runtime, Member(runtime, objectRoot.get(), "get_Host", {},
-                "Azur.Gameplay.World.WorldInteract.WorldInteractHost"), objectRoot.get(), nullptr, host) || !host)
-            return true;
-        Root hostRoot(runtime, host);
-        if (ChestHostObjectId(runtime, hostRoot.get()) != objectId) return true;
-        Object* action{};
-        if (!Invoke(runtime, Member(runtime, objectRoot.get(), "GetAction", {},
-                "Azur.Gameplay.World.WorldInteract.WorldInteractActionBase"), objectRoot.get(), nullptr, action) || !action)
-            return true;
-        Root actionRoot(runtime, action);
-        const auto& api = runtime.Functions();
-        const auto kind = ChestAction(runtime.TypeName(api.il2cpp_class_get_type(
-            api.il2cpp_object_get_class(actionRoot.get()))));
-        if (kind == NativeChestAction::None) return true;
-        if (kind == NativeChestAction::Callback) {
-            bool hasAction{};
-            std::int32_t process{}, version{};
-            if (!Value(runtime, Member(runtime, objectRoot.get(), "get_HasInteractionAction", {}, "System.Boolean"),
-                    objectRoot.get(), nullptr, hasAction) || !hasAction ||
-                !ReadInt(runtime, actionRoot.get(), "m_InteractAnimProcessID", process) || process != -1 ||
-                !ReadInt(runtime, actionRoot.get(), "m_InteractionActionVersion", version)) return true;
-            void* args[]{&version};
-            Object* ignored{};
-            pressed = Invoke(runtime, Member(runtime, actionRoot.get(), "InvokeInteractionAction",
-                {"System.Int32"}, "System.Void"), actionRoot.get(), args, ignored);
-            return !pressed;
-        }
-        bool enabled{};
-        std::int32_t sid{};
-        if (!Value(runtime, Member(runtime, objectRoot.get(), "get_IsEnabled", {}, "System.Boolean"),
-                objectRoot.get(), nullptr, enabled) ||
-            !Value(runtime, Member(runtime, objectRoot.get(), "GetSID", {}, "System.Int32"),
-                objectRoot.get(), nullptr, sid)) return true;
-        void* args[]{&sid};
-        if (enabled) Value(runtime, Member(runtime, managerRoot.get(), "TryTriggerButtonClick",
-            {"System.Int32"}, "System.Boolean"), managerRoot.get(), args, pressed);
-        if (!pressed) {
-            const auto* click = Member(runtime, objectRoot.get(), "TriggerInteractEvt",
-                {"Azur.Gameplay.World.WorldInteract.WorldInteractActionInvoker.InteractReason"}, "System.Void");
-            std::int32_t reason{};
-            if (ChestButtonReason(runtime, click, reason)) {
-                void* clickArgs[]{&reason};
-                Object* ignored{};
-                pressed = Invoke(runtime, click, objectRoot.get(), clickArgs, ignored);
+struct ChestButtonResult {
+    ChestButtonStage stage;
+    std::string detail;
+};
+
+ChestButtonResult PressChestButton(const Runtime& runtime, NativeRuntime& native, Egg& chest) {
+    constexpr auto objectType = "Azur.Gameplay.World.WorldInteract.WorldInteractObject";
+    constexpr auto managerType = "Azur.Gameplay.World.WorldInteract.WorldInteractManager";
+    std::string_view operation = "AzurWorld.get_InteractMgr";
+    try {
+        auto* manager = native.Invoke(native.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_InteractMgr",
+            managerType, {}, true));
+        if (!manager) return {ChestButtonStage::ManagerMissing, "interaction manager unavailable"};
+        operation = "WorldInteractManager.GetAllWorldInteracts parameter type";
+        const auto* getAll = native.Method(managerType, "GetAllWorldInteracts", "System.Void",
+            {"System.Collections.Generic.List<Azur.Gameplay.World.WorldInteract.WorldInteractObject>&"});
+        auto* listType = native.Api().il2cpp_class_from_type(native.Api().v1.il2cpp_method_get_param(getAll, 0));
+        // This ref parameter is an input buffer: the game clears and fills it,
+        // and throws on null. Resolve its actual closed generic class from the
+        // checked method parameter; inflated types need not appear in image lists.
+        operation = "List<WorldInteractObject>..ctor";
+        Object* objects = native.New(listType);
+        operation = "WorldInteractManager.GetAllWorldInteracts";
+        native.Invoke(getAll, manager, {&objects});
+        ChestButtonResult result{ChestButtonStage::InteractionMissing, "no matching loaded interaction"};
+        operation = "List<WorldInteractObject> enumeration";
+        for (auto* object : native.Items(objects)) {
+            if (!object) continue;
+            operation = "WorldInteractObject.get_Host";
+            auto* host = native.Invoke(native.Method(objectType, "get_Host",
+                "Azur.Gameplay.World.WorldInteract.WorldInteractHost"), object);
+            operation = "WorldInteractHost identity";
+            if (!host || ChestHostObjectId(runtime, host) != chest.objectId) continue;
+            operation = "WorldInteractObject.GetAction";
+            auto* action = native.Invoke(native.Method(objectType, "GetAction",
+                "Azur.Gameplay.World.WorldInteract.WorldInteractActionBase"), object);
+            if (!action || !ChestAction(native.TypeName(action))) {
+                if (result.stage == ChestButtonStage::InteractionMissing)
+                    result = {ChestButtonStage::ActionMissing, "no chest action on the matching interaction"};
+                continue;
             }
+            operation = "WorldInteractObject.GetWorldPosition";
+            const auto point = native.Value<Vector3>(native.Invoke(native.Method(objectType,
+                "GetWorldPosition", "UnityEngine.Vector3"), object), "UnityEngine.Vector3");
+            if (std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z)) {
+                chest.position = point;
+                chest.hasPosition = true;
+            }
+            operation = "WorldInteractObject.GetSID";
+            auto sid = native.Value<std::int32_t>(native.Invoke(native.Method(objectType, "GetSID", "System.Int32"), object));
+            operation = "WorldInteractManager.TryTriggerButtonClick";
+            if (native.Value<bool>(native.Invoke(native.Method(managerType, "TryTriggerButtonClick",
+                    "System.Boolean", {"System.Int32"}), manager, {&sid})))
+                return {ChestButtonStage::Accepted, "interaction accepted, sid=" + std::to_string(sid)};
+            const auto read = [&](const char* name) {
+                operation = name;
+                return native.Value<bool>(native.Invoke(native.Method(objectType, name, "System.Boolean"), object));
+            };
+            const auto identity = ", sid=" + std::to_string(sid);
+            operation = "WorldInteractManager.IsInteractActive";
+            if (!native.Value<bool>(native.Invoke(native.Method(managerType, "IsInteractActive",
+                    "System.Boolean", {"System.Int32"}), manager, {&sid}))) {
+                result = {ChestButtonStage::Inactive, "interaction is not active" + identity};
+            } else if (!read("get_IsEnabled")) {
+                result = {ChestButtonStage::Disabled, "interaction is disabled" + identity};
+            } else if (!read("get_CanTrigger")) {
+                operation = "WorldInteractActionInvoker.GetPlayerStatus";
+                auto status = native.Value<std::int32_t>(native.Invoke(native.Method(
+                    "Azur.Gameplay.World.WorldInteract.WorldInteractActionInvoker", "GetPlayerStatus",
+                    "Azur.Gameplay.World.WorldInteract.PlayerInteractStatus", {}, true)));
+                operation = "WorldInteractObject.IsActionInvokerInvokable";
+                const bool invokable = native.Value<bool>(native.Invoke(native.Method(objectType,
+                    "IsActionInvokerInvokable", "System.Boolean", {"Azur.Gameplay.World.WorldInteract.PlayerInteractStatus"}),
+                    object, {&status}));
+                result = {ChestButtonStage::NotReady, "interaction not ready" + identity +
+                    ", playerStatus=" + std::to_string(status) + ", angle=" + std::to_string(read("isAngleValid")) +
+                    ", playerCanInteract=" + std::to_string(invokable)};
+            } else result = {ChestButtonStage::Rejected, "TryTriggerButtonClick returned false" + identity};
         }
-        return !pressed;
-    });
-    return pressed;
+        return result;
+    } catch (const std::exception& error) {
+        return {ChestButtonStage::Unavailable, "interaction unavailable at " + std::string(operation) + ": " + error.what()};
+    } catch (...) {
+        return {ChestButtonStage::Unavailable, "interaction call failed at " + std::string(operation)};
+    }
 }

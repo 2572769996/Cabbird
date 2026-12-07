@@ -3,43 +3,83 @@
 内建功能分别打包为独立插件，版本以各插件的 `manifest.json` 为准，默认全部停用。先在插件管理器中加载插件；窗口内另有“启用”开关的功能，还需打开该开关。
 关闭窗口不会停用插件，停止或卸载请使用插件管理器。
 
-| 插件 | 插件 ID | 功能 |
+| 插件 | 插件 ID | 作者 | 功能 |
+| --- | --- | --- | --- |
+| Entity Overlay | `cabbird.entity-overlay` | Cabbird / CarolBicsi | 实体框、标签、分类与距离筛选 |
+| IL2CPP Dump | `cabbird.unity-dump` | Cabbird | IL2CPP 类型资料、明文 metadata 与资源清单导出 |
+| Lua Console | `cabbird.lua-console` | Cabbird | 运行本机 Lua 脚本，仅开发者模式显示 |
+| Player Coordinates | `cabbird.player-coords` | Cabbird | 读取玩家坐标、持续或手动刷新 |
+| 状态条（Status Bar） | `b1ank.status-bar` | b1ank | 玻璃状态条、帧率与 1% Low、时间及 CPU/GPU/内存指标 |
+| 帧率解锁（FPS Unlock） | `uiharu.fps-unlock` | Uiharu | 解锁帧率上限并关闭垂直同步 |
+| Player Teleport | `cabbird.player-teleport` | Cabbird | 坐标、地图光标、任务追踪、标记点与自定义点位传送 |
+| FakeUID | `cabbird.fake-uid` | Cabbird | 替换本地 UID 水印文本 |
+| Damage Multiplier（倍攻） | `cabbird.damage-replay` | Cabbird | 分别选择自己与两名联机队友的伤害倍攻 |
+| Entity Teleport | `cabbird.entity-teleport` | Cabbird | 筛选实体、指定坐标或带到玩家身边 |
+| Move Speed | `cabbird.move-speed` | Cabbird | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
+| 全局速度（Global Speed） | `uiharu.global-speed` | Uiharu | 缩放全局时间速度 |
+| Story Tools | `cabbird.story-tools` | Cabbird | 剧情、选项、教学与引导处理、任务脱困及已达标奖励领取 |
+| Free Flight | `cabbird.free-flight` | Cabbird | 镜头方向自由移动、升降与悬停 |
+| God Mode | `cabbird.god-mode` | Cabbird | 当前受控英雄的游戏原生无敌效果 |
+| 必定暴击（Always Crit） | `uiharu.always-crit` | Uiharu | 调整受控玩家伤害的暴击随机值 |
+| 反虚化（No Camera Fade） | `initcool.no-camera-fade` | initcool | 近距离相机下保持角色模型可见 |
+| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | Cabbird | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
+| Collectibles | `cabbird.collectibles` | Cabbird | 扫描当前大地图，逐个传送并交互收集 |
+| Auto Puzzle | `cabbird.auto-puzzle` | Cabbird | 原生解谜、玩法启动与结算、奖励领取及附近修理确认 |
+| Auto Loot | `cabbird.auto-loot` | Cabbird | 分类拾取、砍伐采矿、宝箱、书本与留声 |
+| 更好的动作（BetterPose） | `cabbird.better-pose` | Cabbird / CarolBicsi | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
+| 相机工具（Camera Tools） | `cabbird.camera-tools` | Cabbird | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
+| No Skill Cooldown | `nekohiko.no-skill-cd` | NEKONIKO | 清除当前角色与奇波的技能冷却与充能 |
+| 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环和无限冲刺 |
+| Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
+| 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
+| 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
+| 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
+| 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird | 浇水、收获、补种、牧场与家园奖励 |
+| 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
+| 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
+| 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
+| 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
+| 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
+
+## 作者与移植来源
+
+署名按 Cabbird、Kibo 的 fork 中的原始 manifest、源码署名与提交历史核对。独立移植插件使用原作者命名空间；
+自有插件中的第三方扩展保留原插件 ID，具体贡献同时记录在源码注释与 `NOTICE`。
+
+| 插件或功能 | 作者 | fork 内的来源 |
 | --- | --- | --- |
-| Entity Overlay | `cabbird.entity-overlay` | 实体框、标签、分类与距离筛选 |
-| IL2CPP Dump | `cabbird.unity-dump` | IL2CPP 类型资料、明文 metadata 与资源清单导出 |
-| Lua Console | `cabbird.lua-console` | 运行本机 Lua 脚本，仅开发者模式显示 |
-| Player Coordinates | `cabbird.player-coords` | 读取玩家坐标、持续或手动刷新 |
-| 状态条（Status Bar） | `cabbird.status-bar` | 玻璃状态条、帧率与 1% Low、时间及 CPU/GPU/内存指标 |
-| 帧率解锁（FPS Unlock） | `cabbird.fps-unlock` | 解锁帧率上限并关闭垂直同步 |
-| Player Teleport | `cabbird.player-teleport` | 坐标、地图光标、任务追踪、标记点与自定义点位传送 |
-| FakeUID | `cabbird.fake-uid` | 替换本地 UID 水印文本 |
-| Damage Multiplier（倍攻） | `cabbird.damage-replay` | 分别选择自己与两名联机队友的伤害倍攻 |
-| Entity Teleport | `cabbird.entity-teleport` | 筛选实体、指定坐标或带到玩家身边 |
-| Move Speed | `cabbird.move-speed` | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
-| 全局速度（Global Speed） | `cabbird.global-speed` | 缩放全局时间速度 |
-| Story Tools | `cabbird.story-tools` | 剧情、选项、教学与引导处理、任务脱困及已达标奖励领取 |
-| Free Flight | `cabbird.free-flight` | 镜头方向自由移动、升降与悬停 |
-| God Mode | `cabbird.god-mode` | 当前受控英雄的游戏原生无敌效果 |
-| 必定暴击（Always Crit） | `cabbird.always-crit` | 调整受控玩家伤害的暴击随机值 |
-| 反虚化（No Camera Fade） | `initcool.no-camera-fade` | 近距离相机下保持角色模型可见 |
-| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
-| Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
-| Auto Puzzle | `cabbird.auto-puzzle` | 原生解谜、玩法启动与结算、奖励领取及附近修理确认 |
-| Auto Loot | `cabbird.auto-loot` | 分类拾取、砍伐采矿、宝箱、书本与留声 |
-| 更好的动作（BetterPose） | `cabbird.better-pose` | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
-| 相机工具（Camera Tools） | `cabbird.camera-tools` | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
-| No Skill Cooldown | `nekohiko.no-skill-cd` | 清除当前角色与奇波的技能冷却与充能 |
-| 战斗工具（Combat Tools） | `cabbird.combat-tools` | 瞬破盾、能量、隐身、捕捉冷却、脱战、怪物行为、光环和无限冲刺 |
-| Buff 管理（Buff Tools） | `cabbird.buff-tools` | 原生 Buff 筛选、收藏、应用与停用 |
-| 试用奇波（Trial Kibo） | `cabbird.trial-kibo` | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
-| 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
-| 奇波家园（Home Inventory） | `cabbird.home-inventory` | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
-| 家园自动化（Home Automation） | `cabbird.home-automation` | 浇水、收获、补种、牧场与家园奖励 |
-| 世界工具（World Tools） | `cabbird.world-tools` | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
-| 路线捕捉（Route Capture） | `azur.route-capture` | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
-| 地图标记（Map Markers） | `cabbird.map-markers` | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
-| 探索工具（Exploration Tools） | `cabbird.exploration-tools` | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
-| 稀有度扫描（Rarity Scan） | `cabbird.rarity-scan` | 全地图扫描、分组巡回、去重与按条件捕捉 |
+| FPS Unlock、Global Speed、Always Crit | Uiharu（GitHub：uiharuayako） | [CarolBcsi/Cabbird `205ff48`](https://github.com/CarolBcsi/Cabbird/commit/205ff48) |
+| No Camera Fade | initcool（GitHub：limitcool） | [CarolBcsi/Cabbird `9352402`](https://github.com/CarolBcsi/Cabbird/commit/9352402) |
+| No Skill Cooldown | NEKONIKO（GitHub：KevinDurant01） | [CarolBcsi/Cabbird `7185b27`](https://github.com/CarolBcsi/Cabbird/commit/7185b27) |
+| StatusBar | b1ank；1pineappleduck 移植到 Cabbird | [CarolBcsi/Cabbird `e7017f4`](https://github.com/CarolBcsi/Cabbird/commit/e7017f4) 的源码署名 |
+| MapMarkers、RarityScan | CarolBicsi（GitHub：CarolBcsi） | [CarolBcsi/Cabbird `37642c8`](https://github.com/CarolBcsi/Cabbird/commit/37642c8)，地图标记后续移植见 [`8664560`](https://github.com/CarolBcsi/Cabbird/commit/8664560) |
+| BuffTools | CarolBicsi | [CarolBcsi/Cabbird `8f31e29`](https://github.com/CarolBcsi/Cabbird/commit/8f31e29) |
+| HomeInventory 的 Cabbird 插件实现 | CarolBicsi | [CarolBcsi/Cabbird `3c8a79d`](https://github.com/CarolBcsi/Cabbird/commit/3c8a79d) |
+| TrialKibo | W//Z；CarolBicsi 集成到 fork | [CarolBcsi/Cabbird `8664560`](https://github.com/CarolBcsi/Cabbird/tree/8664560/plugins/TrialKibo) 中的原始署名 |
+| RouteCapture、探索工具中的 AutoCollect 移植 | Sakuya | [LA-Sakuya/Cabbird `5b90939` 的 AzurPlugins](https://github.com/LA-Sakuya/Cabbird/tree/5b90939/AzurPlugins) |
+| 探索页改版、官方探索进度与资源分类 | sunxiaoshou | [CarolBcsi/Kibo `db74441`](https://github.com/CarolBcsi/Kibo/commit/db74441) |
+| Kibo 捕捉流程、规则与批量击杀扩展 | 1136665827 | [CarolBcsi/Kibo `4c3eb0a`](https://github.com/CarolBcsi/Kibo/commit/4c3eb0a)、[`c54d089`](https://github.com/CarolBcsi/Kibo/commit/c54d089) |
+| 定点捕捉／击杀扩展、放生与制作脚本 | teki0815 | [CarolBcsi/Kibo `d9301dd`](https://github.com/CarolBcsi/Kibo/commit/d9301dd)、[`2d1c854`](https://github.com/CarolBcsi/Kibo/commit/2d1c854) |
+| 日服维护与后续功能修复 | CarolBicsi | [Cabbird `3ab4e4d`](https://github.com/CarolBcsi/Cabbird/commit/3ab4e4d)、[Kibo `7070de6`](https://github.com/CarolBcsi/Kibo/commit/7070de6) |
+| 繁中本地化贡献 | liuyuns2 | [CarolBcsi/Kibo `fb0bc83` 的 NOTICE](https://github.com/CarolBcsi/Kibo/blob/fb0bc83/NOTICE) |
+
+本次署名调整涉及以下 ID；`initcool.no-camera-fade` 和 `nekohiko.no-skill-cd` 沿用上游作者 ID，路线捕捉使用 Sakuya 命名空间。
+
+| 旧 ID | 新 ID |
+| --- | --- |
+| `cabbird.fps-unlock` | `uiharu.fps-unlock` |
+| `cabbird.global-speed` | `uiharu.global-speed` |
+| `cabbird.always-crit` | `uiharu.always-crit` |
+| `cabbird.status-bar` | `b1ank.status-bar` |
+| `cabbird.trial-kibo` | `wz.trial-kibo` |
+| `cabbird.map-markers` | `carolbicsi.map-markers` |
+| `cabbird.rarity-scan` | `carolbicsi.rarity-scan` |
+| `cabbird.home-inventory` | `carolbicsi.home-inventory` |
+| `cabbird.buff-tools` | `carolbicsi.buff-tools` |
+| `azur.route-capture` | `sakuya.route-capture` |
+
+已有安装升级时，将 `Cabbird/config/plugins/<旧 ID>/` 和 `Cabbird/state/plugins/<旧 ID>/` 改为新 ID 对应的目录，
+并修改 `Cabbird/config/plugin-enablement.json` 中相应的键。目录内配置文件名与内容保持原样。
 
 ## 设置保存
 
@@ -80,7 +120,8 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
 
-移植功能的快捷键在各插件窗口内配置，支持键鼠和修饰键组合。开关可选择按下切换或按住临时启用，
+移植功能的快捷键在各插件窗口内配置，点击绑定按钮后直接按下组合键，例如 `Ctrl + F6`，按钮显示完整绑定。
+点击清除或在录入时按 `Backspace` / `Delete` 清空绑定，`Esc` 取消。开关可选择按下切换或按住临时启用，
 松开后恢复当前保存设置；操作类快捷键按下执行一次。绑定保存在各插件配置目录的 `config-feature-hotkeys.json`，
 临时按住状态不写入功能设置。
 
@@ -369,7 +410,7 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 
 ## Kibo 功能插件
 
-在插件管理器中分别启用所需插件。战斗工具补充瞬破盾、能量、隐身、捕捉冷却、脱战、对决、怪物行为、杀戮光环与无限冲刺，
+在插件管理器中分别启用所需插件。战斗工具补充能量、隐身、捕捉冷却、脱战、怪物行为、杀戮光环与无限冲刺，
 无敌、暴击、倍攻和技能冷却继续使用各自插件。Buff 管理支持查看原生 Buff 的效果与剩余时间、收藏和单独停用。
 
 试用奇波提供本地奇波、因子、属性、皮肤、预设、编队与骑乘。奇波家园用于资料导出和放生：先扫描并筛选，
@@ -381,7 +422,8 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 停用时在游戏线程恢复插件仍持有的临时状态。
 
 路线捕捉提供附近、全图、图鉴和记录点模式，可分别设置捕捉与击杀名单，保存路线和等待参数。
-自动放生和制卡使用随包构建的 `Cabbird/tools/automation/CabbirdAutomation.exe`，无需另装 Python。
+图像识别放生和制卡通过用户填写的外部命令运行，运行包不包含 Python 助手及其运行环境。
+使用这些操作前需要配置相应命令；原生捕捉和 HomeInventory 的原生放生不依赖 Python。
 执行时需要游戏在前台并关闭捕获鼠标的管理界面，停止任务或停用插件会取消助手进程。
 
 地图标记负责探索点、蛋和每日宝箱的分类与逐个交互；稀有度扫描负责全地图奇波分组巡回、去重和按条件捕捉。

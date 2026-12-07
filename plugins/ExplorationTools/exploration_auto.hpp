@@ -140,9 +140,8 @@ private:
         }
     }
     static void UnlockFog(Access& a) {
-        auto* manager = a.Global("C_MapManager");
-        if (!manager) manager = a.Static(kWorld, "MapMgr");
-        if (manager) { auto* store = a.Call(manager, "GetMapStore"); if (store && a.Get(store, "setUnlockAllArea")) a.Call(store, "setUnlockAllArea"); }
+        auto* manager = a.Static(kWorld, "MapMgr");
+        if (manager) { auto* store = a.Call(manager, "GetMapStore"); if (store) a.Call(store, "setUnlockAllArea"); }
     }
     static bool AllDone(Access& a, Object* unit) {
         return a.Boolean(a.StaticCall(kUnits, "IsFinish", {unit})) && a.Boolean(a.Get(unit, "stateComplete")) && a.Boolean(a.StaticCall(kUnits, "IsAllRewardClaimed", {unit}));

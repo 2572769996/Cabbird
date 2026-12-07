@@ -1,3 +1,5 @@
+// Plugin origin: NEKONIKO.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/7185b27
 // plugin.cpp -- No Skill Cooldown for Azur Promilia (Cabbird built-in).
 //
 // Clears skill cooldowns and charge for the controlled character (E/R), the pet
@@ -537,7 +539,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(
         sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("nekohiko.no-skill-cd"),
         StringView("No Skill Cooldown"),
-        StringView("NEKONIKO / CarolBicsi"),
+        StringView("NEKONIKO"),
         StringView("1.0.0"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();

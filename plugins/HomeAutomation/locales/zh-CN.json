@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
+    "tab.features": "功能",
     "hotkeys.unavailable": "请选择其他快捷键",
     "window.title": "家园自动化",
     "plugin.description": "浇水、收获、补种、牧场收取与家园奖励领取",
@@ -20,7 +21,7 @@
     "production.row": "{0} / {1} / {2} / {3}",
     "farm.counts": "生长 {0} · 缺水 {1} · 成熟 {2} · 空地 {3}",
     "action.failed": "无法执行家园操作，请检查日志",
-    "hotkeys.title": "热键",
+    "hotkeys.title": "快捷键",
     "hotkeys.listening": "请按键",
     "hotkeys.clear": "清除",
     "hotkeys.control": "Ctrl",

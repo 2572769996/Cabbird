@@ -1,3 +1,5 @@
+// Plugin origin: initcool.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/9352402
 // Local camera fade thresholds, resolved from metadata without fixed game offsets.
 // Each instance is rooted while its original values belong to this generation.
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
@@ -280,7 +282,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if(!descriptor||descriptor->struct_size<sizeof(*descriptor)||descriptor->api_major!=CABBIRD_PLUGIN_API_V1_MAJOR)
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor={sizeof(*descriptor),CABBIRD_PLUGIN_API_V1_MAJOR,CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("initcool.no-camera-fade"),StringView("No Camera Fade"),StringView("initcool / Cabbird"),StringView("1.1.0"),
+        StringView("initcool.no-camera-fade"),StringView("No Camera Fade"),StringView("initcool"),StringView("1.1.0"),
         Load,Start,Stop,Unload,Update,Draw};
     return Ok();
 }

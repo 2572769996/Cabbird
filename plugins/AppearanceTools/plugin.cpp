@@ -70,7 +70,7 @@ struct Context {
     std::uint64_t next_tick{};
 };
 CabbirdStatusV1 Failure(std::uint32_t code=CABBIRD_STATUS_V1_UNAVAILABLE){return {code,0,{}};}
-void Log(Context& c,std::string_view error)noexcept{try{if(c.core&&c.core->log&&!error.empty())c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_WARNING,StringView(error));}catch(...){}}
+void Log(Context& c,std::string_view error)noexcept{try{if(c.core&&c.core->log&&!error.empty())c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_WARNING,StringView("AppearanceTools: "+std::string(error)));}catch(...){}}
 void Diagnostic(Context& c,std::string_view error)noexcept{try{if(!error.empty()&&error!=c.last_diagnostic){c.last_diagnostic=error;Log(c,error);}}catch(...){}}
 void RecordError(Context& c)noexcept{try{std::scoped_lock lock(c.mutex);c.action_error=c.text.Text("error.record-file","Cannot read or write the record file");}catch(...){}}
 void PersistLocked(Context& c){if(c.settings!=c.saved&&c.save.Queue(Encode(c.settings).dump()))c.saved=c.settings;}
@@ -203,35 +203,34 @@ void CABBIRD_CALL Draw(void* raw,const CabbirdUiServiceV1*)noexcept{
         if(!c.window.id||!Succeeded(c.windows->state(c.windows->user,c.window,&state))||!state.open){c.hotkeys.CancelCapture();return;}
         int visible{};if(!Succeeded(c.windows->begin(c.windows->user,c.window,0,&visible))){c.hotkeys.CancelCapture();return;}
         struct End{Context& c;~End(){c.windows->end(c.windows->user,c.window);}}end{c};if(!visible){c.hotkeys.CancelCapture();return;}
-        {
-        std::scoped_lock lock(c.mutex);
-        if(!c.runtime_error.empty())c.ui->text(c.ui->user,StringView(c.runtime_error));
-        for(std::size_t i=0;i<kKeys.size();++i){
-            const auto label=c.text.Text(kLabelKeys[i],kLabels[i]);
-            if(i>=5&&i<=8){if(c.ui->input_uint32(c.ui->user,StringView(label),&c.settings.values[i],1,5))c.errors[i].clear();c.settings.values[i]=std::clamp(c.settings.values[i],i==5?1u:0u,i==5?100u:6u);}
-            else{int value=c.settings.values[i]!=0;if(c.ui->checkbox(c.ui->user,StringView(label),&value))c.errors[i].clear();c.settings.values[i]=value;}
-            if(!c.errors[i].empty())c.ui->text(c.ui->user,StringView(c.errors[i]));
-        }
-        c.ui->separator(c.ui->user);
-        for(const auto& row:appearance::world_dorm::ReadOptions()){
-            c.ui->text(c.ui->user,StringView(row.label.empty()?std::to_string(row.hero):row.label));
-            for(const auto& option:row.options){
-                const auto name=option.item==0?c.text.Text("dorm.default","Default"):option.item==UINT32_MAX?c.text.Text("dorm.normal","Normal outfit"):option.label;
-                const auto label=name+"##dorm-"+std::to_string(row.hero)+'-'+std::to_string(option.item);
-                const int clicked=c.ui->button_selected
-                    ?c.ui->button_selected(c.ui->user,StringView(label),0,0,row.selected==option.item,1)
-                    :c.ui->button(c.ui->user,StringView(label),0,0);
-                if(clicked)appearance::world_dorm::Select(row.hero,option.item);
+        c.hotkeys.DrawTabbed(c.ui, c.text.Text("tab.features", "Features"), [&] {
+            std::scoped_lock lock(c.mutex);
+            if(!c.runtime_error.empty())c.ui->text(c.ui->user,StringView(c.runtime_error));
+            for(std::size_t i=0;i<kKeys.size();++i){
+                const auto label=c.text.Text(kLabelKeys[i],kLabels[i]);
+                if(i>=5&&i<=8){if(c.ui->input_uint32(c.ui->user,StringView(label),&c.settings.values[i],1,5))c.errors[i].clear();c.settings.values[i]=std::clamp(c.settings.values[i],i==5?1u:0u,i==5?100u:6u);}
+                else{int value=c.settings.values[i]!=0;if(c.ui->checkbox(c.ui->user,StringView(label),&value))c.errors[i].clear();c.settings.values[i]=value;}
+                if(!c.errors[i].empty())c.ui->text(c.ui->user,StringView(c.errors[i]));
             }
-        }
-        const auto button=[&](std::string_view key,std::string_view fallback,Action action){if(c.ui->button_enabled(c.ui->user,StringView(c.text.Text(key,fallback)),0,0,!c.busy.load()&&((action!=Action::Save&&action!=Action::Load)||c.record_file_input[0])))c.action.store(action);};
-        button("restore","Restore wardrobe",Action::RestoreWardrobe);button("refresh","Refresh characters",Action::Refresh);button("clear","Clear local records",Action::Clear);
-        if(c.ui->input_text(c.ui->user,StringView(c.text.Text("record-file","Record file")),c.record_file_input.data(),c.record_file_input.size(),0)&&c.record_file_input[0])c.settings.file=c.record_file_input.data();
-        button("save","Export records",Action::Save);button("load","Import records",Action::Load);
-        if(!c.action_error.empty())c.ui->text(c.ui->user,StringView(c.action_error));
-        PersistLocked(c);
-        }
-        c.hotkeys.Draw(c.ui);
+            c.ui->separator(c.ui->user);
+            for(const auto& row:appearance::world_dorm::ReadOptions()){
+                c.ui->text(c.ui->user,StringView(row.label.empty()?std::to_string(row.hero):row.label));
+                for(const auto& option:row.options){
+                    const auto name=option.item==0?c.text.Text("dorm.default","Default"):option.item==UINT32_MAX?c.text.Text("dorm.normal","Normal outfit"):option.label;
+                    const auto label=name+"##dorm-"+std::to_string(row.hero)+'-'+std::to_string(option.item);
+                    const int clicked=c.ui->button_selected
+                        ?c.ui->button_selected(c.ui->user,StringView(label),0,0,row.selected==option.item,1)
+                        :c.ui->button(c.ui->user,StringView(label),0,0);
+                    if(clicked)appearance::world_dorm::Select(row.hero,option.item);
+                }
+            }
+            const auto button=[&](std::string_view key,std::string_view fallback,Action action){if(c.ui->button_enabled(c.ui->user,StringView(c.text.Text(key,fallback)),0,0,!c.busy.load()&&((action!=Action::Save&&action!=Action::Load)||c.record_file_input[0])))c.action.store(action);};
+            button("restore","Restore wardrobe",Action::RestoreWardrobe);button("refresh","Refresh characters",Action::Refresh);button("clear","Clear local records",Action::Clear);
+            if(c.ui->input_text(c.ui->user,StringView(c.text.Text("record-file","Record file")),c.record_file_input.data(),c.record_file_input.size(),0)&&c.record_file_input[0])c.settings.file=c.record_file_input.data();
+            button("save","Export records",Action::Save);button("load","Import records",Action::Load);
+            if(!c.action_error.empty())c.ui->text(c.ui->user,StringView(c.action_error));
+            PersistLocked(c);
+        });
     }catch(...){try{c.hotkeys.CancelCapture();}catch(...){}Log(c,"Appearance Render callback failed");}
 }
 CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host,void** output)noexcept{
@@ -299,5 +298,5 @@ void CABBIRD_CALL Unload(void* raw)noexcept{try{delete static_cast<Context*>(raw
 }
 CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* descriptor){
     if(!descriptor||descriptor->struct_size<sizeof(*descriptor)||descriptor->api_major!=CABBIRD_PLUGIN_API_V1_MAJOR)return Failure(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
-    *descriptor={sizeof(*descriptor),CABBIRD_PLUGIN_API_V1_MAJOR,CABBIRD_PLUGIN_API_V1_MINOR,StringView("cabbird.appearance-tools"),StringView("Appearance Tools"),StringView("Cabbird / Kibo contributors"),StringView("1.0.0"),Load,Start,Stop,Unload,Update,Draw};return Ok();
+    *descriptor={sizeof(*descriptor),CABBIRD_PLUGIN_API_V1_MAJOR,CABBIRD_PLUGIN_API_V1_MINOR,StringView("cabbird.appearance-tools"),StringView("Appearance Tools"),StringView("Cabbird / CarolBicsi"),StringView("1.0.0"),Load,Start,Stop,Unload,Update,Draw};return Ok();
 }

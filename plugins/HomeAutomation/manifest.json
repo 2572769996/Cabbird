@@ -3,7 +3,7 @@
   "id": "cabbird.home-automation",
   "name": "Home Automation",
   "description": "Water and harvest crops, replant seeds, collect ranch drops and home rewards.",
-  "author": "Cabbird / Kibo contributors",
+  "author": "Cabbird",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "entry": "plugin.dll",

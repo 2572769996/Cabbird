@@ -56,27 +56,37 @@ inline std::optional<int> ObjectType(Access& a, std::string_view name) {
     if (!a.r.TryField(type, name, type, true)) return {};
     return a.r.Enum(type, name);
 }
+inline std::vector<Object*> WorldFilterMarks(Access& a, int scene) {
+    auto* rows = a.r.Invoke(a.r.Method("Azur.Gameplay.Table.TDWorldFilterMarkTable", "GetListDataBySceneId",
+        "System.Collections.Generic.List<Azur.Gameplay.Table.TDWorldFilterMark>", {"System.Int32"}, true), nullptr, {&scene});
+    return a.Items(rows);
+}
 inline std::map<int, bool> TransferUnlocks(Access& a, int scene) {
-    auto* game = a.Global("L_GameTpl"); auto* store = a.Global("L_SceneStore");
-    auto* transfer = a.Get(a.Get(a.Global("L_MapConst"), "mapSievingType"), "transfer");
-    if (!game || !store || !transfer) return {};
-    auto* marks = a.Call(game, "getWorldFilterTpl");
-    auto* rows = a.Call(marks, "getTplListByWorldId", {a.Box<std::int32_t>(scene), transfer});
+    // Use the current native map catalogue/store rather than the older game
+    // template functions that can be absent from L_GameTpl / L_SceneStore.
+    auto* manager = a.Static("Lens.Gameplay.Modules.Azur.AzurWorld", "MapMgr");
+    Require(manager, "Map manager is not prepared");
+    auto* store = a.r.Invoke(a.r.Method("Azur.Gameplay.MapManager.MapManager", "GetMapStore", "Lens.Gameplay.UI.MapStore"), manager);
+    Require(store, "Waypoint store is not prepared");
+    const int transfer = a.r.Enum("Azur.Gameplay.MapManager.mapSievingType", "transfer");
     std::map<int, std::optional<int>> positions;
-    for (auto* row : a.Items(rows)) {
-        const int id = a.Int(a.Call(marks, "getWorldmapId", {row})), position = a.Int(a.Call(marks, "getPosId", {row}));
+    for (auto* row : WorldFilterMarks(a, scene)) {
+        if (a.Int(a.Get(row, "worldId")) != scene || a.Int(a.Get(row, "markType")) != transfer) continue;
+        const int id = a.Int(a.Get(row, "worldmapId")), position = a.Int(a.Get(row, "posId"));
         if (id <= 0) continue;
         if (const auto found = positions.find(id); found != positions.end() && found->second != position) found->second.reset();
         else if (position > 0) positions.emplace(id, position);
         else positions[id] = {};
     }
-    const auto synced = !a.Items(a.Call(store, "getAllUnlockPoint")).empty();
+    auto* unlocks = a.r.Ref(store, "m_unlockBorthPoint", "System.Collections.Generic.HashSet<System.Int32>");
+    Require(unlocks, "Waypoint unlock cache is not prepared");
+    const bool synced = a.Int(a.Get(unlocks, "Count")) > 0;
+    const auto* isUnlocked = a.r.Method("Lens.Gameplay.UI.MapStore", "IsTransPointUnlock", "System.Boolean", {"System.Int32"});
     std::map<int, bool> result;
     for (const auto& [id, position] : positions) if (position) {
-        auto* value = a.Call(store, "getPointIsUnlock", {a.Box<std::int32_t>(*position)});
-        if (value && a.Type(value) == "System.Boolean") {
-            const bool unlocked = a.Boolean(value); if (unlocked || synced) result[id] = unlocked;
-        }
+        auto point = static_cast<std::int32_t>(*position);
+        const bool unlocked = a.r.Value<bool>(a.r.Invoke(isUnlocked, store, {&point}));
+        if (unlocked || synced) result[id] = unlocked;
     }
     return result;
 }
@@ -128,7 +138,8 @@ public:
         if (map_.value && map_.Get(a.r) != map) Reset(a.r);
         if (!map_.value) {
             if (now < nextScan_) return;
-            map_.Reset(a.r, map); buildingReady_ = true; unlocks_ = TransferUnlocks(a, scene); RefreshRemote(a, false);
+            unlocks_ = TransferUnlocks(a, scene);
+            map_.Reset(a.r, map); buildingReady_ = true; RefreshRemote(a, false);
             if (!eggCatalogueReady_) {
                 auto* table = a.StaticCall("Azur.Gameplay.Table.TDPetEggTable", "GetInstance", {a.Box<bool>(false)});
                 Require(table, "Pet egg catalogue is not prepared"); eggIterator_.Reset(a.r, a.Call(table, "GetKeysEnumerator"));

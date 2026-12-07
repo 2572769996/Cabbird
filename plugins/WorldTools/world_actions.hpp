@@ -26,13 +26,6 @@ inline void NextWeather(Runtime& r) {
         if (manager && v.IsFunction(v.Get(manager, "refreshWeatherList"))) v.CallMethod(manager, "refreshWeatherList");
     } catch (...) {}
 }
-inline void RevealFog(Runtime& r) {
-    auto* manager = r.Invoke(r.Method(AzurWorld, "get_MapMgr", "Azur.Gameplay.MapManager.MapManager", {}, true));
-    Require(manager != nullptr, "Map manager is unavailable");
-    auto* store = r.Invoke(r.Method("Azur.Gameplay.MapManager.MapManager", "GetMapStore", "Lens.Gameplay.UI.MapStore"), manager);
-    Require(store != nullptr, "Map store is unavailable");
-    r.Invoke(r.Method("Lens.Gameplay.UI.MapStore", "setUnlockAllArea", "System.Void"), store);
-}
 inline void StarHeal(Runtime& r, xlua::Values& v) {
     auto* store = v.GetGlobal("L_StarHealingStore");
     Require(v.IsTable(store) && v.IsFunction(v.Get(store, "req_CSProtoWorldMapActiveBehavior")), "Star healing is unavailable");

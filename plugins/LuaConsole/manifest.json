@@ -3,7 +3,7 @@
   "id": "cabbird.lua-console",
   "name": "Lua Console",
   "description": "Run a local Lua script from plugin storage in the game Lua VM.",
-  "author": "Cabbird / Kibo contributors",
+  "author": "Cabbird",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "entry": "plugin.dll",

@@ -159,7 +159,7 @@ typedef struct CabbirdEspCameraV1 {
 |---|---|
 | `snapshot(user, CabbirdInputSnapshotV1*)` | 一次取当前输入状态 |
 | `was_pressed(user, virtual_key, *pressed)` | 指定虚拟键本帧是否按下 |
-| `register_hotkey(user, CabbirdHotkeySpecV1*, callback, callback_user, *handle)` | 注册热键 |
+| `register_hotkey(user, CabbirdHotkeySpecV1*, callback, callback_user, *handle)` | 注册快捷键 |
 | `release_hotkey(user, handle)` | 撤销 |
 | `capture_state(user, *capture_flags)` | 当前捕获标志（鼠标/键盘/文本输入） |
 

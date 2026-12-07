@@ -62,7 +62,7 @@ struct Settings {
     std::vector<Spot> waitPoints;
     std::string targetFilter, routeFilter;
     int addToKill{};
-    // Route planner (azur.route-capture).
+    // Route planner (sakuya.route-capture).
     int routeMode{0};  // 0 by family, 1 by element, 2 every point on the map
     int routeFamily{-1};                // legacy single choice, moved into routeFamilies
     std::vector<int> routeFamilies;     // by family: every ticked family / evolution line

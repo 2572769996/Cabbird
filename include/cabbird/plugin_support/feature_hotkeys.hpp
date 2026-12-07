@@ -201,17 +201,40 @@ public:
         } catch (...) { return false; }
     }
 
-    void Draw(const CabbirdUiServiceV1* ui) {
+    template<class DrawFeatures>
+    void DrawTabbed(const CabbirdUiServiceV1* ui, std::string_view feature_title, DrawFeatures&& draw_features) {
+        bool drawn{};
+        struct Capture {
+            FeatureHotkeys& owner; bool& drawn;
+            ~Capture() { if (!drawn) owner.CancelCapture(); }
+        } capture{*this, drawn};
+        if (!text_ || !ui || ui->struct_size < sizeof(*ui) || !ui->begin_tab_bar || !ui->end_tab_bar ||
+            !ui->begin_tab_item || !ui->end_tab_item) return;
+        if (!ui->begin_tab_bar(ui->user, StringView("feature-hotkeys.tabs"), 0)) return;
+        struct EndBar { const CabbirdUiServiceV1* ui; ~EndBar() { ui->end_tab_bar(ui->user); } } bar{ui};
+        const auto features = std::string(feature_title) + "###feature-hotkeys.features";
+        if (ui->begin_tab_item(ui->user, StringView(features), nullptr, 0, 1)) {
+            struct EndItem { const CabbirdUiServiceV1* ui; ~EndItem() { ui->end_tab_item(ui->user); } } item{ui};
+            draw_features();
+        }
+        if (ui->begin_tab_item(ui->user, StringView(text_->Label("hotkeys.title", "Hotkeys", "feature-hotkeys.bindings")), nullptr, 0, 1)) {
+            struct EndItem { const CabbirdUiServiceV1* ui; ~EndItem() { ui->end_tab_item(ui->user); } } item{ui};
+            drawn = true;
+            Draw(ui, false);
+        }
+    }
+
+    void Draw(const CabbirdUiServiceV1* ui, bool show_title = true) {
         if (!text_ || !ui || ui->struct_size < sizeof(*ui) || !ui->text || !ui->button || !ui->checkbox || !ui->same_line ||
             !ui->open_popup || !ui->begin_popup_modal || !ui->end_popup || !ui->close_current_popup) return;
         std::scoped_lock lock(mutex_);
         if (!bound_ || stopped_) return;
-        ui->text(ui->user, StringView(text_->Text("hotkeys.title", "Hotkeys")));
+        if (show_title) ui->text(ui->user, StringView(text_->Text("hotkeys.title", "Hotkeys")));
         for (std::size_t i{}; i < rows_.size(); ++i) {
             auto& row = rows_[i]; auto binding = row.binding;
             ui->text(ui->user, StringView(text_->Text(row.entry.label_key, row.entry.english)));
-            const auto key = recording_ == i ? text_->Text("hotkeys.listening", "Press a key") : KeyName(binding.virtual_key);
-            if (ui->button(ui->user, StringView(key + "###hotkey-bind-" + row.entry.id), 100, 0)) {
+            const auto key = recording_ == i ? text_->Text("hotkeys.listening", "Press a key") : BindingName(binding);
+            if (ui->button(ui->user, StringView(key + "###hotkey-bind-" + row.entry.id), 0, 0)) {
                 if (recording_ == i) CancelCaptureLocked();
                 else {
                     CabbirdInputSnapshotV1 sample{sizeof(sample)};
@@ -223,21 +246,13 @@ public:
             }
             ui->same_line(ui->user, 0, -1);
             if (ui->button(ui->user, StringView(text_->Label("hotkeys.clear", "Clear", "hotkey-clear-" + row.entry.id)), 0, 0)) {
-                binding.virtual_key = 0; if (recording_ == i) CancelCaptureLocked();
+                binding.virtual_key = 0; binding.modifiers = 0;
+                if (recording_ == i) CancelCaptureLocked();
             }
-            const auto modifier = [&](const char* key, const char* fallback, std::uint32_t mask, bool same_line = true) {
-                if (same_line) ui->same_line(ui->user, 0, -1);
-                int selected = (binding.modifiers & mask) != 0;
-                if (ui->checkbox(ui->user, StringView(text_->Label(key, fallback, std::string(key) + '-' + row.entry.id)), &selected))
-                    binding.modifiers = selected ? binding.modifiers | mask : binding.modifiers & ~mask;
-            };
-            modifier("hotkeys.control", "Ctrl", CABBIRD_INPUT_MODIFIER_V1_CONTROL, false);
-            modifier("hotkeys.shift", "Shift", CABBIRD_INPUT_MODIFIER_V1_SHIFT);
-            modifier("hotkeys.alt", "Alt", CABBIRD_INPUT_MODIFIER_V1_ALT);
-            modifier("hotkeys.super", "Super", CABBIRD_INPUT_MODIFIER_V1_SUPER);
             if (row.entry.get) {
                 ui->same_line(ui->user, 0, -1); int hold = binding.mode == Mode::Hold;
-                if (ui->checkbox(ui->user, StringView(text_->Label("hotkeys.hold", "Hold", "hotkey-mode-" + row.entry.id)), &hold))
+                const auto checkbox = ui->checkbox_square ? ui->checkbox_square : ui->checkbox;
+                if (checkbox(ui->user, StringView(text_->Label("hotkeys.hold", "Hold", "hotkey-mode-" + row.entry.id)), &hold))
                     binding.mode = hold ? Mode::Hold : Mode::Press;
             }
             if (row.binding != binding) { row.binding = binding; dirty_ = true; }
@@ -363,11 +378,23 @@ private:
             if (key == 0x1b) { CancelCaptureLocked(); return; }
             auto& value = rows_[recording_].binding;
             const auto vk = key == 8 || key == 0x2e ? 0u : key;
-            const Binding captured{vk, sample.modifiers, value.mode};
+            const Binding captured{vk, vk ? sample.modifiers : 0u, value.mode};
             if (Valid(captured, bool(rows_[recording_].entry.get))) { value = captured; dirty_ = true; CancelCaptureLocked(); }
             return;
         }
         recording_sequence_ = sample.sequence;
+    }
+    std::string BindingName(Binding binding) const {
+        if (!binding.virtual_key) return KeyName(0);
+        std::string name;
+        const auto modifier = [&](std::uint32_t mask, const char* key, const char* fallback) {
+            if (binding.modifiers & mask) name += text_->Text(key, fallback) + " + ";
+        };
+        modifier(CABBIRD_INPUT_MODIFIER_V1_CONTROL, "hotkeys.control", "Ctrl");
+        modifier(CABBIRD_INPUT_MODIFIER_V1_SHIFT, "hotkeys.shift", "Shift");
+        modifier(CABBIRD_INPUT_MODIFIER_V1_ALT, "hotkeys.alt", "Alt");
+        modifier(CABBIRD_INPUT_MODIFIER_V1_SUPER, "hotkeys.super", "Win");
+        return name + KeyName(binding.virtual_key);
     }
     std::string KeyName(std::uint32_t key) const {
         if (!key) return text_->Text("hotkeys.unbound", "Unbound");

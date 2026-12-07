@@ -61,8 +61,11 @@ void* Il2cpp::FindField(void* klass,std::string_view name,std::string_view expec
 }
 ManagedObject* Il2cpp::Invoke(const void* method,void* object,void** args,std::string& error)const{
     error.clear();ManagedObject* result{};ManagedObject* exception{};
-    if(!sdk::il2cpp::Context(Api().v1).Invoke(static_cast<const CabbirdMethodInfoV1*>(method),static_cast<ManagedObject*>(object),args,&result,&exception))
+    if(!sdk::il2cpp::Context(Api().v1).Invoke(static_cast<const CabbirdMethodInfoV1*>(method),static_cast<ManagedObject*>(object),args,&result,&exception)) {
         error=exception?"Managed appearance invocation failed":"Appearance method invocation failed";
+        if(method)error+=": "+TypeName(class_get_type(method_get_class(method)))+"."+method_get_name(method);
+        if(exception)error+=" ("+TypeName(class_get_type(object_get_class(exception)))+")";
+    }
     return result;
 }
 ManagedObject* Il2cpp::ArrayElement(ManagedObject* array,std::size_t index,std::string& error)const{

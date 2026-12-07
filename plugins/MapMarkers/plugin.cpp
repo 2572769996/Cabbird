@@ -1,3 +1,5 @@
+// Plugin origin: CarolBicsi.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/37642c8
 // MapMarkers -- 显示大地图上的标记，并按种类筛选。
 //
 // Derived from the Cabbird RarityScan plugin (AGPL-3.0-only, CabbirdAP/Cabbird).
@@ -98,8 +100,9 @@ struct PickupState {
     bool chests{};
     bool daily{}, all{};
     std::set<std::int32_t> dailyListedScenes;
+    std::set<std::pair<std::int32_t, std::int32_t>> visitedObjects;
     double spawnStarted{-1}, openDeadline{}, holdNext{};
-    std::uint32_t answerPolls{};
+    std::uint32_t answerPolls{}, diagnosticStages{};
     bool cancellationRequested{};
     Bag bagBefore;
     bool replyReported{};
@@ -2402,10 +2405,13 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV2* ap
         }
         const auto dailyPick = c.dailyPickRequested.exchange(0);
         if (dailyPick) {
+            PickupLog(c, "daily-flow-v2: received daily chest action=" + std::to_string(dailyPick));
             if (c.pickup.interactionRequested) ClearEggInteraction(native, c);
             c.manualMove = {};
             ReadDailyChests(runtime, c);
             StartDailyPickup(c, dailyPick, c.chestPickMap.exchange(0));
+            PickupLog(c, "daily chest queue started: targets=" + std::to_string(c.pickup.queue.size()) +
+                ", currentScene=" + std::to_string(c.worldId_));
         }
         const auto eggTeleport = c.eggTeleportRequested.exchange(0);
         if (eggTeleport) {
@@ -2782,9 +2788,9 @@ const CabbirdPluginDescriptorV1 kDescriptor = {
     sizeof(CabbirdPluginDescriptorV1),
     CABBIRD_PLUGIN_API_V1_MAJOR,
     CABBIRD_PLUGIN_API_V1_MINOR,
-    cabbird::sdk::StringView("cabbird.map-markers"),
+    cabbird::sdk::StringView("carolbicsi.map-markers"),
     cabbird::sdk::StringView("Map Markers"),
-    cabbird::sdk::StringView("Cabbird / CarolBicsi"),
+    cabbird::sdk::StringView("CarolBicsi"),
     cabbird::sdk::StringView("1.3.1"),
     Load,
     Start,

@@ -3,6 +3,7 @@
 // boundary. All feature behavior and reversible state are owned by C++ on Game.
 #include "world_fishing.hpp"
 #include "world_actions.hpp"
+#include "world_fog.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
@@ -59,6 +60,7 @@ struct Context final {
     world::Environment environment;
     world::Fishing fishing;
     world::PortablePages pages;
+    world::Fog fog;
     bool initialized{};
     Settings applied;
     Settings effective;
@@ -141,6 +143,7 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
         native::Runtime runtime(*api, &c.metadata);
         c.initialized = true;
         if (!c.pages.RefreshHook()) Diagnostic(c, "Formation hook dispatch coverage was lost");
+        if (!c.fog.RefreshHooks()) Diagnostic(c, "Map fog hook dispatch coverage was lost");
         c.ready.store(true);
         const Settings s = c.effective;
         const auto now = std::chrono::steady_clock::now();
@@ -169,7 +172,7 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
             std::string detail;
             try {
                 if (action == Action::Weather) world::NextWeather(runtime);
-                else if (action == Action::Fog) world::RevealFog(runtime);
+                else if (action == Action::Fog) c.fog.Reveal(runtime);
                 else {
                     xlua::Values values(runtime);
                     if (action == Action::Heal) world::StarHeal(runtime, values);
@@ -196,6 +199,12 @@ CabbirdStatusV1 CABBIRD_CALL Restore(void* raw, const CabbirdIl2CppApiV2* api) n
         if (!api) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         native::Runtime runtime(*api, &c.metadata);
         bool success = c.pages.ReleaseHook();
+        try {
+            std::string redraw_error;
+            if (!c.fog.Restore(runtime, redraw_error)) success = false;
+            if (!redraw_error.empty()) Diagnostic(c, redraw_error);
+        }
+        catch (const std::exception& error) { Diagnostic(c, error.what()); success = false; }
         const auto detail = c.environment.Apply(runtime, false, 720, false, false, false);
         if (!detail.empty()) { Diagnostic(c, detail); success = false; }
         if (c.fishing.wait.table || c.fishing.loop.table || c.fishing.wait_events.queue ||
@@ -256,53 +265,53 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0, &visible))) return;
         struct EndWindow { Context& c; ~EndWindow() { static_cast<void>(c.windows->end(c.windows->user, c.window)); } } end{c};
         if (!visible) { c.hotkeys.CancelCapture(); return; }
-        Settings s, before;
-        std::string action_error, environment_error, fishing_error;
-        std::uint32_t caught{};
-        { std::scoped_lock lock(c.mutex);
-          s = before = c.settings; action_error = c.action_error;
-          environment_error = c.environment_error; fishing_error = c.fishing_error; caught = c.caught; }
-        c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.fishing", "Automatic fishing")), &s.auto_fish);
-        if (s.auto_fish && caught != 0) {
-            const auto count = std::to_string(caught);
-            const std::array<std::string_view, 1> args{count};
-            c.ui->text(c.ui->user, StringView(c.text.Format("fishing.caught", "Caught: {0}", args)));
-        }
-        if (s.auto_fish && !fishing_error.empty()) c.ui->text(c.ui->user, StringView(fishing_error));
-        c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.lock_time", "Lock time of day")), &s.lock_time);
-        c.ui->input_uint32(c.ui->user, StringView(c.text.Text("settings.time_minutes", "Minutes after midnight")), &s.time_minutes, 1, 60);
-        s.time_minutes = std::min(s.time_minutes, 1439u);
-        c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.no_camera", "Disable combat camera changes")), &s.no_camera);
-        c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.hide_damage", "Hide damage numbers")), &s.hide_damage);
-        c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.hide_ui", "Hide game interface")), &s.hide_ui);
-        if (!environment_error.empty()) c.ui->text(c.ui->user, StringView(environment_error));
-        c.ui->separator(c.ui->user);
-        Button(c, c.text.Text("action.weather", "Next weather"), Action::Weather);
-        Button(c, c.text.Text("action.heal", "Star healing"), Action::Heal);
-        Button(c, c.text.Text("action.fog", "Reveal map fog"), Action::Fog);
-        Button(c, c.text.Text("action.outline", "Toggle gathering outlines"), Action::Outline);
-        if (!action_error.empty()) c.ui->text(c.ui->user, StringView(action_error));
-        c.ui->separator(c.ui->user);
-        Button(c, c.text.Text("page.shop", "Shop"), Action::Shop);
-        Button(c, c.text.Text("page.entrust_shop", "Entrust shop"), Action::EntrustShop);
-        Button(c, c.text.Text("page.cook", "Cooking"), Action::Cook);
-        Button(c, c.text.Text("page.mail", "Mail"), Action::Mail);
-        Button(c, c.text.Text("page.formation", "Formation"), Action::Formation);
-        Button(c, c.text.Text("page.pet_box", "Kibo box"), Action::PetBox);
-        Button(c, c.text.Text("page.home_center", "Home center"), Action::HomeCenter);
-        Button(c, c.text.Text("page.home_science", "Home research"), Action::HomeScience);
-        Button(c, c.text.Text("page.quick_product", "Quick crafting"), Action::QuickProduct);
-        if (s != before && Valid(s)) {
-            std::scoped_lock lock(c.mutex);
-            // Merge only controls edited by this Render frame; a concurrent
-            // Game hotkey may have changed another desired setting meanwhile.
-            const auto merge = [&](auto member) { if (s.*member != before.*member) c.settings.*member = s.*member; };
-            merge(&Settings::auto_fish); merge(&Settings::lock_time); merge(&Settings::no_camera);
-            merge(&Settings::hide_damage); merge(&Settings::hide_ui); merge(&Settings::time_minutes);
-            if (!c.config.Queue(Json(c.settings))) Log(c, "WorldTools settings could not be queued for saving");
-        }
-        c.ui->separator(c.ui->user);
-        c.hotkeys.Draw(c.ui);
+        c.hotkeys.DrawTabbed(c.ui, c.text.Text("tab.features", "Features"), [&] {
+            Settings s, before;
+            std::string action_error, environment_error, fishing_error;
+            std::uint32_t caught{};
+            { std::scoped_lock lock(c.mutex);
+              s = before = c.settings; action_error = c.action_error;
+              environment_error = c.environment_error; fishing_error = c.fishing_error; caught = c.caught; }
+            c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.fishing", "Automatic fishing")), &s.auto_fish);
+            if (s.auto_fish && caught != 0) {
+                const auto count = std::to_string(caught);
+                const std::array<std::string_view, 1> args{count};
+                c.ui->text(c.ui->user, StringView(c.text.Format("fishing.caught", "Caught: {0}", args)));
+            }
+            if (s.auto_fish && !fishing_error.empty()) c.ui->text(c.ui->user, StringView(fishing_error));
+            c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.lock_time", "Lock time of day")), &s.lock_time);
+            c.ui->input_uint32(c.ui->user, StringView(c.text.Text("settings.time_minutes", "Minutes after midnight")), &s.time_minutes, 1, 60);
+            s.time_minutes = std::min(s.time_minutes, 1439u);
+            c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.no_camera", "Disable combat camera changes")), &s.no_camera);
+            c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.hide_damage", "Hide damage numbers")), &s.hide_damage);
+            c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.hide_ui", "Hide game interface")), &s.hide_ui);
+            if (!environment_error.empty()) c.ui->text(c.ui->user, StringView(environment_error));
+            c.ui->separator(c.ui->user);
+            Button(c, c.text.Text("action.weather", "Next weather"), Action::Weather);
+            Button(c, c.text.Text("action.heal", "Star healing"), Action::Heal);
+            Button(c, c.text.Text("action.fog", "Reveal map fog"), Action::Fog);
+            Button(c, c.text.Text("action.outline", "Toggle gathering outlines"), Action::Outline);
+            if (!action_error.empty()) c.ui->text(c.ui->user, StringView(action_error));
+            c.ui->separator(c.ui->user);
+            Button(c, c.text.Text("page.shop", "Shop"), Action::Shop);
+            Button(c, c.text.Text("page.entrust_shop", "Entrust shop"), Action::EntrustShop);
+            Button(c, c.text.Text("page.cook", "Cooking"), Action::Cook);
+            Button(c, c.text.Text("page.mail", "Mail"), Action::Mail);
+            Button(c, c.text.Text("page.formation", "Formation"), Action::Formation);
+            Button(c, c.text.Text("page.pet_box", "Kibo box"), Action::PetBox);
+            Button(c, c.text.Text("page.home_center", "Home center"), Action::HomeCenter);
+            Button(c, c.text.Text("page.home_science", "Home research"), Action::HomeScience);
+            Button(c, c.text.Text("page.quick_product", "Quick crafting"), Action::QuickProduct);
+            if (s != before && Valid(s)) {
+                std::scoped_lock lock(c.mutex);
+                // Merge only controls edited by this Render frame; a concurrent
+                // Game hotkey may have changed another desired setting meanwhile.
+                const auto merge = [&](auto member) { if (s.*member != before.*member) c.settings.*member = s.*member; };
+                merge(&Settings::auto_fish); merge(&Settings::lock_time); merge(&Settings::no_camera);
+                merge(&Settings::hide_damage); merge(&Settings::hide_ui); merge(&Settings::time_minutes);
+                if (!c.config.Queue(Json(c.settings))) Log(c, "WorldTools settings could not be queued for saving");
+            }
+        });
     } catch (...) {}
 }
 
@@ -318,6 +327,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (runtime && runtime->struct_size >= sizeof(CabbirdIl2CppServiceV2)) c->il2cpp = runtime.get();
         c->pages.hooks = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
         c->pages.cache = &c->metadata;
+        c->fog.hooks = c->pages.hooks;
+        c->fog.cache = &c->metadata;
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c->core || !c->ui || !c->ui->text || !c->ui->checkbox ||
             !c->ui->button_enabled || !c->ui->button || !c->ui->same_line || !c->ui->input_uint32 || !c->ui->separator ||
@@ -383,7 +394,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("cabbird.world-tools"), StringView("World Tools"), StringView("Cabbird / Kibo contributors"),
+        StringView("cabbird.world-tools"), StringView("World Tools"), StringView("Cabbird"),
         StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

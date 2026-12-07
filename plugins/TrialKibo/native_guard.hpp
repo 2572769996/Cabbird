@@ -17,16 +17,19 @@ struct GuardState {
 };
 inline GuardState guard;
 inline bool HasGuard(){return guard.hook.handle.id!=0||!guard.slots.empty();}
-inline Object* QueueDelegate(Access& access) {
+inline Object* RequestDelegate(Access& access) {
     auto& r=access.runtime;
-    auto* queue=r.New("System.Collections.Queue");
-    auto* synchronized=r.Invoke(r.Method("System.Collections.Queue","Synchronized","System.Collections.Queue",{"System.Collections.Queue"},true),nullptr,{queue});
-    auto* type=r.Invoke(r.Method("System.Type","GetType","System.Type",{"System.String"},true),nullptr,{r.String("System.Action`1[System.Object]")});
+    // A unique target keeps XLua's delegate identities separate. Equals is
+    // present in shipped metadata and has no mutable sink if a call falls
+    // through outside the Game lease; Queue.Synchronized is stripped.
+    auto* target=r.New("System.Object");
+    r.Method("System.Object","Equals","System.Boolean",{"System.Object"});
+    auto* type=r.Invoke(r.Method("System.Type","GetType","System.Type",{"System.String"},true),nullptr,{r.String("System.Func`2[System.Object,System.Boolean]")});
     managed::Require(type!=nullptr,"The managed request sink delegate type is unavailable");
     auto* result=r.Invoke(r.Method("System.Delegate","CreateDelegate","System.Delegate",{"System.Type","System.Object","System.String"},true),
-        nullptr,{type,synchronized,r.String("Enqueue")});
+        nullptr,{type,target,r.String("Equals")});
     managed::Require(result!=nullptr,"The managed request sink delegate is unavailable");
-    r.Method(r.Api().v1.il2cpp_object_get_class(result),"Invoke","System.Void",{"System.Object"});
+    r.Method(r.Api().v1.il2cpp_object_get_class(result),"Invoke","System.Boolean",{"System.Object"});
     return result;
 }
 inline Object* Translator(Access& access,std::uintptr_t state) {
@@ -144,11 +147,11 @@ inline void RestoreGuard(Access& access) {
     }
 }
 inline void VerifyGuard(Access& access) {
-    auto& v=access.values;auto* proxy=QueueDelegate(access);GuardSlot probe;
+    auto& v=access.values;auto* proxy=RequestDelegate(access);GuardSlot probe;
     try{probe.proxy=Retain(access,proxy);probe.original=Retain(access,v.GetGlobal("tostring"));guard.slots.push_back(probe);}
     catch(...){FreeSlot(access,probe);throw;}
     try {
-        const auto before=guard.observed;auto* protected_call=v.GetGlobal("pcall");auto* token=v.String("cabbird-native-request-admission");
+        auto* protected_call=v.GetGlobal("pcall");auto* token=v.String("cabbird-native-request-admission");
         auto first=v.Call(protected_call,{proxy,token});
         managed::Require(first.size()==2&&v.Boolean(first[0])&&v.Text(first[1])==v.Text(token),"The actual XLua delegate bridge is unavailable");
         auto& row=guard.slots.back();Release(access,row.original);row.original=Retain(access,v.GetGlobal("select"));
@@ -156,10 +159,34 @@ inline void VerifyGuard(Access& access) {
         auto multiple=v.Call(protected_call,{proxy,v.Box<std::int32_t>(1),self,nullptr,integer});
         managed::Require(multiple.size()==4&&v.Boolean(multiple[0])&&v.Same(multiple[1],self)&&multiple[2]==nullptr&&
             v.Integer(multiple[3])==9007199254740993ULL,"The native request guard lost arguments or multiple results");
-        Release(access,row.original);row.original=Retain(access,v.GetGlobal("error"));
-        auto failure=v.Call(protected_call,{proxy,token,v.Box<std::int32_t>(0)});
-        managed::Require(failure.size()==2&&!v.Boolean(failure[0])&&v.Text(failure[1])==v.Text(token)&&guard.observed>=before+3,
-            "The native request guard did not preserve the original error");
+        // The game can replace global error with a logger. Use an existing
+        // native numeric operation's argument error, then compare its actual
+        // protected result instead of assuming that error(token, 0) throws token.
+        auto* operation=v.Get(v.GetGlobal("math"),"abs");
+        managed::Require(v.IsFunction(operation),"The native numeric error operation is unavailable");
+        auto* invalid=v.NewTable();
+        const auto baseline=v.Call(protected_call,{operation,invalid});
+        const auto describe=[&](const std::vector<Object*>& result) {
+            auto detail="count="+std::to_string(result.size());
+            for(std::size_t i{};i<result.size();++i) {
+                const auto type=v.Type(result[i]);detail+=" ["+std::to_string(i)+"]="+type;
+                if(type=="System.Boolean")detail+=v.Boolean(result[i])?":true":":false";
+                else if(type=="System.String")detail+=":"+v.Text(result[i]);
+            }
+            return detail;
+        };
+        const bool rejected=baseline.size()==2&&v.Type(baseline[0])=="System.Boolean"&&!v.Boolean(baseline[0])&&v.Type(baseline[1])=="System.String";
+        if(!rejected)throw std::runtime_error("The native numeric argument error was not raised: "+describe(baseline));
+        Release(access,row.original);row.original=Retain(access,operation);
+        const auto observed=guard.observed;
+        const auto failure=v.Call(protected_call,{proxy,invalid});
+        const bool shape=failure.size()==2&&v.Type(failure[0])=="System.Boolean"&&!v.Boolean(failure[0])&&v.Type(failure[1])==v.Type(baseline[1]);
+        const bool same_error=shape&&v.Text(failure[1])==v.Text(baseline[1]);
+        const bool dispatched=guard.observed==observed+1;
+        if(!shape||!same_error||!dispatched)throw std::runtime_error(
+            "The native request guard did not preserve the original error: shape="+std::to_string(shape)+
+            " value="+std::to_string(same_error)+" dispatch="+std::to_string(dispatched)+
+            " baseline{"+describe(baseline)+"} proxy{"+describe(failure)+"} observed="+std::to_string(guard.observed-observed));
     } catch(...) {FreeSlot(access,guard.slots.back());guard.slots.pop_back();throw;}
     FreeSlot(access,guard.slots.back());guard.slots.pop_back();guard.admitted=true;
 }
@@ -170,7 +197,7 @@ inline void ProtectStore(Access& access,std::string_view name) {
         if(v.Type(key)!="System.String")continue;const auto text=v.Text(key);if(!text.starts_with("req_"))continue;
         auto* original=v.Get(table,key);if(!v.IsFunction(original))continue;
         GuardSlot row;row.key=text;
-        try{row.table=Retain(access,table);row.original=Retain(access,original);row.proxy=Retain(access,QueueDelegate(access));guard.slots.push_back(row);}
+        try{row.table=Retain(access,table);row.original=Retain(access,original);row.proxy=Retain(access,RequestDelegate(access));guard.slots.push_back(row);}
         catch(...){FreeSlot(access,row);throw;}
         v.Set(table,text,Target(access,guard.slots.back().proxy));
     }

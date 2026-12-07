@@ -5,9 +5,8 @@
 需要 Windows x64、Visual Studio C++ 工具链和 CMake 3.22+。默认配置为 C++20 / C11，
 只提供 `Debug` 与 `RelWithDebInfo`。
 
-构建内建 RouteCapture 插件还需要 Python 3.12+。构建脚本在主构建树的 `automation/venv`
-创建独立环境，按 `tools/automation_requirements.txt` 安装固定依赖，并生成包含 Python 运行时的
-`CabbirdAutomation.exe`。首次构建需要联网；运行包使用者无需安装 Python。
+默认构建与运行包不包含 Python 助手及其运行环境。`tools/release_bot/`、`tools/craft_bot/`
+保留独立脚本源码；需要使用时在构建包之外准备环境，并在 RouteCapture 中配置外部命令。
 
 工具链版本决定预设。装了 Visual Studio 2026（`vswhere` 报告主版本 18）时，脚本用
 `windows-vs2026`；否则用 `windows-vs2022`。两个预设都是原生 Visual Studio 生成器，
@@ -55,7 +54,6 @@ cmake --install .build/windows-vs2022 --config RelWithDebInfo --component GameRu
 | `cmake/CabbirdApplications.cmake` | 启动器、CLI、可选预览和注入夹具 |
 | `cmake/CabbirdSDK.cmake` | 可安装 SDK 与 CMake 包 |
 | `cmake/CabbirdBuiltinPlugins.cmake` | 内建插件的唯一登记点 |
-| `cmake/CabbirdAutomation.cmake` | RouteCapture 放生与制作助手的源码打包 |
 | `cmake/CabbirdCoreImage.cmake` | 生产组合根、Core DLL 与无 TLS 编译策略 |
 | `cmake/CabbirdPackaging.cmake` | 发布组件、符号和第三方许可证 |
 | `cmake/CabbirdShaders.cmake` | DX11 Liquid Glass 的 shader 预编译 |

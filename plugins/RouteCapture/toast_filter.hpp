@@ -22,7 +22,7 @@ public:
             request.method = {sizeof(request.method),CABBIRD_UNITY_METHOD_V1_STATIC,StringView("GameAssembly.dll"),
                 StringView(type),StringView("ShowFlyMsg"),StringView("System.Void"),params,std::size(params)};
             request.detour = reinterpret_cast<void*>(Detour); request.passthrough = &passthrough_;
-            request.label = StringView("azur.route-capture.toast");
+            request.label = StringView("sakuya.route-capture.toast");
             // The host publishes this member info and passthrough before Enable.
             // An immediate callback inside create can therefore acquire its lease.
             active_.store(this,std::memory_order_release);

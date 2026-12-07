@@ -15,7 +15,7 @@
    ```
 3. 编辑 `<蓝原工具箱>\Cabbird\config\plugin-enablement.json`，在 `plugins` 里加一行：
    ```json
-   "cabbird.rarity-scan": true
+   "carolbicsi.rarity-scan": true
    ```
    注意末尾的逗号。
 4. 启动游戏，在游戏里按 `Insert` 打开工具箱
@@ -58,7 +58,7 @@
 - 随包 `assets/map-data.txt` 提供各组成员的出生位置，稀有度与完成状态以当天服务器和现场数据为准
 - 点位按地图、对象和服务器成员索引区分，旧版逐成员缓存会迁移；跨日保留坐标并重新确认稀有度与完成状态
 - 日服成员创建数据通过完整类型名与字段元数据读取，不依赖固定字段偏移
-- 累积结果保存在 `<蓝原工具箱>\Cabbird\state\plugins\cabbird.rarity-scan\rarity-scan-cache.json`，重启后仍在
+- 累积结果保存在 `<蓝原工具箱>\Cabbird\state\plugins\carolbicsi.rarity-scan\rarity-scan-cache.json`，重启后仍在
 - 扫描过程有异常保护：读游戏内存出错时只会停止扫描，不会影响游戏运行
 - 切到别的地图后重新扫描，那张图的奇波也会加进同一个列表里（按地图分开标记）
 

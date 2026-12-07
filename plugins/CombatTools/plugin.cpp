@@ -1,3 +1,5 @@
+// Feature base by 1pineappleduck; Sakuya's combat/aura port from
+// https://github.com/LA-Sakuya/Cabbird/tree/5b90939/AzurPlugins
 #include "runtime.hpp"
 #include "cabbird/plugin_support/native_aura.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
@@ -17,23 +19,23 @@ using namespace cabbird::plugins;
 using namespace combat;
 using Clock = std::chrono::steady_clock;
 struct Settings {
-    int instantBreak{}, infiniteEnergy{}, stealth{}, captureNoCooldown{}, passiveMonsters{}, infiniteSprint{}, aura{};
+    int infiniteEnergy{}, stealth{}, captureNoCooldown{}, passiveMonsters{}, infiniteSprint{}, aura{};
     float auraRadius{25}, auraInterval{0.6f};
     std::uint32_t auraTargets{8};
     int auraFlash{}, auraColorful{};
     bool operator==(const Settings&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, instantBreak, infiniteEnergy, stealth,
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, infiniteEnergy, stealth,
     captureNoCooldown, passiveMonsters, infiniteSprint, aura, auraRadius, auraInterval, auraTargets, auraFlash, auraColorful)
 Json Schema() {
-    return ObjectSchema({{"instantBreak", ToggleSchema()}, {"infiniteEnergy", ToggleSchema()},
+    return ObjectSchema({{"infiniteEnergy", ToggleSchema()},
         {"stealth", ToggleSchema()}, {"captureNoCooldown", ToggleSchema()}, {"passiveMonsters", ToggleSchema()},
         {"infiniteSprint", ToggleSchema()}, {"aura", ToggleSchema()}, {"auraRadius", NumberSchema(1, 200)},
         {"auraInterval", NumberSchema(0.2, 2)}, {"auraTargets", {{"type", "integer"}, {"minimum", 1}, {"maximum", 20}}},
         {"auraFlash", ToggleSchema()}, {"auraColorful", ToggleSchema()}});
 }
 bool Valid(const Settings& s) {
-    return Toggle(s.instantBreak) && Toggle(s.infiniteEnergy) && Toggle(s.stealth) && Toggle(s.captureNoCooldown) &&
+    return Toggle(s.infiniteEnergy) && Toggle(s.stealth) && Toggle(s.captureNoCooldown) &&
         Toggle(s.passiveMonsters) && Toggle(s.infiniteSprint) && Toggle(s.aura) && Toggle(s.auraFlash) &&
         Toggle(s.auraColorful) && Range(s.auraRadius, 1, 200) && Range(s.auraInterval, 0.2, 2) &&
         s.auraTargets >= 1 && s.auraTargets <= 20;
@@ -49,10 +51,9 @@ Identity Identify(Runtime& r, Object* data) {
         r.Read<std::uint32_t>(data, "<objIndex>k__BackingField", "System.UInt32")};
 }
 struct Saved {
-    Root data{}, alive{}, control{}, ai{};
+    Root data{}, control{}, ai{};
     Identity identity;
-    bool force{}, locked{}, threat{}, alert{}, attackBlocked{}, skillBlocked{};
-    std::int32_t cannot{}, immune{};
+    bool threat{}, alert{}, attackBlocked{}, skillBlocked{};
 };
 struct MethodHook {
     CabbirdUnityMethodHookInfoV1 info{sizeof(info)};
@@ -78,7 +79,7 @@ struct Context {
     std::atomic<std::uint32_t> actions{};
     std::atomic_bool running{};
     Cache cache;
-    std::map<std::uintptr_t, Saved> breaks, passives;
+    std::map<std::uintptr_t, Saved> passives;
     Root stealthOwner{}, stealthControl{}, sprintOwner{};
     Identity stealthIdentity;
     float petStamina{};
@@ -89,16 +90,14 @@ struct Context {
     std::string auraProfileError;
     bool auraActive{};
     std::map<std::string, std::string, std::less<>> errors;
-    std::array<MethodHook, 5> methodHooks;
-    std::atomic_bool sprintEnabled{}, breakEnabled{};
+    std::array<MethodHook, 3> methodHooks;
+    std::atomic_bool sprintEnabled{};
     std::atomic<DWORD> gameThread{};
     Root controlledOwner{};
     std::atomic<std::uintptr_t> controlledData{};
     std::atomic<float> maximumStamina{};
-    DataRoute handleRoute, sourceRoute, targetRoute, ownerRoute;
-    std::uint32_t mountPropertyOffset{}, maximumStaminaOffset{}, currentMountStaminaOffset{}, currentPetStaminaOffset{}, oneBreakOffset{};
-    bool breaking{}; // Only used after the native callback's Game thread check.
-    Class *damageClass{}, *numericEntityClass{}; // Runtime-owned metadata only.
+    DataRoute handleRoute;
+    std::uint32_t mountPropertyOffset{}, maximumStaminaOffset{}, currentMountStaminaOffset{}, currentPetStaminaOffset{};
 };
 
 void SaveSettingsLocked(Context& c) {
@@ -119,7 +118,6 @@ CabbirdStatusV1 BindHotkeys(Context& c, const CabbirdHostApiV1* host) {
             },{}};
     };
     return c.hotkeys.Bind(host,c.text,{
-        toggle("break","settings.break","Instant weakness break",&Settings::instantBreak),
         toggle("energy","settings.energy","Infinite energy",&Settings::infiniteEnergy),
         toggle("stealth","settings.stealth","Stealth",&Settings::stealth),
         toggle("capture-cd","settings.capture_cd","No capture cooldown",&Settings::captureNoCooldown),
@@ -128,8 +126,7 @@ CabbirdStatusV1 BindHotkeys(Context& c, const CabbirdHostApiV1* host) {
         toggle("aura","settings.aura","Kill aura",&Settings::aura),
         toggle("flash","settings.flash","Include shiny creatures",&Settings::auraFlash),
         toggle("colorful","settings.colorful","Include variants",&Settings::auraColorful),
-        {"leave","action.leave","Leave battle",{},{},[&c]{c.actions.fetch_or(1);}},
-        {"duel","action.duel","Win pet duel",{},{},[&c]{c.actions.fetch_or(2);}}
+        {"leave","action.leave","Leave battle",{},{},[&c]{c.actions.fetch_or(1);}}
     });
 }
 void EditSettings(Context& c, const Settings& previous, const Settings& edited) {
@@ -138,14 +135,13 @@ void EditSettings(Context& c, const Settings& previous, const Settings& edited) 
     const auto apply = [&](auto member) {
         if (previous.*member != edited.*member) c.settings.*member = c.effective.*member = edited.*member;
     };
-    apply(&Settings::instantBreak); apply(&Settings::infiniteEnergy); apply(&Settings::stealth);
+    apply(&Settings::infiniteEnergy); apply(&Settings::stealth);
     apply(&Settings::captureNoCooldown); apply(&Settings::passiveMonsters); apply(&Settings::infiniteSprint);
     apply(&Settings::aura); apply(&Settings::auraRadius); apply(&Settings::auraInterval); apply(&Settings::auraTargets);
     apply(&Settings::auraFlash); apply(&Settings::auraColorful);
     SaveSettingsLocked(c);
 }
 
-bool Current(Runtime& r, Saved& s);
 #include "hooks.inl"
 void Report(Context& c, std::string_view key, std::string_view error) noexcept {
     try {
@@ -175,20 +171,7 @@ bool Current(Runtime& r, Saved& s) {
     auto* handle = r.Call(r.Function(r.FindClass(BigWorld, "EntityManager"), "GetEntity", {"System.Int32"}, HandleType, true), nullptr, {&id});
     return r.Data(handle) == data;
 }
-void Drop(Runtime& r, Saved& s) { r.Drop(s.data); r.Drop(s.alive); r.Drop(s.control); r.Drop(s.ai); }
-void RestoreBreak(Runtime& r, Saved& s) {
-    if (Current(r, s)) {
-        if (auto* alive = r.Held(s.alive)) {
-            r.Write(alive, "m_forceBreak", "System.Boolean", s.force);
-            r.Write(alive, "m_lockBreakWeakPoint", "System.Boolean", s.locked);
-        }
-        if (auto* control = r.Held(s.control)) {
-            r.Write(control, "cannotBreakCounter", "System.Int32", s.cannot);
-            r.Write(control, "immuneWeakPointDamageCouter", "System.Int32", s.immune);
-        }
-    }
-    Drop(r, s);
-}
+void Drop(Runtime& r, Saved& s) { r.Drop(s.data); r.Drop(s.control); r.Drop(s.ai); }
 void RestorePassive(Runtime& r, Saved& s) {
     if (Current(r, s)) {
         if (auto* ai = r.Held(s.ai)) {
@@ -211,11 +194,10 @@ void RestorePassive(Runtime& r, Saved& s) {
     }
     Drop(r, s);
 }
-void RestoreAll(Context& c, Runtime& r, bool breaks, bool passives) {
-    if (breaks) for (auto it = c.breaks.begin(); it != c.breaks.end();) { RestoreBreak(r, it->second); it = c.breaks.erase(it); }
-    if (passives) for (auto it = c.passives.begin(); it != c.passives.end();) { RestorePassive(r, it->second); it = c.passives.erase(it); }
+void RestorePassives(Context& c, Runtime& r) {
+    for (auto it = c.passives.begin(); it != c.passives.end();) { RestorePassive(r, it->second); it = c.passives.erase(it); }
 }
-Saved& Remember(Runtime& r, std::map<std::uintptr_t, Saved>& entries, Object* data, Object* alive, Object* control, Object* ai) {
+Saved& Remember(Runtime& r, std::map<std::uintptr_t, Saved>& entries, Object* data, Object* control, Object* ai) {
     const auto key = reinterpret_cast<std::uintptr_t>(data);
     auto found = entries.find(key);
     if (found != entries.end() && !Current(r, found->second)) { Drop(r, found->second); entries.erase(found); }
@@ -224,13 +206,6 @@ Saved& Remember(Runtime& r, std::map<std::uintptr_t, Saved>& entries, Object* da
     if (!inserted) return s;
     try {
         s.identity = Identify(r, data); s.data = r.Keep(data); s.control = r.Keep(control);
-        if (alive) {
-            s.alive = r.Keep(alive);
-            s.force = r.Read<bool>(alive, "m_forceBreak", "System.Boolean");
-            s.locked = r.Read<bool>(alive, "m_lockBreakWeakPoint", "System.Boolean");
-            s.cannot = r.Read<std::int32_t>(control, "cannotBreakCounter", "System.Int32");
-            s.immune = r.Read<std::int32_t>(control, "immuneWeakPointDamageCouter", "System.Int32");
-        }
         if (ai) {
             s.ai = r.Keep(ai);
             s.threat = r.Read<bool>(ai, "<isThreatDisabled>k__BackingField", "System.Boolean");
@@ -242,20 +217,10 @@ Saved& Remember(Runtime& r, std::map<std::uintptr_t, Saved>& entries, Object* da
 void Monster(Context& c, Runtime& r, Object* data, const Settings& settings) {
     auto* control = Property(r, data, "controlProperty", ControlType);
     if (!control) return;
-    if (settings.instantBreak) {
-        auto* alive = Property(r, data, "aliveProperty", AliveType);
-        if (alive) {
-            Remember(r, c.breaks, data, alive, control, nullptr);
-            r.Write(alive, "m_forceBreak", "System.Boolean", true);
-            r.Write(alive, "m_lockBreakWeakPoint", "System.Boolean", false);
-            r.Write(control, "cannotBreakCounter", "System.Int32", 0);
-            r.Write(control, "immuneWeakPointDamageCouter", "System.Int32", 0);
-        }
-    }
     if (settings.passiveMonsters) {
         auto* ai = Property(r, data, "aiProperty", AiType);
         if (!ai) return;
-        auto& saved = Remember(r, c.passives, data, nullptr, control, ai);
+        auto& saved = Remember(r, c.passives, data, control, ai);
         bool allow = false, disabled = true;
         if (!saved.attackBlocked && r.Read<Object*>(control, "m_skillSlotFreezeMap", "System.Collections.Generic.Dictionary<System.Int32,System.Int32>")) {
             r.Call(r.Function(control, "SetCanAttack", {"System.Boolean"}, "System.Void"), control, {&allow}); saved.attackBlocked = true;
@@ -283,7 +248,7 @@ void Monsters(Context& c, Runtime& r, const Settings& settings) {
         if (data) Monster(c, r, data, settings);
     }
     // Keep old generations out of the restore set and bound GC-root retirement work.
-    for (auto* entries : {&c.breaks, &c.passives}) {
+    for (auto* entries : {&c.passives}) {
         auto it = entries->upper_bound(c.pruneCursor);
         if (it == entries->end()) it = entries->begin();
         const auto pruneCount = std::min<std::size_t>(entries->size(), 32);
@@ -321,8 +286,9 @@ void Energy(Runtime& r, Object* data) {
     if (!alive) return;
     float value = r.Value<float>(r.Function(alive, "get_maxSp", {}, "System.Single"), alive);
     if (std::isfinite(value) && value > 0) {
-        bool server = false;
-        r.Call(r.Function(alive, "SetSp", {"System.Single", "System.Boolean"}, "System.Void"), alive, {&value, &server});
+        // SetSp(value, false) can return before updating m_sp in server-driven
+        // gameplay. Match Kibo's local refill through the validated backing field.
+        r.Write(alive, "m_sp", "System.Single", value);
     }
 }
 void CaptureCooldown(Runtime& r) {
@@ -388,59 +354,6 @@ void LeaveBattle(Runtime& r) {
     Require(candidate != nullptr, "ForceOutBattle reference shape is unavailable");
     r.Call(r.Function(cls, "ForceOutBattle", {parameter.c_str()}, "System.Void", true), nullptr, {nullptr});
 }
-bool KillDuel(Runtime& r, Object* handle) {
-    auto* data = r.Data(handle); if (!data) return false;
-    auto id = Identify(r, data).id; if (id <= 0) return false;
-    r.Call(r.Function(r.FindClass(BigWorld, "EntityUtility"), "KillAliveEntity", {HandleType, "System.Int32"}, "System.Void", true), nullptr, {handle, &id});
-    return true;
-}
-bool KillDuelId(Runtime& r, std::int32_t id) {
-    if (id <= 0) return false;
-    auto* handle = r.Call(r.Function(r.FindClass(BigWorld, "EntityManager"), "GetAliveEntity", {"System.Int32"}, HandleType, true), nullptr, {&id});
-    return KillDuel(r, handle);
-}
-void WinDuel(Runtime& r) {
-    auto* cls = r.FindClass(BigWorld, "KiboDuelAPI");
-    bool inside{};
-    for (const char* name : {"IsInKiBoDuel", "IsInNestCoop", "IsInKiBoArena"}) {
-        try { inside = r.Value<bool>(r.Function(cls, name, {}, "System.Boolean", true)) || inside; }
-        catch (const std::runtime_error&) { if (std::strcmp(name, "IsInKiBoDuel") == 0) throw; }
-    }
-    Require(inside, "No pet duel is active");
-    const char* getters[]{"get_m_KiboDuelMgr", "get_m_KiboRingSimulatorMgr", "get_m_NestCoopKiboDuelMgr", "get_m_KiboDuelArenaMgr"};
-    bool completed{}, lose{};
-    Object* current{};
-    if (auto* field = r.view.FindField(cls, "m_CurKiboDuelMgr"); field &&
-        (r.api.il2cpp_field_get_flags(field) & 0x10U) && r.view.TypeName(r.api.il2cpp_field_get_type(field)) == "Lens.Gameplay.Modules.BigWorld.IKiboDuelMgr")
-        r.api.il2cpp_field_static_get_value(field, &current);
-    for (std::size_t i = 0; i < std::size(getters); ++i) {
-        Object* manager{};
-        try { manager = r.Call(r.Function(cls, getters[i], {}, "", true)); } catch (const std::runtime_error&) { continue; }
-        if (!manager) continue;
-        bool active = manager == current;
-        if (!active) try { active = r.Value<bool>(r.Function(manager, "IsInKiBoDuel", {}, "System.Boolean"), manager); } catch (const std::runtime_error&) {}
-        if (!active) continue;
-        if (i == 1) { r.Call(r.Function(manager, "ForceEnd", {"System.Boolean"}, "System.Void"), manager, {&lose}); completed = true; }
-        if (i == 0) {
-            auto enemy = r.Value<std::int32_t>(r.Function(manager, "GetEnemyTowerId", {}, "System.Int32"), manager);
-            if (enemy > 0) { r.Call(r.Function(manager, "EndKiboDuel", {"System.Boolean"}, "System.Void"), manager, {&lose}); completed = true; }
-        }
-        if (i == 2) completed = KillDuelId(r, r.Value<std::int32_t>(r.Function(manager, "GetBossEntityId", {}, "System.Int32"), manager)) || completed;
-        if (i == 3) {
-            completed = KillDuel(r, r.Call(r.Function(manager, "GetEnemyPlayerControllingEntity", {}, HandleType), manager)) || completed;
-            auto* list = r.Call(r.Function(manager, "GetEnemyListEnitityId", {}, ""), manager);
-            if (list) {
-                const auto n = r.Value<std::int32_t>(r.Function(list, "get_Count", {}, "System.Int32"), list);
-                Require(n >= 0 && n <= 4096, "Duel list exceeds the entity budget");
-                const auto* item = r.Function(list, "get_Item", {"System.Int32"}, "System.Int32");
-                std::vector<std::int32_t> ids;
-                for (std::int32_t j = 0; j < n; ++j) ids.push_back(r.Value<std::int32_t>(item, list, {&j}));
-                for (auto id : ids) completed = KillDuelId(r, id) || completed;
-            }
-        }
-    }
-    if (!completed) r.Call(r.Function(cls, "EndKiboDuel", {"System.Boolean"}, "System.Void", true), nullptr, {&lose});
-}
 void Aura(Context& c, Runtime& r, const Settings& s) {
     Require(c.auraProfileError.empty(),c.auraProfileError);
     c.auraActive = true;
@@ -457,34 +370,27 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
         Settings settings;
         { std::scoped_lock guard(c.lock); settings = c.effective; }
         if (!c.running.load()) settings = {};
-        if (!settings.infiniteSprint) c.sprintEnabled.store(false, std::memory_order_release);
-        if (!settings.instantBreak) c.breakEnabled.store(false, std::memory_order_release);
-        if (!settings.stealth && c.stealthControl) Run(c, "stealth restore", [&]{ RestoreStealth(c, r); });
-        if (!settings.instantBreak && !c.breaks.empty()) Run(c, "weakness restore", [&]{ RestoreAll(c, r, true, false); });
-        if (!settings.passiveMonsters && !c.passives.empty()) Run(c, "monster restore", [&]{ RestoreAll(c, r, false, true); });
         const auto now = Clock::now();
+        if (!settings.infiniteSprint) c.sprintEnabled.store(false, std::memory_order_release);
+        if (!settings.stealth && c.stealthControl) Run(c, "stealth restore", [&]{ RestoreStealth(c, r); });
+        if (!settings.passiveMonsters && !c.passives.empty()) Run(c, "monster restore", [&]{ RestorePassives(c, r); });
         if (now >= c.nextApply) {
             c.nextApply = now + std::chrono::milliseconds(100);
             if (settings.captureNoCooldown) Run(c, "capture cooldown", [&]{ CaptureCooldown(r); });
-            if (settings.stealth || settings.infiniteEnergy || settings.infiniteSprint || settings.instantBreak) Run(c, "controlled entity", [&]{
+            if (settings.stealth || settings.infiniteEnergy || settings.infiniteSprint) Run(c, "controlled entity", [&]{
                 auto* data = r.Controlled();
-                if (!data) { c.controlledData.store(0); c.sprintEnabled.store(false); c.breakEnabled.store(false); return; }
+                if (!data) { c.controlledData.store(0); c.sprintEnabled.store(false); return; }
                 if (r.Held(c.controlledOwner) != data) { r.Drop(c.controlledOwner); c.controlledOwner = r.Keep(data); }
                 c.controlledData.store(reinterpret_cast<std::uintptr_t>(data), std::memory_order_release);
                 if (settings.infiniteSprint) c.sprintEnabled.store(Run(c, "sprint hooks", [&]{ EnsureSprintHooks(c, r); }));
-                if (settings.instantBreak) c.breakEnabled.store(Run(c, "weakness hooks", [&]{ EnsureBreakHooks(c, r); }));
                 if (settings.stealth) Run(c, "stealth", [&]{ Stealth(c, r, data); });
                 if (settings.infiniteEnergy) Run(c, "energy", [&]{ Energy(r, data); });
                 if (settings.infiniteSprint && c.sprintEnabled.load()) Run(c, "sprint", [&]{ Sprint(c, r, data); });
             });
-            auto monsterSettings = settings;
-            monsterSettings.instantBreak = c.breakEnabled.load() ? 1 : 0;
-            if (!monsterSettings.instantBreak && !c.breaks.empty()) Run(c, "weakness restore", [&]{ RestoreAll(c, r, true, false); });
-            if (monsterSettings.instantBreak || monsterSettings.passiveMonsters) Run(c, "monster properties", [&]{ Monsters(c, r, monsterSettings); });
+            if (settings.passiveMonsters) Run(c, "monster properties", [&]{ Monsters(c, r, settings); });
         }
         const auto actions = c.actions.exchange(0);
         if (actions & 1) Run(c, "leave battle", [&]{ LeaveBattle(r); });
-        if (actions & 2) Run(c, "win duel", [&]{ WinDuel(r); });
         if (settings.aura && now >= c.nextAura) {
             c.nextAura = now + std::chrono::milliseconds(static_cast<int>(settings.auraInterval * 1000));
             Run(c, "kill aura", [&]{ Aura(c, r, settings); });
@@ -493,7 +399,7 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
             c.nativeAura.Stop(*api);c.auraActive = false;
         });
         if (!settings.infiniteSprint) { r.Drop(c.sprintOwner); c.petStamina = 0; c.maximumStamina.store(0); }
-        if (!settings.infiniteSprint && !settings.instantBreak) { c.controlledData.store(0); r.Drop(c.controlledOwner); }
+        if (!settings.infiniteSprint) { c.controlledData.store(0); r.Drop(c.controlledOwner); }
         return Ok();
     } catch (const std::exception& e) { Report(c, "runtime", e.what()); return Status(CABBIRD_STATUS_V1_UNAVAILABLE); }
     catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -503,7 +409,7 @@ CabbirdStatusV1 CABBIRD_CALL Restore(void* raw, const CabbirdIl2CppApiV2* api) n
     try {
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         Runtime r(*api, *c.core, *c.metadata, c.cache);
-        RestoreStealth(c, r); RestoreAll(c, r, true, true); r.Drop(c.sprintOwner); r.Drop(c.controlledOwner); c.controlledData.store(0);
+        RestoreStealth(c, r); RestorePassives(c, r); r.Drop(c.sprintOwner); r.Drop(c.controlledOwner); c.controlledData.store(0);
         c.nativeAura.Stop(*api);c.auraActive = false;
         return Ok();
     } catch (const std::exception& e) { Report(c, "restore", e.what()); return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -513,8 +419,8 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         const bool holdsReleased = c.hotkeys.ReleaseHolds();
-        c.running.store(false); c.sprintEnabled.store(false); c.breakEnabled.store(false);
-        if (c.breaks.empty() && c.passives.empty() && !c.stealthOwner && !c.sprintOwner && !c.controlledOwner && !c.nativeAura.Owned()) {
+        c.running.store(false); c.sprintEnabled.store(false);
+        if (c.passives.empty() && !c.stealthOwner && !c.sprintOwner && !c.controlledOwner && !c.nativeAura.Owned()) {
             c.auraActive = false;
             return holdsReleased ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         }
@@ -540,29 +446,27 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0, &visible))) { c.hotkeys.CancelCapture(); return; }
         struct End { Context& c; ~End(){ static_cast<void>(c.windows->end(c.windows->user, c.window)); } } end{c};
         if (!visible) { c.hotkeys.CancelCapture(); return; }
-        Settings settings;
-        { std::scoped_lock guard(c.lock); settings = c.settings; }
-        const auto before = settings;
-        auto checkbox = [&](const char* key, const char* english, int& value){ c.ui->checkbox(c.ui->user, StringView(c.text.Text(key, english)), &value); };
-        checkbox("settings.break", "Instant weakness break", settings.instantBreak);
-        checkbox("settings.energy", "Infinite energy", settings.infiniteEnergy);
-        checkbox("settings.stealth", "Stealth", settings.stealth);
-        checkbox("settings.capture_cd", "No capture cooldown", settings.captureNoCooldown);
-        checkbox("settings.passive", "Passive monsters", settings.passiveMonsters);
-        checkbox("settings.sprint", "Infinite sprint", settings.infiniteSprint);
-        if (c.ui->button(c.ui->user, StringView(c.text.Text("action.leave", "Leave battle")), 0, 0)) c.actions.fetch_or(1);
-        if (c.ui->button(c.ui->user, StringView(c.text.Text("action.duel", "Win pet duel")), 0, 0)) c.actions.fetch_or(2);
-        c.ui->separator(c.ui->user);
-        checkbox("settings.aura", "Kill aura", settings.aura);
-        c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.radius", "Radius (m)")), &settings.auraRadius, 1, 200);
-        c.ui->input_uint32(c.ui->user, StringView(c.text.Text("settings.targets", "Targets per pass")), &settings.auraTargets, 1, 5);
-        settings.auraTargets = std::clamp(settings.auraTargets, 1U, 20U);
-        c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.interval", "Interval (s)")), &settings.auraInterval, 0.2f, 2);
-        checkbox("settings.flash", "Include shiny creatures", settings.auraFlash);
-        checkbox("settings.colorful", "Include variants", settings.auraColorful);
-        EditSettings(c,before,settings);
-        c.ui->separator(c.ui->user);
-        c.hotkeys.Draw(c.ui);
+        c.hotkeys.DrawTabbed(c.ui, c.text.Text("tab.features", "Features"), [&] {
+            Settings settings;
+            { std::scoped_lock guard(c.lock); settings = c.settings; }
+            const auto before = settings;
+            auto checkbox = [&](const char* key, const char* english, int& value){ c.ui->checkbox(c.ui->user, StringView(c.text.Text(key, english)), &value); };
+            checkbox("settings.energy", "Infinite energy", settings.infiniteEnergy);
+            checkbox("settings.stealth", "Stealth", settings.stealth);
+            checkbox("settings.capture_cd", "No capture cooldown", settings.captureNoCooldown);
+            checkbox("settings.passive", "Passive monsters", settings.passiveMonsters);
+            checkbox("settings.sprint", "Infinite sprint", settings.infiniteSprint);
+            if (c.ui->button(c.ui->user, StringView(c.text.Text("action.leave", "Leave battle")), 0, 0)) c.actions.fetch_or(1);
+            c.ui->separator(c.ui->user);
+            checkbox("settings.aura", "Kill aura", settings.aura);
+            c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.radius", "Radius (m)")), &settings.auraRadius, 1, 200);
+            c.ui->input_uint32(c.ui->user, StringView(c.text.Text("settings.targets", "Targets per pass")), &settings.auraTargets, 1, 5);
+            settings.auraTargets = std::clamp(settings.auraTargets, 1U, 20U);
+            c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.interval", "Interval (s)")), &settings.auraInterval, 0.2f, 2);
+            checkbox("settings.flash", "Include shiny creatures", settings.auraFlash);
+            checkbox("settings.colorful", "Include variants", settings.auraColorful);
+            EditSettings(c,before,settings);
+        });
     } catch (...) {}
 }
 CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) noexcept {
@@ -579,12 +483,12 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         c->hooks = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
-        if (!c->core || !c->core->log || !c->core->read_memory || !c->core->write_memory || !UiAvailable(c->ui) ||
+        if (!c->core || !c->core->log || !c->core->read_memory || !UiAvailable(c->ui) ||
             !c->ui->button || !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->begin || !c->windows->end || !c->windows->state ||
-            !c->il2cpp || !c->il2cpp->with_runtime_v2 || !c->metadata || !c->metadata->resolve_method || !c->metadata->resolve_instance_field ||
+            !c->il2cpp || !c->il2cpp->with_runtime_v2 || !c->metadata || !c->metadata->resolve_instance_field ||
             !c->player || !c->player->snapshot ||
             !c->lifecycle || !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup ||
-            !c->hooks || !c->hooks->create || !c->hooks->refresh || !c->hooks->release || !c->hooks->begin_callback || !c->hooks->end_callback || !c->hooks->with_runtime)
+            !c->hooks || !c->hooks->create || !c->hooks->refresh || !c->hooks->release || !c->hooks->begin_callback || !c->hooks->end_callback)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto status = c->config.Bind(host, "combat-tools-settings", Schema());
         if (!Succeeded(status)) return status;
@@ -647,6 +551,6 @@ void CABBIRD_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*
 CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* d) {
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR, StringView("cabbird.combat-tools"),
-        StringView("Combat Tools"), StringView("Cabbird / Kibo contributors"), StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Combat Tools"), StringView("Cabbird / Sakuya"), StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -156,66 +156,67 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         const WindowFrame frame(c.windows, c.window);
         c.visible.store(static_cast<bool>(frame));
         if (!frame) { c.hotkeys.CancelCapture(); return; }
-        Settings settings;
-        Reading reading;
-        { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; }
-        const auto toggle = [&](const char* key, const char* fallback, bool Settings::* member) {
-            std::int32_t selected = settings.*member;
-            if (ui->checkbox(ui->user, StringView(c.text.Text(key, fallback)), &selected)) {
-                SetToggle(c, member, selected != 0, false);
-            }
-        };
-        toggle("settings.water", "Auto water", &Settings::water);
-        toggle("settings.harvest", "Auto harvest", &Settings::harvest);
-        toggle("settings.replant", "Auto replant", &Settings::replant);
-        toggle("settings.ranch", "Auto collect ranch", &Settings::ranch);
-        toggle("settings.collect", "Auto collect home rewards", &Settings::collect);
-        if (ui->button_enabled(ui->user, StringView(c.text.Text("action.farm", "Water, harvest and replant")), 0, 0, reading.valid))
-            c.farmRequested.store(true);
-        if (ui->button_enabled(ui->user, StringView(c.text.Text("action.collect", "Collect home rewards")), 0, 0, reading.valid))
-            c.collectRequested.store(true);
-        if (ui->button_enabled(ui->user, StringView(c.text.Text("action.inventory", "Plant the most abundant inventory seed")), 0, 0, reading.valid))
-            c.inventoryRequested.store(true);
-        if (reading.valid) {
-            std::array<std::string, 4> counts;
-            std::array<std::string_view, 4> countArguments;
-            for (std::size_t i{}; i < counts.size(); ++i) {
-                counts[i] = std::to_string(reading.crops[i]);
-                countArguments[i] = counts[i];
-            }
-            ui->text(ui->user, StringView(c.text.Format("farm.counts",
-                "Growing {0} / Dry {1} / Ready {2} / Empty {3}", countArguments)));
-            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            const auto countdown = [&](std::uint64_t finish) {
-                const auto remaining = finish > static_cast<std::uint64_t>(now) ? finish - now : 0;
-                char display[48]{};
-                std::snprintf(display, sizeof(display), "%llu:%02llu:%02llu", remaining / 3600,
-                    (remaining / 60) % 60, remaining % 60);
-                return std::string(display);
+        c.hotkeys.DrawTabbed(ui, c.text.Text("tab.features", "Features"), [&] {
+            Settings settings;
+            Reading reading;
+            { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; }
+            const auto toggle = [&](const char* key, const char* fallback, bool Settings::* member) {
+                std::int32_t selected = settings.*member;
+                if (ui->checkbox(ui->user, StringView(c.text.Text(key, fallback)), &selected)) {
+                    SetToggle(c, member, selected != 0, false);
+                }
             };
-            if (reading.nextCrop) {
-                const auto time = countdown(reading.nextCrop);
-                const std::string_view argument[]{time};
-                ui->text(ui->user, StringView(c.text.Format("farm.next", "Next crop: {0}", argument)));
+            toggle("settings.water", "Auto water", &Settings::water);
+            toggle("settings.harvest", "Auto harvest", &Settings::harvest);
+            toggle("settings.replant", "Auto replant", &Settings::replant);
+            toggle("settings.ranch", "Auto collect ranch", &Settings::ranch);
+            toggle("settings.collect", "Auto collect home rewards", &Settings::collect);
+            if (ui->button_enabled(ui->user, StringView(c.text.Text("action.farm", "Water, harvest and replant")), 0, 0, reading.valid))
+                c.farmRequested.store(true);
+            if (ui->button_enabled(ui->user, StringView(c.text.Text("action.collect", "Collect home rewards")), 0, 0, reading.valid))
+                c.collectRequested.store(true);
+            if (ui->button_enabled(ui->user, StringView(c.text.Text("action.inventory", "Plant the most abundant inventory seed")), 0, 0, reading.valid))
+                c.inventoryRequested.store(true);
+            if (reading.valid) {
+                std::array<std::string, 4> counts;
+                std::array<std::string_view, 4> countArguments;
+                for (std::size_t i{}; i < counts.size(); ++i) {
+                    counts[i] = std::to_string(reading.crops[i]);
+                    countArguments[i] = counts[i];
+                }
+                ui->text(ui->user, StringView(c.text.Format("farm.counts",
+                    "Growing {0} / Dry {1} / Ready {2} / Empty {3}", countArguments)));
+                const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                const auto countdown = [&](std::uint64_t finish) {
+                    const auto remaining = finish > static_cast<std::uint64_t>(now) ? finish - now : 0;
+                    char display[48]{};
+                    std::snprintf(display, sizeof(display), "%llu:%02llu:%02llu", remaining / 3600,
+                        (remaining / 60) % 60, remaining % 60);
+                    return std::string(display);
+                };
+                if (reading.nextCrop) {
+                    const auto time = countdown(reading.nextCrop);
+                    const std::string_view argument[]{time};
+                    ui->text(ui->user, StringView(c.text.Format("farm.next", "Next crop: {0}", argument)));
+                }
+                if (reading.ranchDrops || reading.eggs) {
+                    const auto drops = std::to_string(reading.ranchDrops), eggs = std::to_string(reading.eggs);
+                    const std::string_view arguments[]{drops, eggs};
+                    ui->text(ui->user, StringView(c.text.Format("ranch.counts", "Ranch drops {0} / Eggs {1}", arguments)));
+                }
+                for (const auto& product : reading.production) {
+                    const auto amount = std::to_string(product.amount), total = std::to_string(product.total);
+                    const auto status = product.claimable || (product.finish && product.finish <= static_cast<std::uint64_t>(now))
+                        ? c.text.Text("production.claimable", "Ready to collect") : product.finish
+                        ? countdown(product.finish) : c.text.Text("production.active", "Producing");
+                    const std::string_view arguments[]{product.name, amount, total, status};
+                    ui->text(ui->user, StringView(c.text.Format("production.row", "{0} / {1} of {2} / {3}", arguments)));
+                }
             }
-            if (reading.ranchDrops || reading.eggs) {
-                const auto drops = std::to_string(reading.ranchDrops), eggs = std::to_string(reading.eggs);
-                const std::string_view arguments[]{drops, eggs};
-                ui->text(ui->user, StringView(c.text.Format("ranch.counts", "Ranch drops {0} / Eggs {1}", arguments)));
-            }
-            for (const auto& product : reading.production) {
-                const auto amount = std::to_string(product.amount), total = std::to_string(product.total);
-                const auto status = product.claimable || (product.finish && product.finish <= static_cast<std::uint64_t>(now))
-                    ? c.text.Text("production.claimable", "Ready to collect") : product.finish
-                    ? countdown(product.finish) : c.text.Text("production.active", "Producing");
-                const std::string_view arguments[]{product.name, amount, total, status};
-                ui->text(ui->user, StringView(c.text.Format("production.row", "{0} / {1} of {2} / {3}", arguments)));
-            }
-        }
-        if (reading.failed) ui->text(ui->user,
-            StringView(c.text.Text("action.failed", "Cannot run home actions; check the log")));
-        c.hotkeys.Draw(ui);
+            if (reading.failed) ui->text(ui->user,
+                StringView(c.text.Text("action.failed", "Cannot run home actions; check the log")));
+        });
     } catch (...) {}
 }
 
@@ -294,6 +295,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation"), StringView("Home Automation"),
-        StringView("Cabbird / Kibo contributors"), StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Cabbird"), StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

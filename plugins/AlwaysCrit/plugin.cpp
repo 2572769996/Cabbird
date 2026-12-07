@@ -1,3 +1,5 @@
+// Plugin origin: Uiharu.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/205ff48
 // Forces critical hits for the controlled player's damage: after the game's own
 // DamageElementBase.CreateCriticalRandom computed the roll, the detour rewrites the
 // criticalRandom field to its minimum, so a hit with any critical rate crits.
@@ -30,7 +32,7 @@ constexpr std::string_view kType = "Lens.Gameplay.Modules.BigWorld.DamageElement
 constexpr std::string_view kElementType = "Lens.Gameplay.Modules.BigWorld.BaseElement";
 constexpr std::string_view kData = "Lens.Gameplay.Modules.BigWorld.BaseData";
 constexpr std::string_view kMethod = "CreateCriticalRandom";
-constexpr std::string_view kContract = "cabbird.always-crit.v1";
+constexpr std::string_view kContract = "uiharu.always-crit.v1";
 
 struct Settings {
     int enabled{0};
@@ -390,7 +392,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView("cabbird.always-crit"), StringView("Always Crit"), StringView("Cabbird"), StringView("1.0.0"),
+          StringView("uiharu.always-crit"), StringView("Always Crit"), StringView("Uiharu"), StringView("1.0.0"),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

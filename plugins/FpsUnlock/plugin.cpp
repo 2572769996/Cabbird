@@ -1,3 +1,5 @@
+// Plugin origin: Uiharu.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/205ff48
 // Unlocks the Unity frame rate by setting Application.targetFrameRate and
 // disabling QualitySettings.vSyncCount while enabled. No compatibility profile
 // is needed: the methods are resolved by name from the live IL2CPP metadata.
@@ -354,7 +356,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView("cabbird.fps-unlock"), StringView("FPS Unlock"), StringView("Cabbird"), StringView("1.0.0"),
+          StringView("uiharu.fps-unlock"), StringView("FPS Unlock"), StringView("Uiharu"), StringView("1.0.0"),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

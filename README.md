@@ -67,7 +67,7 @@
 | **玩家传送** | 坐标、地图光标、任务追踪与标记点传送，支持保存和导入导出点位 |
 | **实体传送** | 将选中的实体移到玩家身边或指定坐标 |
 | **自定义 UID** | 自定义客户端界面上显示的 UID |
-| **战斗工具** | 瞬破盾、能量、隐身、捕捉冷却、怪物行为、杀戮光环与无限冲刺 |
+| **战斗工具** | 能量、隐身、捕捉冷却、怪物行为、杀戮光环与无限冲刺 |
 | **Buff 管理** | 按名称与目标选择原生 Buff，收藏、查看剩余时间并按需停用 |
 | **试用奇波** | 本地奇波试用、属性与因子、皮肤、预设、编队和骑乘 |
 | **外观与角色试用** | 本地衣柜、角色和奇波皮肤、宿舍外观，以及角色试用与等级、突破、星级、品阶 |
@@ -164,10 +164,6 @@
 新插件可以从 [CabbirdPluginTemplate](https://github.com/CabbirdAP/CabbirdPluginTemplate) 的 **Use this template** 创建独立仓库，模板包含 SDK 构建、本地化与发布流程。
 
 ## ❤️ 鸣谢
-
-感谢 [CarolBcsi/Cabbird](https://github.com/CarolBcsi/Cabbird)、[CarolBcsi/Kibo](https://github.com/CarolBcsi/Kibo) 维护分支与繁中贡献者，以及 Azur、W//Z 和各插件作者。移植保留原作者、兼容资料与包内资源，具体来源见 [`NOTICE`](NOTICE)。
-
-运行时或分发包使用以下开源组件，许可证全文见 [`NOTICE`](NOTICE) 与 `third_party/licenses/`：
 
 - [Dear ImGui](https://github.com/ocornut/imgui) — 内嵌图形界面
 - [MinHook](https://github.com/TsudaKageyu/minhook)（含 Hacker Disassembler Engine 32/64）— 函数 hook 与指令长度解码

@@ -259,8 +259,6 @@ cabbird_add_plugin(AlwaysCrit
     PACKAGE_NAME AlwaysCrit)
 target_link_libraries(AlwaysCrit PRIVATE nlohmann_json::nlohmann_json)
 
-include("${CMAKE_CURRENT_LIST_DIR}/CabbirdAutomation.cmake")
-
 endif()
 
 # Each preview build refreshes the same package inventory as the release.

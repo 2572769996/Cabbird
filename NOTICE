@@ -57,9 +57,9 @@ authors are retained in their manifests. RouteCapture and automatic collection
 originate from Azur's AzurPlugins in LA-Sakuya/Cabbird; TrialKibo retains W//Z's
 original manifest.
 
-The release/crafting helpers derive from Kibo and are built from tools/ sources.
-Their bundled Python dependencies and license notices are installed together in
-Cabbird/tools/automation/licenses. Build dependencies are pinned in
+The optional release/crafting helper sources derive from Kibo and remain under
+tools/. Python helpers and their dependencies are excluded from the default
+build and runtime distribution. Their standalone dependencies are pinned in
 tools/automation_requirements.txt.
 
 The bundled StatusBar plugin is ported from Anomaly's StatusBar by b1ank under

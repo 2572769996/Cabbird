@@ -3,7 +3,7 @@
   "game": "ap",
   "module": "GameAssembly.dll",
   "section": "il2cpp",
-  "contract": "azur.route-capture.v1",
+  "contract": "sakuya.route-capture.v1",
   "layout": {
     "collisionMask": 2101249,
     "elementId": 705283724,

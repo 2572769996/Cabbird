@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
-  "id": "cabbird.global-speed",
+  "id": "uiharu.global-speed",
   "name": "Global Speed",
-  "author": "Cabbird",
+  "author": "Uiharu",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "description": "Scales global game speed by setting UnityEngine.Time.timeScale while enabled. The factor and enabled state persist across restarts.",

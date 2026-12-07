@@ -2,6 +2,13 @@
   "schemaVersion": 1,
   "locale": "zh-TW",
   "messages": {
+    "tab.explore": "自動探索",
+    "tab.progress": "探索進度",
+    "tab.pickup": "範圍拾取",
+    "tab.aura": "採集光環",
+    "error.automatic": "探索失敗，請查看日誌後重試",
+    "error.overview": "無法讀取探索進度，請重新整理後重試",
+    "error.scene": "請進入場景後再操作",
     "hotkeys.unavailable": "請選擇其他快捷鍵",
     "runtime.1": "小遊戲頁面接口尚未就緒",
     "runtime.2": "小遊戲頁面尚未就緒",

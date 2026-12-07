@@ -1,3 +1,5 @@
+// Plugin origin: CarolBicsi (Cabbird plugin port).
+// Source: https://github.com/CarolBcsi/Cabbird/tree/3c8a79d
 // Native inventory export and release assistant from CarolBcsi/Cabbird, AGPL-3.0-only
 // Game produces native snapshots; Worker writes JSON and Render edits intents
 #include "cabbird/plugin_support/automation.hpp"
@@ -36,7 +38,7 @@ using sdk::Host;
 using sdk::StringView;
 using sdk::Succeeded;
 
-constexpr auto kId = "cabbird.home-inventory";
+constexpr auto kId = "carolbicsi.home-inventory";
 constexpr auto kName = "Home Inventory";
 
 // The document of the settings of the plugin.
@@ -1328,7 +1330,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor))
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {nullptr, 0}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-                   StringView(kId), StringView(kName), StringView("Cabbird"), StringView("1.1.1"),
+                   StringView(kId), StringView(kName), StringView("CarolBicsi"), StringView("1.1.1"),
                    Load, Start, Stop, Unload, Update, Draw};
     return Success();
 }

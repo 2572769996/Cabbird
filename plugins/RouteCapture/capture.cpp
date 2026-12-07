@@ -43,12 +43,12 @@ using namespace std::chrono_literals;
 
 #if defined(AZUR_ROUTE_CAPTURE)
 constexpr bool kRoute = true;
-constexpr std::string_view kContract = "azur.route-capture.v1", kId = "azur.route-capture",
-                           kName = "SS_RouteCapture", kConfigId = "route-capture-settings",
+constexpr std::string_view kContract = "sakuya.route-capture.v1", kId = "sakuya.route-capture",
+                           kName = "RouteCapture", kConfigId = "route-capture-settings",
                            kWindowId = "azur-route-capture";
 #else
 constexpr bool kRoute = false;
-constexpr std::string_view kContract = "azur.capture.v1", kId = "azur.capture", kName = "SS_Capture",
+constexpr std::string_view kContract = "sakuya.capture.v1", kId = "sakuya.capture", kName = "Capture",
                            kConfigId = "capture-settings", kWindowId = "azur-capture";
 #endif
 constexpr std::string_view kVersion = "0.3.0";
@@ -680,8 +680,15 @@ void FinishTaskClock(Context& c) {
     c.engine.TaskFinished(Clock::now() - c.task_started);
 }
 
-void StartTask(Context& c, const azur::Managed&, native::Runtime& r, bool craft, Clock::time_point now) {
+void StartTask(Context& c, const azur::Managed& m, native::Runtime& r, bool craft, Clock::time_point now) {
     if (c.task_active) return;
+    const auto& command = craft ? c.s.craftCommand : c.s.releaseCommand;
+    if (command.find_first_not_of(" \t\r\n") == std::string::npos) {
+        DisableCapture(c);
+        StopCapture(c, m, r);
+        c.local.error = c.w.Text("automation.configuration_error", "Check the external command and automation settings, then start capturing again");
+        return;
+    }
     if (!craft) {
         try { c.engine.OpenPetBox(r); }
         catch (const std::exception& error) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what()); }
@@ -706,7 +713,7 @@ bool PollTask(Context& c, const azur::Managed& m, native::Runtime& r, Clock::tim
             return true;
         }
         c.task_waiting = false;
-        if (!c.automation.Request(c.task_craft, c.task_craft ? c.s.craftCommand : c.s.releaseCommand,
+        if (!c.automation.Request(c.task_craft ? c.s.craftCommand : c.s.releaseCommand,
                                    c.s.releaseTalents)) {
             c.local.error = c.w.Text("automation.schedule_failed", "Could not schedule automation");
             c.task_retry = true;
@@ -734,7 +741,7 @@ bool PollTask(Context& c, const azur::Managed& m, native::Runtime& r, Clock::tim
         if (result.state == azur::AutomationState::ConfigurationError) {
             DisableCapture(c);
             StopCapture(c, m, r);
-            c.local.error = c.w.Text("automation.configuration_error", "Fix the automation settings, then start capturing again");
+            c.local.error = c.w.Text("automation.configuration_error", "Check the external command and automation settings, then start capturing again");
         } else {
             c.local.status = c.task_craft ? c.w.Text("automation.crafted", "Card crafting finished")
                                          : c.w.Text("automation.released", "Kibo release finished");
@@ -1668,7 +1675,7 @@ std::string KindLabel(Context& c, std::uint32_t kind) {
     }
 }
 
-// Route tab (azur.route-capture): plans the recorded points of this map from the spawn catalog.
+// Route tab (sakuya.route-capture): plans the recorded points of this map from the spawn catalog.
 void DrawRoutePlanner(Context& c) {
     const auto* ui = c.ui;
     auto& s = c.settings;
@@ -2002,23 +2009,20 @@ void DrawSettings(Context& c, const Json& snap) {
         SliderInt(c, c.w.Text("set.release_threshold", "Storage threshold"), s.releaseThreshold, 0, 600);
     if (s.autoRelease) {
         EditText(c, c.w.Text("set.release_talents", "Talents to release"), s.releaseTalents, 32);
-        EditText(c, c.w.Text("set.release_command", "Release command (empty uses bundled helper)"), s.releaseCommand);
     }
+    EditText(c, c.w.Text("set.release_command", "External release command"), s.releaseCommand);
     Check(c, c.w.Text("set.auto_craft", "Craft cards when the count is low"), s.autoCraft);
     if (s.autoCraft) {
         SliderInt(c, c.w.Text("set.craft_threshold", "Card threshold"), s.craftThreshold, 0, 999999);
-        EditText(c, c.w.Text("set.craft_command", "Craft command (empty uses bundled helper)"), s.craftCommand);
     }
-    if (Button(c, c.w.Text("automation.run_release", "Release now"), !c.enabled_ui)) c.outbox.push_back({Kind::Release});
+    EditText(c, c.w.Text("set.craft_command", "External crafting command"), s.craftCommand);
+    if (Button(c, c.w.Text("automation.run_release", "Release now"), !c.enabled_ui && !s.releaseCommand.empty())) c.outbox.push_back({Kind::Release});
     SameLine(c);
-    if (Button(c, c.w.Text("automation.run_craft", "Craft now"), !c.enabled_ui)) c.outbox.push_back({Kind::Craft});
+    if (Button(c, c.w.Text("automation.run_craft", "Craft now"), !c.enabled_ui && !s.craftCommand.empty())) c.outbox.push_back({Kind::Craft});
     SameLine(c);
     if (Button(c, c.w.Text("automation.cancel", "Cancel automation"))) c.cancel_task.store(true);
     if (Button(c, c.w.Text("mining.next", "Mine next deposit"), !c.enabled_ui && !c.shown.running && !c.shown.automation_active))
         c.outbox.push_back({Kind::Mine});
-    c.ui->separator(c.ui->user);
-    c.hotkeys_drawn = true;
-    c.feature_hotkeys.Draw(c.ui);
 }
 
 void DrawRecords(Context& c, const Json& snap) {
@@ -2099,6 +2103,10 @@ void DrawContent(Context& c) {
     tab(c.w.Text("tab.nearby", "Nearby"), [&] { DrawNearby(c, snap); });
     tab(c.w.Text("tab.settings", "Settings"), [&] { DrawSettings(c, snap); });
     tab(c.w.Text("tab.records", "Records"), [&] { DrawRecords(c, snap); });
+    tab(c.w.Text("hotkeys.title", "Hotkeys"), [&] {
+        c.hotkeys_drawn = true;
+        c.feature_hotkeys.Draw(c.ui, false);
+    });
     c.ui->end_tab_bar(c.ui->user);
 }
 
@@ -2300,24 +2308,18 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             !c->lifecycle->unregister_stop_cleanup || !c->hold.player || !c->hold.player->snapshot || !c->hold.motion ||
             !c->hold.motion->acquire || !c->hold.motion->update || !c->hold.motion->release ||
             !c->scheduler || !c->scheduler->schedule || !c->scheduler->cancel || !c->core ||
-            !c->core->plugin_directory || !state || !state->directory || !storage || !storage->read ||
+            !state || !state->directory || !storage || !storage->read ||
             !storage->write_atomic || !c->input || !c->input->snapshot || !c->input->register_hotkey ||
             !c->input->release_hotkey || !c->windows->set_open)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
 
         std::array<char, 32768> path{};
         std::size_t path_size = path.size();
-        if (!Succeeded(c->core->plugin_directory(c->core->user, path.data(), &path_size)) ||
-            path_size == 0 || path_size > path.size() || path[path_size - 1] != '\0')
-            return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        const auto helper = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path.data()))).parent_path().parent_path() /
-            L"tools" / L"automation" / L"CabbirdAutomation.exe";
-        path_size = path.size();
         if (!Succeeded(state->directory(state->user, path.data(), &path_size)) ||
             path_size == 0 || path_size > path.size() || path[path_size - 1] != '\0')
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         c->exchange_path = path.data();
-        c->automation.Bind(c->scheduler, helper, std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path.data()))));
+        c->automation.Bind(c->scheduler, std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path.data()))));
         c->route_files.Bind(storage, c->scheduler);
 
         if (auto profile = LoadProfile(Host(host), "compatibility.profile.json",
@@ -2328,10 +2330,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                     profile.value().Value("blockedPetId", 0x7fffffff), profile.value().Value("blockedConfigId", 0x7fffffff)});
                 c->collision_mask = collision_mask;
             } catch (const std::exception& error) {
-                Log(*c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("azur.capture profile: ") + error.what());
+                Log(*c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("sakuya.capture profile: ") + error.what());
             }
         } else {
-            Log(*c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "azur.capture profile unavailable: " + profile.error());
+            Log(*c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "sakuya.capture profile unavailable: " + profile.error());
         }
         if (c->collision_mask <= 0) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
 
@@ -2353,11 +2355,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         std::snprintf(c->route_filter.data(), c->route_filter.size(), "%s", c->settings.routeFilter.c_str());
         c->add_kill = c->settings.addToKill != 0;
         c->registry_ball.store(ReadRegistryBall());
-        if (!c->catalog.Load()) Log(*c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "azur.capture kibo point table is empty");
+        if (!c->catalog.Load()) Log(*c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "sakuya.capture kibo point table is empty");
         c->engine.Catalog(c->catalog);
         for (const auto& p : c->catalog.Points())
             if (!p.name_ja.empty()) c->zh_of_ja.emplace(p.name_ja, p.name_zh);
-        c->title = c->w.Text("window.title", kRoute ? "SS_RouteCapture" : "SS_Capture");
+        c->title = c->w.Text("window.title", kRoute ? "RouteCapture" : "Capture");
         const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
         if (!Succeeded(cleanup)) return cleanup;
         *output = c.release();
@@ -2463,7 +2465,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView(kId), StringView(kName), StringView("Azur"), StringView(kVersion),
+          StringView(kId), StringView(kName), StringView("Sakuya"), StringView(kVersion),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "cabbird.combat-tools",
   "name": "Combat Tools",
-  "author": "Cabbird / Kibo contributors",
+  "author": "Cabbird / Sakuya",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
-  "description": "Weakness break, energy, stealth, capture cooldown, monster behavior, infinite sprint and kill aura",
+  "description": "Energy, stealth, capture cooldown, monster behavior, infinite sprint and kill aura",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -88,7 +88,6 @@
     "unity-metadata",
     "interop-hook",
     "memory-read",
-    "memory-write",
     "unity-player-snapshot",
     "input",
     "json"

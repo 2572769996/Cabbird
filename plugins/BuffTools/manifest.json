@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
-  "id": "cabbird.buff-tools",
+  "id": "carolbicsi.buff-tools",
   "name": "Buff Tools",
-  "author": "Cabbird",
+  "author": "CarolBicsi",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "description": "Select native Buffs by name, keep them across hero switches, and save favorites.",

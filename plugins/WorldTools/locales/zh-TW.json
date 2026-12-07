@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-TW",
   "messages": {
+    "tab.features": "功能",
     "hotkeys.unavailable": "請選擇其他快捷鍵",
     "window.title": "世界工具",
     "plugin.description": "自動釣魚、時間與鏡頭設定、遊戲介面控制、星脈恢復及隨身面板",
@@ -31,7 +32,7 @@
     "error.no_bait": "請選擇仍有庫存的魚餌",
     "error.bait_mismatch": "請選擇適合目前釣點的魚餌",
     "error.unavailable": "目前場景無法執行此操作",
-    "hotkeys.title": "功能快捷鍵",
+    "hotkeys.title": "快捷鍵",
     "hotkeys.listening": "請按下按鍵",
     "hotkeys.clear": "清除",
     "hotkeys.control": "Ctrl",

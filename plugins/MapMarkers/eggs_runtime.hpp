@@ -126,7 +126,7 @@ bool EggDynamicData(const Runtime& runtime, Object* map, Egg& egg) {
 bool WorldCreatePosition(const Runtime& runtime, std::int32_t id, Vector3& position) {
     auto* world = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
     Object* manager{};
-    if (!Invoke(runtime, Static(runtime, world, "get_MapMgr", {},
+    if (!Invoke(runtime, Static(runtime, world, "get_WorldMapMgr", {},
             "Azur.Gameplay.World.WorldMapMgr"), nullptr, nullptr, manager) || !manager) return false;
     Root root(runtime, manager);
     Vector3 candidate{};

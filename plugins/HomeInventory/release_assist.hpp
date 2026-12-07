@@ -1,4 +1,5 @@
 // release_assist.hpp -- the release assistant of the pets of the player.
+// Cabbird plugin implementation by CarolBicsi (CarolBcsi/Cabbird 3c8a79d)
 //
 // The rules are the ones of the "release assistant" of KiboBox, a program of
 // another author: a pet of the warehouse is put into one of four tiers, and

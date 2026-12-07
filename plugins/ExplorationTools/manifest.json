@@ -3,7 +3,7 @@
   "id": "cabbird.exploration-tools",
   "name": "Exploration Tools",
   "description": "Exploration progress and guidance, waypoint unlocking, reward collection, and automatic multi-group collection with nearby pickup and combat controls.",
-  "author": "Cabbird / Kibo contributors",
+  "author": "Cabbird / sunxiaoshou / Sakuya / CarolBicsi",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "entry": "plugin.dll",

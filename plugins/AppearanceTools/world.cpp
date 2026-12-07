@@ -357,9 +357,10 @@ void RestoreChanges(bool pet) {
     for (auto it = skin_changes.begin(); it != skin_changes.end();) {
         if (it->pet != pet) { ++it; continue; }
         auto* object = it->object->Get();
-        if (it->field == sb.creation_clothing || it->field == sb.creation_pet_skin) refresh_pending = true;
-        if (object && Read32(object, it->field) == it->applied)
+        if (object && Read32(object, it->field) == it->applied) {
             api->field_set_value(object, it->field, &it->original);
+            if (it->field == sb.creation_clothing || it->field == sb.creation_pet_skin) refresh_pending = true;
+        }
         it = skin_changes.erase(it);
     }
     // Refresh only if the formation itself was edited, not for catalog-only changes.
@@ -709,9 +710,9 @@ bool ExpandPetSet(std::string& error) {
     }
     return true;
 }
-void RefreshModels(std::string& error) {
+void RefreshModels(std::string& error, bool stopping = false) {
     const auto now = GetTickCount64();
-    if (!refresh_pending || now < next_refresh) return;
+    if (!refresh_pending || (!stopping && now < next_refresh)) return;
     // Busy formations and unavailable scene context are retried, but must not
     // enumerate their dictionaries again on every intervening game frame.
     next_refresh = now + 100;
@@ -1833,6 +1834,9 @@ bool Initialize(Il2cpp& runtime, std::string& error) {
     const bool wardrobe_ready = world_wardrobe::Initialize(runtime, wardrobe_error);
     if (!TuningAvailable() && !virtual_heroes::ready && !SkinMetadataAvailable(false) && !SkinMetadataAvailable(true) && !dorm_ready && !wardrobe_ready) {
         error = "Appearance metadata is unavailable";
+        if (!dorm_error.empty()) error += "; dorm: " + dorm_error;
+        if (!wardrobe_error.empty()) error += "; wardrobe: " + wardrobe_error;
+        if (!virtual_heroes::reason.empty()) error += "; trial heroes: " + virtual_heroes::reason;
         return false;
     }
     initialized = true;
@@ -2204,19 +2208,18 @@ bool Stop(std::string& error) {
     if (!world_dorm::Stop(error) || !world_wardrobe::Stop(error)) return false;
     RestoreChanges(false); RestoreChanges(true);
     if (!RestorePetSet(error)) return false;
-    if (refresh_pending) {
-        if (!ReadStatic(sb.player_manager_field)) refresh_pending = false;
-        else {
-            auto* player = Player(error);
-            if (!player && error.empty()) refresh_pending = false;
-            else RefreshModels(error);
-        }
-        if (refresh_pending) { if (error.empty()) error = "Appearance restore awaits an idle, unmounted formation"; return false; }
+    if (refresh_pending && ReadStatic(sb.player_manager_field)) {
+        RefreshModels(error, true);
+        if (!error.empty()) return false;
     }
     if (!send_hook.Remove(error) || !hero_hook.Remove(error) || !pet_sync_hook.Remove(error) ||
         !pet_normal_hook.Remove(error) || !pet_trial_hook.Remove(error)) return false;
     for (auto& hook : skill_hooks) if (!hook.Remove(error)) return false;
     if (!virtual_heroes::formation_hook.Remove(error)) return false;
+    // All owned records are restored and callbacks drained above. A busy or
+    // mounted formation may retain its game-owned model until its next normal
+    // rebuild; that cosmetic redraw intent must not retain a plugin generation.
+    refresh_pending = false;
     virtual_heroes::v = {}; virtual_heroes::validated_contracts.clear(); virtual_heroes::ready = false; virtual_heroes::original_formation = nullptr; virtual_heroes::reason.clear();
     next_binding_retry = 0;
     next_skin_tick = next_refresh = next_tuning_tick = 0; tuning_error.clear();

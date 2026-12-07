@@ -86,17 +86,15 @@ struct AutomationResult {
 // Host scheduler leases are drained before Stop, so no native child survives plugin unload.
 class AutomationTask final {
 public:
-    void Bind(const CabbirdSchedulerServiceV1* scheduler, std::filesystem::path helper,
-              std::filesystem::path state_directory) {
+    void Bind(const CabbirdSchedulerServiceV1* scheduler, std::filesystem::path state_directory) {
         scheduler_ = scheduler;
-        helper_ = std::move(helper);
         directory_ = std::move(state_directory);
         result_path_ = directory_ / L"automation-result.txt";
     }
 
-    bool Request(bool craft, std::string command, std::string talents) {
+    bool Request(std::string command, std::string talents) {
         std::scoped_lock guard(mutex_);
-        request_ = {true, craft, std::move(command), std::move(talents)};
+        request_ = {true, std::move(command), std::move(talents)};
         ++revision_;
         snapshot_ = {revision_, AutomationState::Pending};
         if (ScheduleLocked(0)) return true;
@@ -133,7 +131,7 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
     struct RequestData {
-        bool start{}, craft{};
+        bool start{};
         std::string command, talents;
     };
 
@@ -169,16 +167,16 @@ private:
 
     void Start(std::uint64_t revision, const RequestData& request) {
         process_.Cancel();
+        auto command = Widen(request.command);
+        if (command.find_first_not_of(L" \t\r\n") == std::wstring::npos) {
+            Publish(revision, AutomationState::ConfigurationError, ERROR_INVALID_PARAMETER,
+                    "An external automation command is required");
+            return;
+        }
         std::error_code file_error;
         std::filesystem::create_directories(directory_, file_error);
         if (file_error) { Publish(revision, AutomationState::Failed, file_error.value()); return; }
         std::filesystem::remove(result_path_, file_error);
-        auto command = Widen(request.command);
-        if (command.empty()) {
-            command = L"\"" + helper_.wstring() + L"\" --task " + (request.craft ? L"craft" : L"release") +
-                L" --once --result {result}";
-            if (!request.craft) command += L" --talents \"{talents}\"";
-        }
         Replace(command, L"{result}", L"\"" + result_path_.wstring() + L"\"");
         Replace(command, L"{talents}", Widen(request.talents.empty() ? "t1,t2" : request.talents));
         if (command.find(L"--pid") == std::wstring::npos)
@@ -239,7 +237,7 @@ private:
     }
 
     const CabbirdSchedulerServiceV1* scheduler_{};
-    std::filesystem::path helper_, directory_, result_path_;
+    std::filesystem::path directory_, result_path_;
     mutable std::mutex mutex_;
     RequestData request_;
     AutomationResult snapshot_;

@@ -44,7 +44,7 @@ public:
             api.il2cpp_field_get_flags && api.il2cpp_field_static_get_value &&
             api.il2cpp_method_get_return_type && api.il2cpp_method_get_flags &&
             api2.il2cpp_field_set_value && api2.il2cpp_class_from_type && api2.il2cpp_class_value_size &&
-            api2.il2cpp_class_is_enum && api2.il2cpp_type_is_byref && api2.il2cpp_field_get_offset,
+            api2.il2cpp_field_get_offset,
             "IL2CPP v2 invocation functions are unavailable");
     }
     Class* FindClass(const char* namespaze, const char* name) const {
@@ -63,7 +63,6 @@ public:
         for (auto* p : parameters) key += ":" + std::string(p);
         if (auto found = cache.methods.find(key); found != cache.methods.end()) return found->second;
         const Method* match{};
-        Class* declaring{};
         for (auto* current = klass; current && !match; current = api.il2cpp_class_get_parent(current)) {
             void* iterator{};
             while (const auto* method = api.il2cpp_class_get_methods(current, &iterator)) {
@@ -80,24 +79,14 @@ public:
                 }
                 if (!same) continue;
                 Require(!match, std::string("Ambiguous method: ") + name);
-                match = method; declaring = current;
+                match = method;
             }
         }
         Require(match != nullptr, std::string("Method shape unavailable: ") + name);
-        std::vector<CabbirdStringViewV1> args;
-        for (auto* parameter : parameters) args.push_back(cabbird::sdk::StringView(parameter));
-        const auto fullType = TypeName(declaring);
-        const auto fullResult = view.TypeName(api.il2cpp_method_get_return_type(match));
-        CabbirdUnityMethodRequestV1 request{sizeof(request)};
-        request.method_kind = isStatic ? CABBIRD_UNITY_METHOD_V1_STATIC : CABBIRD_UNITY_METHOD_V1_INSTANCE;
-        request.module_name = cabbird::sdk::StringView("GameAssembly.dll");
-        request.type_name = cabbird::sdk::StringView(fullType);
-        request.method_name = cabbird::sdk::StringView(name);
-        request.return_type = cabbird::sdk::StringView(fullResult);
-        request.parameter_types = args.data(); request.parameter_count = args.size();
-        CabbirdUnityMethodResultV1 resolved{sizeof(resolved)};
-        Require(cabbird::sdk::Succeeded(metadata.resolve_method(metadata.user, &request, &resolved)),
-            std::string("Method validation failed: ") + name);
+        // runtime_invoke consumes the validated MethodInfo directly. Resolving a
+        // native address by type name cannot re-find constructed generic or
+        // nested owners (List<EntityHandle>, SkillProperty.Skill). Native hooks
+        // have their own complete entry validation in the method-hook service.
         cache.methods.emplace(std::move(key), match);
         return match;
     }
@@ -107,8 +96,9 @@ public:
         Object* result{};
         void* self = object;
         if (object && api2.il2cpp_class_is_valuetype(api2.il2cpp_method_get_class(method))) self = api.il2cpp_object_unbox(object);
-        Require(view.Invoke(method, static_cast<Object*>(self), args.size() ? const_cast<void**>(args.begin()) : nullptr, &result),
-            "Managed invocation failed");
+        if (!view.Invoke(method, static_cast<Object*>(self), args.size() ? const_cast<void**>(args.begin()) : nullptr, &result))
+            throw std::runtime_error("Managed invocation failed: " + TypeName(api2.il2cpp_method_get_class(method)) + "." +
+                api.il2cpp_method_get_name(method));
         return result;
     }
     template<class T> T Value(const Method* method, Object* object = nullptr, std::initializer_list<void*> args = {}) const {

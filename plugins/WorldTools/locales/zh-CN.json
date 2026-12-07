@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
+    "tab.features": "功能",
     "hotkeys.unavailable": "请选择其他快捷键",
     "window.title": "世界工具",
     "plugin.description": "自动钓鱼、时间与镜头设置、游戏界面控制、星脉恢复及随身面板",
@@ -31,7 +32,7 @@
     "error.no_bait": "请选择仍有库存的鱼饵",
     "error.bait_mismatch": "请选择适合当前钓点的鱼饵",
     "error.unavailable": "当前场景无法执行此操作",
-    "hotkeys.title": "功能热键",
+    "hotkeys.title": "快捷键",
     "hotkeys.listening": "请按下按键",
     "hotkeys.clear": "清除",
     "hotkeys.control": "Ctrl",

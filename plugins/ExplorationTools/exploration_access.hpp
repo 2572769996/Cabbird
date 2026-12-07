@@ -54,7 +54,11 @@ public:
     Object* Call(Object* owner, std::string_view name, std::initializer_list<Object*> arguments = {}) {
         Require(owner != nullptr, "Game operation owner is unavailable: " + std::string(name));
         if (IsTable(owner)) {
-            const auto result = Lua().CallMethod(owner, name, arguments);
+            auto* function = Lua().Get(owner, name);
+            Require(function != nullptr, "Existing game function is unavailable: " + std::string(name));
+            std::vector<Object*> values{owner};
+            values.insert(values.end(), arguments.begin(), arguments.end());
+            const auto result = Lua().Call(function, values);
             return result.empty() ? nullptr : result.front();
         }
         return Invoke(r.Api().v1.il2cpp_object_get_class(owner), owner, name, arguments, false);
@@ -199,7 +203,8 @@ private:
             Require(size > 0, "Game argument value shape is unavailable");
             marshalled.push_back(r.Payload(value, static_cast<std::size_t>(size)));
         }
-        return r.Invoke(selected, owner, std::span<void* const>(marshalled.data(), marshalled.size()));
+        try { return r.Invoke(selected, owner, std::span<void* const>(marshalled.data(), marshalled.size())); }
+        catch (const std::exception& error) { throw std::runtime_error("Game method invocation failed: " + std::string(name) + ": " + error.what()); }
     }
 };
 } // namespace exploration

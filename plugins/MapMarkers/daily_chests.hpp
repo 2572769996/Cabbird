@@ -15,12 +15,15 @@ bool DailyServerState(const Runtime& runtime, Object* map, Egg& chest) {
     if (!chest.objectId) return false;
     Object* server{};
     void* args[]{&chest.objectId};
-    if (!Invoke(runtime, Member(runtime, map, "GetServerData", {"System.Int32"},
-            "Azur.Gameplay.World.Service.Map.ObjectServerData"), map, args, server) || !server)
-        return false;
+    Invoke(runtime, Member(runtime, map, "GetServerData", {"System.Int32"},
+        "Azur.Gameplay.World.Service.Map.ObjectServerData"), map, args, server);
+    if (!server) return false;
     Root root(runtime, server);
     chest.serverKnown = ReadBool(runtime, root.get(), "active", chest.active) &&
         ReadBool(runtime, root.get(), "complete", chest.complete);
+    bool born{};
+    if (ReadBool(runtime, root.get(), "hasBornPositionSet", born) && born)
+        chest.hasPosition = ReadVector(runtime, root.get(), "bornPosition", chest.position);
     return chest.serverKnown;
 }
 
@@ -39,33 +42,43 @@ std::int32_t DailyPlaceId(const EggScanState& scan, const Egg& object) {
 }
 
 std::vector<Egg> ListedDailyObjects(const Runtime& runtime, Context& c, Object* map) {
-    std::vector<Egg> objects;
-    for (const auto type : kDailyLookTypes) {
+    std::map<std::int32_t, Egg> unique;
+    // The current scene's ServerMap owns the dynamic IDs, including objects
+    // whose scene entities have not streamed in yet. Remote requests deliberately
+    // return without requesting or caching anything for the current scene.
+    for (auto type : kDailyLookTypes) {
         for (const auto id : EggObjectIds(runtime, map, type)) {
+            if (id <= 0 || unique.contains(id)) continue;
             Egg object;
             object.objectId = id;
             object.sceneId = c.worldId_;
             object.objectType = type;
             object.daily = object.live = true;
-            if (!EggDynamicData(runtime, map, object) || !object.hasPosition) continue;
+            if (!EggDynamicData(runtime, map, object) ||
+                !object.hasPosition || object.sceneId != c.worldId_) continue;
             object.id = DailyPlaceId(c.eggScan_, object);
-            object.refreshPosId = object.id;
-            if (!object.id) object.id = id;
+            if (!object.refreshPosId) object.refreshPosId = object.id;
+            if (!object.id) object.id = object.refreshPosId > 0 ? object.refreshPosId : id;
             object.name = MapName(c.text, object.sceneId);
             DailyServerState(runtime, map, object);
-            objects.push_back(std::move(object));
+            unique.emplace(id, std::move(object));
         }
     }
+    std::vector<Egg> objects;
+    for (auto& [id, object] : unique) objects.push_back(std::move(object));
     return objects;
 }
 
 void ReadDailyChests(const Runtime& runtime, Context& c) {
     c.dailyChests_.clear();
+    c.worldId_ = CurrentWorldId(runtime);
     Root map(runtime, EggMapService(runtime));
     const auto live = map.get() ? ListedDailyObjects(runtime, c, map.get()) : std::vector<Egg>{};
     std::set<std::pair<std::int32_t, std::int32_t>> merged;
+    std::set<std::pair<std::int32_t, std::int32_t>> seenPlaces;
     for (const auto& [group, places] : c.eggScan_.dailyGroups) {
         for (auto place : places) {
+            if (!seenPlaces.emplace(place.sceneId, place.id).second) continue;
             const auto found = std::find_if(live.begin(), live.end(), [&](const Egg& object) {
                 return object.sceneId == place.sceneId && object.refreshPosId == place.id;
             });
@@ -91,8 +104,7 @@ void StartDailyPickup(Context& c, std::int32_t requested, std::int32_t scene) {
     PickupState next;
     next.chests = next.daily = true;
     next.all = requested < 0;
-    for (const auto& chest : c.dailyChests_)
-        if (chest.live) next.dailyListedScenes.insert(chest.sceneId);
+    std::set<std::pair<std::int32_t, std::int32_t>> places, objects;
     std::scoped_lock lock(c.settingsMutex);
     for (const auto& chest : c.dailyChests_) {
         if (!chest.hasPosition || chest.complete || chest.objectType == kMimicObjectType ||
@@ -101,7 +113,8 @@ void StartDailyPickup(Context& c, std::int32_t requested, std::int32_t scene) {
             (requested >= 0 && chest.objectId != requested && chest.id != requested) ||
             (!c.scanMapIds_.empty() && std::find(c.scanMapIds_.begin(), c.scanMapIds_.end(),
                 chest.sceneId) == c.scanMapIds_.end()) ||
-            (next.dailyListedScenes.contains(chest.sceneId) && !chest.live)) continue;
+            (chest.objectId > 0 ? !objects.emplace(chest.sceneId, chest.objectId).second :
+             !places.emplace(chest.sceneId, chest.refreshPosId > 0 ? chest.refreshPosId : chest.id).second)) continue;
         next.queue.push_back(chest);
         if (requested >= 0) break;
     }
@@ -110,35 +123,40 @@ void StartDailyPickup(Context& c, std::int32_t requested, std::int32_t scene) {
     c.pickup = std::move(next);
 }
 
-// Once the map lists this round's objects, empty places need no visit. Keep
-// completed entries and the current target so progress remains meaningful.
+// Use the game's current-scene ServerMap directory, not the streamed entities
+// or remote cache. An empty result can precede its sync; keep the candidates.
 bool RebuildDailyQueue(Context& c, const std::vector<Egg>& live, std::int32_t scene) {
     auto& pickup = c.pickup;
     if (!pickup.daily || pickup.index >= pickup.queue.size()) return false;
-    if (std::none_of(live.begin(), live.end(), [scene](const Egg& object) {
-            return object.sceneId == scene;
-        })) return false;
+    if (live.empty()) return false;
     pickup.dailyListedScenes.insert(scene);
-    auto& current = pickup.queue[pickup.index];
-    for (const auto& object : live)
-        if (object.sceneId == current.sceneId &&
-            (object.objectId == current.objectId ||
-             (object.refreshPosId && object.refreshPosId == current.refreshPosId))) {
-            current = object;
-            break;
+    if (!pickup.all) {
+        auto& target = pickup.queue[pickup.index];
+        for (const auto& object : live) {
+            if (object.sceneId != scene) continue;
+            if ((target.objectId > 0 && object.objectId == target.objectId) ||
+                (target.refreshPosId > 0 && object.refreshPosId == target.refreshPosId)) {
+                target = object;
+                break;
+            }
         }
-    if (!pickup.all) return true;
-    std::vector<Egg> queue(pickup.queue.begin(), pickup.queue.begin() + pickup.index + 1);
-    std::set<std::pair<std::int32_t, std::int32_t>> seen;
-    for (const auto& item : queue)
-        if (item.objectId > 0) seen.emplace(item.sceneId, item.objectId);
+        return true;
+    }
+    std::vector<Egg> queue(pickup.queue.begin(), pickup.queue.begin() + pickup.index);
+    auto seen = pickup.visitedObjects;
     for (const auto& object : live) {
         if (object.sceneId != scene || object.complete || !OpenableChest(object.objectType) ||
             !seen.emplace(object.sceneId, object.objectId).second) continue;
         queue.push_back(object);
     }
-    for (auto i = pickup.index + 1; i < pickup.queue.size(); ++i)
-        if (pickup.queue[i].sceneId != scene) queue.push_back(pickup.queue[i]);
+    std::set<std::pair<std::int32_t, std::int32_t>> places;
+    for (auto i = pickup.index; i < pickup.queue.size(); ++i) {
+        const auto& item = pickup.queue[i];
+        if (item.sceneId == scene) continue;
+        if (item.objectId > 0 ? !seen.emplace(item.sceneId, item.objectId).second :
+            !places.emplace(item.sceneId, item.refreshPosId > 0 ? item.refreshPosId : item.id).second) continue;
+        queue.push_back(item);
+    }
     pickup.queue = std::move(queue);
     return true;
 }
@@ -151,6 +169,8 @@ DailyThere FindDailyChest(Egg& target, const std::vector<Egg>& live, bool listed
     for (const auto& object : live) {
         if (object.sceneId != target.sceneId) continue;
         if (target.objectId && object.objectId == target.objectId) { found = &object; break; }
+        if (target.refreshPosId > 0 && object.refreshPosId == target.refreshPosId) { found = &object; break; }
+        if (target.refreshPosId > 0 && object.refreshPosId > 0) continue;
         const auto distance = DistanceSquared(object.position, target.position);
         if (distance <= best) { found = &object; best = distance; }
     }

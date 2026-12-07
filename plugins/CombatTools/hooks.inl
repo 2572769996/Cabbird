@@ -22,10 +22,6 @@ template<class T> bool NativeRead(Context& c, std::uintptr_t object, std::uint32
     return object && Succeeded(c.core->read_memory(c.core->user, object + offset,
         {reinterpret_cast<std::uint8_t*>(&value), sizeof(value)}));
 }
-template<class T> bool NativeWrite(Context& c, std::uintptr_t object, std::uint32_t offset, T value) noexcept {
-    return object && Succeeded(c.core->write_memory(c.core->user, object + offset,
-        {reinterpret_cast<const std::uint8_t*>(&value), sizeof(value)}));
-}
 std::uintptr_t NativeData(Context& c, Object* object, const DataRoute& route) noexcept {
     auto value = reinterpret_cast<std::uintptr_t>(object);
     if (route.kind == 1) return value;
@@ -69,66 +65,6 @@ void __fastcall MountStaminaDetour(Object* self, float value, const Method* meth
 }
 void __fastcall PetStaminaDetour(Object* self, float value, const Method* method) noexcept {
     if (auto* c = activeContext.load(std::memory_order_acquire)) try { Stamina(*c, 2, self, value, method); } catch (...) {}
-}
-bool __fastcall BreakLogicDetour(const Method* method) noexcept {
-    auto* c = activeContext.load(std::memory_order_acquire); if (!c) return false;
-    const auto& hook = c->methodHooks[3];
-    using Fn = bool(__fastcall*)(const Method*);
-    const auto original = reinterpret_cast<Fn>(hook.info.original);
-    Callback callback(*c, hook);
-    if (callback && Matches(hook, method) && c->breakEnabled.load() && GetCurrentThreadId() == c->gameThread.load() && c->breaking) return true;
-    try { return original(method); } catch (...) { return false; }
-}
-struct DamageObjects { Context& c; Object *element, *source, *target, *owner; bool valid{}; };
-CabbirdStatusV1 CABBIRD_CALL ValidateDamageObjects(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
-    try {
-        auto& w = *static_cast<DamageObjects*>(raw);
-        if (!api || api->struct_size < sizeof(*api) || api->api_version != 2 || !w.element || !w.target)
-            return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        const auto& v1 = api->v1;
-        const auto numeric = [&](Object* value) {
-            return !value || v1.il2cpp_class_is_assignable_from(w.c.numericEntityClass, v1.il2cpp_object_get_class(value));
-        };
-        // GetOutput accepts interfaces. Only the verified concrete game entity
-        // and damage element families carry the field layouts used below.
-        w.valid = v1.il2cpp_class_is_assignable_from(w.c.damageClass, v1.il2cpp_object_get_class(w.element)) &&
-            numeric(w.source) && numeric(w.target) && numeric(w.owner);
-        if (w.valid) {
-            Runtime runtime(*api, *w.c.core, *w.c.metadata, w.c.cache);
-            auto* data = runtime.Read<Object*>(w.target, "data", DataType);
-            const auto found = w.c.breaks.find(reinterpret_cast<std::uintptr_t>(data));
-            w.valid = found != w.c.breaks.end() && Current(runtime, found->second);
-        }
-        return Ok();
-    } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
-}
-void* __fastcall OutputDetour(void* output, Object* element, Object* source, Object* target, Object* owner,
-                              std::int32_t a, std::int32_t b, std::int32_t d, const Method* method) noexcept {
-    auto* c = activeContext.load(std::memory_order_acquire); if (!c) return output;
-    const auto& hook = c->methodHooks[4];
-    using Fn = void*(__fastcall*)(void*, Object*, Object*, Object*, Object*, std::int32_t, std::int32_t, std::int32_t, const Method*);
-    const auto original = reinterpret_cast<Fn>(hook.info.original);
-    Callback callback(*c, hook);
-    bool previous{};
-    bool override{};
-    const auto address = reinterpret_cast<std::uintptr_t>(element);
-    if (callback && Matches(hook, method) && c->breakEnabled.load() && GetCurrentThreadId() == c->gameThread.load() && ControlledStillCurrent(*c) && !c->breaking) {
-        DamageObjects objects{*c, element, source, target, owner};
-        const auto validated = c->hooks->with_runtime(c->hooks->user, callback.lease, ValidateDamageObjects, &objects);
-        const auto controlled = c->controlledData.load();
-        const auto victim = Succeeded(validated) && objects.valid ? NativeData(*c, target, c->targetRoute) : 0;
-        if (controlled && victim && c->breaks.contains(victim) &&
-            (NativeData(*c, source, c->sourceRoute) == controlled || NativeData(*c, owner, c->ownerRoute) == controlled) &&
-            NativeRead(*c, address, c->oneBreakOffset, previous)) {
-            override = NativeWrite(*c, address, c->oneBreakOffset, true);
-        }
-    }
-    struct Reset {
-        Context& c; std::uintptr_t object; bool value, enabled;
-        ~Reset(){ if (enabled) { NativeWrite(c, object, c.oneBreakOffset, value); c.breaking = false; } }
-    } reset{*c, address, previous, override};
-    if (override) c->breaking = true;
-    try { return original(output, element, source, target, owner, a, b, d, method); } catch (...) { return output; }
 }
 
 std::uint32_t FieldOffset(Context& c, const char* owner, const char* name, const char* type, std::uint32_t size) {
@@ -186,48 +122,4 @@ void EnsureSprintHooks(Context& c, Runtime& r) {
                 i == 1 ? reinterpret_cast<void*>(MountStaminaDetour) : reinterpret_cast<void*>(PetStaminaDetour), method);
         }
     } catch (...) { c.sprintEnabled.store(false); throw; }
-}
-void EnsureBreakHooks(Context& c, Runtime& r) {
-    try {
-        auto* cls = r.FindClass("Lens.Framework.Utility", "CombatNumericalCalculationUtility");
-        const Method* output{};
-        std::vector<std::string> parameters;
-        std::string result;
-        void* iterator{};
-        while (const auto* method = r.api.il2cpp_class_get_methods(cls, &iterator)) {
-            auto* name = r.api.il2cpp_method_get_name(method);
-            if (!name || std::strcmp(name, "GetOutput") || r.api.il2cpp_method_get_param_count(method) != 7) continue;
-            std::uint32_t flags{};
-            if (!(r.api.il2cpp_method_get_flags(method, &flags) & 0x10U)) continue;
-            auto* valueType = r.api2.il2cpp_class_from_type(r.api.il2cpp_method_get_return_type(method));
-            std::uint32_t alignment{};
-            if (!valueType || !r.api2.il2cpp_class_is_valuetype(valueType) || r.api2.il2cpp_class_value_size(valueType, &alignment) <= 8) continue;
-            std::vector<std::string> types;
-            bool same = true;
-            for (std::uint32_t i = 0; i < 7; ++i) {
-                const auto* parameter = r.api.il2cpp_method_get_param(method, i);
-                auto* type = r.api2.il2cpp_class_from_type(parameter);
-                if (!type || r.api2.il2cpp_type_is_byref(parameter)) { same = false; break; }
-                if (i < 4 && r.api2.il2cpp_class_is_valuetype(type)) { same = false; break; }
-                if (i >= 4 && !(r.view.TypeName(parameter) == "System.Int32" || (r.api2.il2cpp_class_is_enum(type) && r.api2.il2cpp_class_value_size(type, &alignment) == 4))) { same = false; break; }
-                types.push_back(r.view.TypeName(parameter));
-            }
-            if (!same) continue;
-            Require(!output, "GetOutput has ambiguous native shapes");
-            output = method; parameters = std::move(types); result = r.TypeName(valueType);
-        }
-        Require(output != nullptr, "GetOutput native ABI shape unavailable");
-        const auto parameterClass = [&](std::uint32_t i){ return r.api2.il2cpp_class_from_type(r.api.il2cpp_method_get_param(output, i)); };
-        c.damageClass = r.FindClass(BigWorld, "DamageElementBase");
-        c.numericEntityClass = r.FindClass(BigWorld, "AliveEntity");
-        Require(r.api.il2cpp_class_is_assignable_from(parameterClass(0), c.damageClass), "GetOutput element interface mismatch");
-        for (std::uint32_t i = 1; i <= 3; ++i)
-            Require(r.api.il2cpp_class_is_assignable_from(parameterClass(i), c.numericEntityClass), "GetOutput entity interface mismatch");
-        c.sourceRoute = c.targetRoute = c.ownerRoute = Route(c, r, c.numericEntityClass);
-        c.oneBreakOffset = FieldOffset(c, "Lens.Gameplay.Modules.BigWorld.DamageElementBase", "<useOneBreak>k__BackingField", "System.Boolean", 1);
-        auto* weak = r.FindClass(BigWorld, "WeakBreakSystem");
-        const auto* local = r.Function(weak, "get_UseLocalBreakLogic", {}, "System.Boolean", true);
-        Install(c, r, 3, weak, "get_UseLocalBreakLogic", {}, "System.Boolean", true, reinterpret_cast<void*>(BreakLogicDetour), local);
-        Install(c, r, 4, cls, "GetOutput", parameters, result, true, reinterpret_cast<void*>(OutputDetour), output);
-    } catch (...) { c.breakEnabled.store(false); throw; }
 }

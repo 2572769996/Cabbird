@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
-  "id": "cabbird.always-crit",
+  "id": "uiharu.always-crit",
   "name": "Always Crit",
-  "author": "Cabbird",
+  "author": "Uiharu",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "description": "Forces critical hits for the controlled player's damage by resetting the damage element critical roll to its minimum after the game computes it. Requires some critical rate to be present; other attackers keep the game's own roll. The enabled state persists.",
