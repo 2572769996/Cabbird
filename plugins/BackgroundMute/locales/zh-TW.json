@@ -3,7 +3,7 @@
   "locale": "zh-TW",
   "messages": {
     "window.title": "背景靜音",
-    "plugin.description": "遊戲視窗不在前景時靜音本行程音訊，回到前景或停用外掛時恢復",
+    "plugin.description": "遊戲視窗不在前景時靜音本行程音訊，回到前景或停用插件時恢復",
     "log.com_failed": "背景靜音：無法初始化 Windows 音訊服務",
     "log.session_missing": "背景靜音：未找到本行程的音訊工作階段",
     "log.mute_failed": "背景靜音：無法恢復音訊工作階段的靜音狀態"

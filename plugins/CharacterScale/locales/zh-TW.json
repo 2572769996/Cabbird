@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-TW",
   "messages": {
-    "plugin.description": "透過設定角色根節點的 UnityEngine.Transform.localScale 放大或縮小目前受控角色的模型，可用滑桿、精確輸入或小鍵盤方向鍵調整且無上限，可讓相機隨模型一起後退以保持螢幕上的大小；每個被縮放的模型各自記住原始尺寸，拍照模式與大世界互不疊加；視窗快捷鍵預設不綁定，關閉或停止外掛時恢復原始尺寸",
+    "plugin.description": "透過設定角色根節點的 UnityEngine.Transform.localScale 放大或縮小目前受控角色的模型，可用滑桿、精確輸入或小鍵盤方向鍵調整且無上限，可讓相機隨模型一起後退以保持螢幕上的大小；每個被縮放的模型各自記住原始尺寸，拍照模式與大世界互不疊加；視窗快捷鍵預設不綁定，關閉或停止插件時恢復原始尺寸",
     "window.title": "角色模型放大",
     "settings.enabled": "放大角色模型",
     "settings.factor": "模型倍率（滑桿）",
@@ -19,7 +19,7 @@
     "log.camera_enabled": "角色模型放大：相機跟隨已啟用，相機後退 {0} 公尺",
     "log.camera_idle": "角色模型放大：LateUpdate 後鉤子已安裝，但未在遊戲執行緒上執行任何一次",
     "log.camera_not_installed": "角色模型放大：LateUpdate 後鉤子未能安裝，相機跟隨無法執行",
-    "status.camera_conflict": "相機跟隨已停用：另一個外掛佔用了 LateUpdate 後的鉤子",
+    "status.camera_conflict": "相機跟隨已停用：另一個插件佔用了 LateUpdate 後的鉤子",
     "settings.numpad_hint": "小鍵盤方向鍵可調整倍率",
     "hotkey.toggle": "視窗快捷鍵：{0}",
     "hotkey.none": "未綁定",
