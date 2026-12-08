@@ -53,6 +53,10 @@
       "minVersion": 1
     },
     {
+      "id": "cabbird.plugin-state",
+      "minVersion": 1
+    },
+    {
       "id": "cabbird.scheduler",
       "minVersion": 1
     },

@@ -11,7 +11,7 @@
        plugin.dll
        manifest.json
        locales\zh-CN.json
-       assets\map-data.txt
+       assets\map-data.json
    ```
 3. 编辑 `<蓝原工具箱>\Cabbird\config\plugin-enablement.json`，在 `plugins` 里加一行：
    ```json
@@ -55,7 +55,7 @@
 - 稀有度来自服务器下发的怪物组同步数据（`EnemyGroupSync.SpecialType`），
   枚举值与游戏内一致：0 普通 / 1 异色 / 2 闪光 / 3 闪光异色 / 4 星彩 / 5 闪光星彩
 - 传送保存所选目标的世界、对象与成员身份。目标已加载时刷新实际坐标，未加载时使用出生点配置。地图资源中的敌人配置 ID 经当前客户端表转换为奇波 ID
-- 随包 `assets/map-data.txt` 提供各组成员的出生位置，稀有度与完成状态以当天服务器和现场数据为准
+- 随包 `assets/map-data.json` 提供各组成员的出生位置，稀有度与完成状态以当天服务器和现场数据为准
 - 点位按地图、对象和服务器成员索引区分，旧版逐成员缓存会迁移；跨日保留坐标并重新确认稀有度与完成状态
 - 日服成员创建数据通过完整类型名与字段元数据读取，不依赖固定字段偏移
 - 累积结果保存在 `<蓝原工具箱>\Cabbird\state\plugins\carolbicsi.rarity-scan\rarity-scan-cache.json`，重启后仍在

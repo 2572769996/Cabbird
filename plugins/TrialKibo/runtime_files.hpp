@@ -1,13 +1,17 @@
 #pragma once
 
 #include "cabbird/sdk/cpp.hpp"
+#include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <streambuf>
+#include <string_view>
 #include <utility>
 
 namespace trial_kibo {
@@ -21,6 +25,22 @@ public:
         core_ = services.Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID).get();
     }
 
+    void LogWarning(std::string_view message) const noexcept {
+        try {
+            if (core_ && core_->log) core_->log(core_->user,
+                CABBIRD_CORE_LOG_LEVEL_V1_WARNING, cabbird::sdk::StringView(message));
+        } catch (...) {}
+    }
+
+    void LogDiagnostic(std::string_view channel, std::string_view message) const noexcept {
+        try {
+            if (core_ && core_->log) {
+                const auto text = "[" + std::string(channel) + "] " + std::string(message);
+                core_->log(core_->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, cabbird::sdk::StringView(text));
+            }
+        } catch (...) {}
+    }
+
     void Load(const std::string& output_directory, const std::string& asset_directory) {
         directory_ = output_directory;
         for (const auto& entry : std::filesystem::directory_iterator(asset_directory)) {
@@ -30,7 +50,7 @@ public:
         }
         if (std::filesystem::is_directory(output_directory)) {
             for (const auto& entry : std::filesystem::directory_iterator(output_directory)) {
-                if (!entry.is_regular_file() || entry.path().extension() != ".txt") continue;
+                if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
                 if (auto text = ReadDisk(entry.path())) files_[entry.path().string()].text = std::move(*text);
             }
         }
@@ -40,8 +60,8 @@ public:
 
     TableOverrides ReadTableOverrides() const {
         TableOverrides overrides;
-        for (const char* name : {"pet_names.txt", "pet.txt", "pet_dna.txt", "pet_feature.txt", "pet_meta.txt",
-                                 "mount_list.txt", "pet_skins.txt", "home_talents.txt"}) {
+        for (const char* name : {"pet_names.json", "pet.json", "pet_dna.json", "pet_feature.json", "pet_meta.json",
+                                 "mount_list.json", "pet_skins.json", "home_talents.json"}) {
             const auto path = directory_ + "\\" + name;
             overrides.emplace(path, ReadDisk(path));
         }
@@ -65,23 +85,38 @@ public:
         return {false, {}};
     }
 
+    nlohmann::json ReadTable(const std::string& path,
+        std::initializer_list<const char*> integers, std::initializer_list<const char*> strings = {}) {
+        const auto [found, text] = Read(path);
+        if (!found) return nlohmann::json::array();
+        auto rows = nlohmann::json::parse(text, nullptr, false);
+        bool valid = rows.is_array();
+        if (valid) for (const auto& row : rows) {
+            if (!row.is_object()) { valid = false; break; }
+            for (const auto* key : integers) {
+                const auto value = row.find(key);
+                if (value == row.end() || !value->is_number_integer() ||
+                    *value < (std::numeric_limits<std::int32_t>::min)() ||
+                    *value > (std::numeric_limits<std::int32_t>::max)()) { valid = false; break; }
+            }
+            for (const auto* key : strings) {
+                const auto value = row.find(key);
+                if (value == row.end() || !value->is_string()) { valid = false; break; }
+            }
+            if (!valid) break;
+        }
+        if (valid) return rows;
+        LogWarning("TrialKibo invalid JSON table: " + path);
+        return nlohmann::json::array();
+    }
+
+    void WriteTable(const std::string& path, const nlohmann::json& rows) {
+        Replace(path, rows.dump(2) + "\n");
+    }
+
     void Replace(const std::string& path, std::string text) {
         std::scoped_lock lock(gate_);
         files_[path] = {std::move(text), true};
-    }
-
-    void Reset(const std::string& path) {
-        Replace(path, {});
-    }
-
-    void Append(const std::string& path, const char* data, std::size_t count) {
-        std::scoped_lock lock(gate_);
-        auto [file, inserted] = files_.try_emplace(path);
-        if (inserted) {
-            if (const auto asset = assets_.find(path); asset != assets_.end()) file->second.text = asset->second;
-        }
-        file->second.text.append(data, count);
-        file->second.dirty = true;
     }
 
     bool Schedule(CabbirdTaskCallbackV1 callback, void* user, CabbirdGenerationHandleV1& task) const {
@@ -159,43 +194,48 @@ private:
     bool scheduled_{};
 };
 
-class FileInput : public std::istringstream {
+class DiagnosticLogBuffer : public std::streambuf {
 public:
-    FileInput(RuntimeFiles& files, const std::string& path) {
-        const auto [found, text] = files.Read(path);
-        str(text);
-        if (!found) setstate(std::ios::failbit);
-    }
-    void close() {}
-};
-
-class FileOutputBuffer : public std::streambuf {
-public:
-    FileOutputBuffer(RuntimeFiles& files, const std::string& path, std::ios::openmode mode)
-        : files_(files), path_(path) { if (!(mode & std::ios::app)) files_.Reset(path); }
+    DiagnosticLogBuffer(RuntimeFiles& files, std::string_view channel)
+        : files_(files), channel_(channel) {}
+    ~DiagnosticLogBuffer() override { sync(); }
 private:
     std::streamsize xsputn(const char* data, std::streamsize count) override {
-        files_.Append(path_, data, static_cast<std::size_t>(count));
+        pending_.append(data, static_cast<std::size_t>(count));
+        std::size_t begin{};
+        for (auto end = pending_.find('\n'); end != std::string::npos; end = pending_.find('\n', begin)) {
+            if (end != begin) files_.LogDiagnostic(channel_, std::string_view(pending_).substr(begin, end - begin));
+            begin = end + 1;
+        }
+        pending_.erase(0, begin);
         return count;
     }
     int_type overflow(int_type c) override {
         if (!traits_type::eq_int_type(c, traits_type::eof())) {
             const char byte = traits_type::to_char_type(c);
-            files_.Append(path_, &byte, 1);
+            xsputn(&byte, 1);
         }
         return traits_type::not_eof(c);
     }
+    int sync() override {
+        if (!pending_.empty()) {
+            files_.LogDiagnostic(channel_, pending_);
+            pending_.clear();
+        }
+        return 0;
+    }
     RuntimeFiles& files_;
-    std::string path_;
+    std::string channel_;
+    std::string pending_;
 };
 
-class FileOutput : public std::ostream {
+class DiagnosticLog : public std::ostream {
 public:
-    FileOutput(RuntimeFiles& files, const std::string& path, std::ios::openmode mode = std::ios::trunc)
-        : std::ostream(nullptr), buffer_(files, path, mode) { rdbuf(&buffer_); }
+    DiagnosticLog(RuntimeFiles& files, std::string_view channel)
+        : std::ostream(nullptr), buffer_(files, channel) { rdbuf(&buffer_); }
     void close() { flush(); }
 private:
-    FileOutputBuffer buffer_;
+    DiagnosticLogBuffer buffer_;
 };
 
 } // namespace trial_kibo

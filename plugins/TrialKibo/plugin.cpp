@@ -142,7 +142,16 @@ void InitPluginPaths(const cabbird::sdk::Host& services) {
     while (!dir.empty() && (dir.back() == '\\' || dir.back() == '/')) dir.pop_back();
     if (dir.empty()) dir = ".";
     g_plugin_dir = dir;
-    g_out_dir = g_plugin_dir + "\\out";
+    const auto state = services.Query<CabbirdPluginStateServiceV1>(CABBIRD_PLUGIN_STATE_SERVICE_V1_ID);
+    if (!state || state->struct_size < sizeof(CabbirdPluginStateServiceV1) || !state->directory)
+        throw std::runtime_error("TrialKibo plugin state directory service is unavailable");
+    size_t size{};
+    if (!Succeeded(state->directory(state->user, nullptr, &size)) || size == 0)
+        throw std::runtime_error("TrialKibo plugin state directory is unavailable");
+    std::vector<char> buffer(size);
+    if (!Succeeded(state->directory(state->user, buffer.data(), &size)))
+        throw std::runtime_error("TrialKibo plugin state directory could not be read");
+    g_out_dir = Utf8ToAcp(std::string(buffer.data())) + "\\out";
     g_cfg_path = g_plugin_dir + "\\trial-kibo.cfg";
 }
 
@@ -445,41 +454,16 @@ std::string RoleName(int32_t tag) {
 }
 
 void WriteSpecialTable() {
-
-    trial_kibo::FileOutput out(g_files, std::string(kOutDir) + "\\special.txt", std::ios::trunc | std::ios::binary);
-    if (!out) return;
-    out << "\xEF\xBB\xBF";
-    out << "id\tname\n"
-        << Tr("trial.text-042", "0\tNormal\n")
-        << Tr("trial.text-043", "1\tAlternate color\n")
-        << Tr("trial.text-044", "2\tShiny\n")
-        << Tr("trial.text-045", "3\tShiny alternate color\n")
-        << Tr("trial.text-046", "4\tStar color\n")
-        << Tr("trial.text-047", "5\tShiny star color\n");
+    auto rows = nlohmann::json::array();
+    for (std::uint32_t id = 0; id != 6; ++id) rows.push_back({{"id", id}, {"name", SpecialName(id)}});
+    g_files.WriteTable(std::string(kOutDir) + "\\special.json", rows);
 }
 
 NameTable LoadNameTable(const char* file_name) {
     NameTable table;
-    trial_kibo::FileInput in(g_files, std::string(kOutDir) + "\\" + file_name);
-    if (!in) return table;
-    std::string line;
-    bool header = true;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty() && static_cast<unsigned char>(line[0]) == 0xEF) {
-            if (line.size() >= 3) line = line.substr(3);
-        }
-        if (header) {
-            header = false;
-            continue;
-        }
-        if (line.empty()) continue;
-        const auto tab = line.find('\t');
-        if (tab == std::string::npos) continue;
-        const int32_t id = std::atoi(line.substr(0, tab).c_str());
-        std::string name = Trim(line.substr(tab + 1));
-        const auto tab2 = name.find('\t');
-        if (tab2 != std::string::npos) name = Trim(name.substr(0, tab2));
+    for (const auto& row : g_files.ReadTable(std::string(kOutDir) + "\\" + file_name, {"id"}, {"name"})) {
+        const auto id = row.at("id").get<std::int32_t>();
+        const auto name = Trim(row.at("name").get<std::string>());
         if (id == 0 || name.empty()) continue;
         table.by_id.emplace(id, name);
         table.by_name.emplace(name, id);
@@ -489,26 +473,13 @@ NameTable LoadNameTable(const char* file_name) {
 
 std::vector<CatalogEntry> LoadCatalogFile(const char* file_name, bool has_rarity) {
     std::vector<CatalogEntry> entries;
-    trial_kibo::FileInput in(g_files, std::string(kOutDir) + "\\" + file_name);
-    if (!in) return entries;
-    std::string line;
-    bool header = true;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty() && static_cast<unsigned char>(line[0]) == 0xEF && line.size() >= 3) line = line.substr(3);
-        if (header) {
-            header = false;
-            continue;
-        }
-        if (line.empty()) continue;
-        const auto tab = line.find('\t');
-        if (tab == std::string::npos) continue;
+    const auto rows = g_files.ReadTable(std::string(kOutDir) + "\\" + file_name,
+        has_rarity ? std::initializer_list<const char*>{"id", "rarity"} : std::initializer_list<const char*>{"id"}, {"name"});
+    for (const auto& row : rows) {
         CatalogEntry entry;
-        entry.id = std::atoi(line.substr(0, tab).c_str());
-        const auto rest = line.substr(tab + 1);
-        const auto tab2 = rest.find('\t');
-        entry.name = Trim(tab2 == std::string::npos ? rest : rest.substr(0, tab2));
-        if (has_rarity && tab2 != std::string::npos) entry.rarity = std::atoi(rest.substr(tab2 + 1).c_str());
+        entry.id = row.at("id").get<std::int32_t>();
+        entry.name = Trim(row.at("name").get<std::string>());
+        if (has_rarity) entry.rarity = row.at("rarity").get<std::int32_t>();
         if (entry.id == 0 || entry.name.empty()) continue;
         entries.push_back(std::move(entry));
     }
@@ -1203,17 +1174,14 @@ bool LoadOwned(Context& runtime, std::vector<Owned>& pets, std::string& error) {
 }
 
 void WriteOwned(const std::vector<Owned>& pets) {
-
-    trial_kibo::FileOutput out(g_files, std::string(kOutDir) + "\\owned_pets.txt", std::ios::trunc | std::ios::binary);
-    if (!out) return;
-    out << "\xEF\xBB\xBF";
-    out << "index\tguid\tconfigId\tfeature\tlevel\trank\tspecial\tspecialName\tname\tgenes\n";
+    auto rows = nlohmann::json::array();
     for (size_t i = 0; i < pets.size(); ++i) {
         const auto& pet = pets[i];
-        out << i << '\t' << pet.guid << '\t' << pet.config_id << '\t' << pet.feature << '\t'
-            << pet.level << '\t' << pet.rank << '\t' << pet.special << '\t' << SpecialName(pet.special) << '\t'
-            << pet.name << '\t' << GenesText(pet.genes) << '\n';
+        rows.push_back({{"index", i}, {"guid", std::to_string(pet.guid)}, {"configId", pet.config_id},
+            {"feature", pet.feature}, {"level", pet.level}, {"rank", pet.rank}, {"special", pet.special},
+            {"specialName", SpecialName(pet.special)}, {"name", pet.name}, {"genes", GenesText(pet.genes)}});
     }
+    g_files.WriteTable(std::string(kOutDir) + "\\owned_pets.json", rows);
 }
 
 std::string LangValue(Context& runtime, Object* lang) {
@@ -1529,7 +1497,7 @@ std::string ResolveRowName(Context& runtime, Object* row, Object* table, Object*
 
 bool DumpTable(Context& runtime, const char* table_name, const char* file_name, bool feature, std::string& summary) {
 
-    trial_kibo::FileOutput diag(g_files, std::string(kOutDir) + "\\dump_status.txt", std::ios::app | std::ios::binary);
+    trial_kibo::DiagnosticLog diag(g_files, "dump");
     auto note = [&](const std::string& text) {
         if (diag) diag << table_name << " " << text << "\n" << std::flush;
     };
@@ -1631,15 +1599,7 @@ bool DumpTable(Context& runtime, const char* table_name, const char* file_name, 
     Object* group_object = RemapGroup(runtime, group_name);
     note(std::string("group=") + (PlausibleObject(group_object) ? ReadBoxedString(runtime, group_object) : "-") +
          " langApi=" + (get_lang_value ? "yes" : "no"));
-    trial_kibo::FileOutput out(g_files, std::string(kOutDir) + "\\" + file_name, std::ios::trunc | std::ios::binary);
-    if (!out) {
-        summary = Tr("trial.text-071", "File write failed");
-        return false;
-    }
-    out << "\xEF\xBB\xBF";
-    out << "id\tname";
-    if (has_rarity) out << "\trarity";
-    out << '\n';
+    auto rows = nlohmann::json::array();
     int written = 0;
     int named = 0;
     int mismatched = 0;
@@ -1667,20 +1627,21 @@ bool DumpTable(Context& runtime, const char* table_name, const char* file_name, 
             note("sample id=" + std::to_string(key) + " " + (sample.empty() ? "empty" : sample));
             ++samples;
         }
-        out << key << '\t' << name;
+        nlohmann::json exported{{"id", key}, {"name", name}};
         if (has_rarity) {
             int32_t rarity = 0;
             if (get_int != nullptr) {
                 void* rarity_args[]{&row_offset, &column_rarity};
                 InvokeI32(runtime, get_int, table, rarity_args, rarity);
             }
-            out << '\t' << rarity;
+            exported["rarity"] = rarity;
         }
-        out << '\n';
+        rows.push_back(std::move(exported));
         ++written;
         if (!name.empty()) ++named;
         if (written >= 20000) break;
     }
+    g_files.WriteTable(std::string(kOutDir) + "\\" + file_name, rows);
     note("written=" + std::to_string(written) + " named=" + std::to_string(named) +
          " idMismatch=" + std::to_string(mismatched));
     summary = LocalizedStatus("status.table-exported", "{0}: {1} rows, {2} named", {file_name, std::to_string(written), std::to_string(named)});
@@ -2744,7 +2705,7 @@ bool AddGene(Context& runtime, Object* list, const Gene& gene, Object* gene_temp
 
 void SpawnNote(const std::string& text) {
 
-    trial_kibo::FileOutput out(g_files, std::string(kOutDir) + "\\spawn_status.txt", std::ios::app | std::ios::binary);
+    trial_kibo::DiagnosticLog out(g_files, "spawn");
     if (out) out << text << "\n" << std::flush;
 }
 
@@ -2893,14 +2854,13 @@ void CollectSpeciesSkills(Context& runtime, int32_t config_id, std::vector<Skill
 }
 
 std::string AuditAllPetSkills(Context& runtime) {
-    const auto pet_names = LoadNameTable("pet_names.txt");
-    if (pet_names.by_id.empty()) return Tr("trial.text-102", "Skill audit skipped: pet_names.txt is missing");
+    const auto pet_names = LoadNameTable("pet_names.json");
+    if (pet_names.by_id.empty()) return Tr("trial.text-102", "Skill audit skipped: pet_names.json is missing");
     std::vector<std::pair<int32_t, std::string>> sorted(pet_names.by_id.begin(), pet_names.by_id.end());
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    trial_kibo::FileOutput out(g_files, std::string(kOutDir) + "\\pet_skills_audit.txt", std::ios::trunc | std::ios::binary);
-    if (!out) return Tr("trial.text-103", "Cannot write pet_skills_audit.txt");
-    out << "\xEF\xBB\xBF";
+    trial_kibo::DiagnosticLog out(g_files, "skills");
+    if (!out) return Tr("trial.text-103", "Skill audit logging failed");
     out << Tr("trial.text-104", "id\tname\ttotal\tslot206(signature)\tslot1\tslot2\tslot601(combined)\tslot101(duel)\tstatus\n");
     int full4 = 0;
     int missing = 0;
@@ -3171,7 +3131,7 @@ bool EnsureClonedPetInCSharpPetDic(Context& runtime, uint64_t guid, uint64_t see
 
 void SyncCSharpPetCombatAndAttrs(Context& runtime, uint64_t guid, uint32_t target_lv, const uint32_t dim_lv[6],
                                  const std::vector<SkillEntry>& skills, const std::vector<Gene>& genes,
-                                 const std::string& log_file, uint32_t star_soul_stage = 1, uint32_t star_soul_node = 1,
+                                 std::string_view log_channel, uint32_t star_soul_stage = 1, uint32_t star_soul_node = 1,
                                  uint32_t wear_skin_id = 0, const uint32_t* talent_ids = nullptr,
                                  const std::string& custom_name = {}) {
     native_trial::Access access(runtime);
@@ -3180,7 +3140,7 @@ void SyncCSharpPetCombatAndAttrs(Context& runtime, uint64_t guid, uint32_t targe
     const auto node=star_soul_node>=1&&star_soul_node<=max_node?star_soul_node:1U;
     native_trial::SyncCombat(access,guid,target_lv?target_lv:60U,dim_lv,skills,genes,stage,node,
                             wear_skin_id,talent_ids,custom_name);
-    { trial_kibo::FileOutput log(g_files,log_file,std::ios::app); log << "native-combat-attributes=ok\n"; }
+    { trial_kibo::DiagnosticLog log(g_files, log_channel); log << "native-combat-attributes=ok\n"; }
 
     // Register PetSkillFailInfo{ alwaysSuccess = true } in PetManager.m_petSkillFailDic[guid]
     // so PetManager.GetCurPetSkillEnable(guid) (RVA 0x4517E20) returns true locally without
@@ -3228,7 +3188,7 @@ void SyncCSharpPetCombatAndAttrs(Context& runtime, uint64_t guid, uint32_t targe
                 }
             }
         }
-        trial_kibo::FileOutput app(g_files, log_file, std::ios::app | std::ios::binary);
+        trial_kibo::DiagnosticLog app(g_files, log_channel);
         if (app) app << "q-skill-enable=" << (q_ok ? "y" : (info_cls == nullptr ? "no-cls" : "n")) << "\n";
     }
 }
@@ -3242,10 +3202,10 @@ bool RemoveFromPetStore(Context& runtime, const std::vector<uint64_t>& guids, bo
 
 std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job& job, uint64_t guid) {
 
-    const std::string log_path = std::string(kOutDir) + "\\equip_status.txt";
-    { trial_kibo::FileOutput reset(g_files, log_path, std::ios::trunc); }
+    constexpr std::string_view log_channel{"equip"};
+
     auto note = [&](const std::string& s) {
-        trial_kibo::FileOutput app(g_files, log_path, std::ios::app | std::ios::binary);
+        trial_kibo::DiagnosticLog app(g_files, log_channel);
         if (app) app << s << "\n" << std::flush;
     };
     if (guid == 0 || !native_trial::Local(guid)) return {Tr("trial.text-113", "Generate a trial kibo first")};
@@ -3273,8 +3233,8 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
     }
 
     // Step 1: Clone a complete real C# PetData via PetStore.GetClonePet and register into petDic.
-    const auto pet_names = LoadNameTable("pet_names.txt");
-    const auto feature_names = LoadNameTable("pet_feature.txt");
+    const auto pet_names = LoadNameTable("pet_names.json");
+    const auto feature_names = LoadNameTable("pet_feature.json");
     std::string err;
     int32_t species_id = static_cast<int32_t>((guid >> 32) & 0x00FFFFFFULL);
     if (job.species[0] != '\0') {
@@ -3291,7 +3251,7 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
     const uint32_t use_lv = job.level > 0 ? job.level : 10U;
     const uint32_t special = job.write_special != 0 ? EncodeSpecial(job.color, job.flash, job.colorful) : 0U;
     const uint32_t use_cmat = (special == 4 || special == 5) && job.star_color_id >= 1001 && job.star_color_id <= 1015 ? job.star_color_id : 0U;
-    const auto dna_names = LoadNameTable("pet_dna.txt");
+    const auto dna_names = LoadNameTable("pet_dna.json");
     std::vector<Gene> equip_genes;
     if (job.write_genes != 0) {
         std::string gerr;
@@ -3300,11 +3260,11 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
     if (!EnsureClonedPetInCSharpPetDic(runtime, guid, 0, static_cast<uint32_t>(species_id), display_name, use_lv,
                                        static_cast<uint32_t>(feature_id), job.rank, special, job.attr_value, equip_genes,
                                        note, job.favor_lv, use_cmat, job.star_soul_stage, job.star_soul_node, job.wear_skin_id)) {
-        return {Tr("trial.text-117", "Full C# PetData clone failed; formation retained. See out\\equip_status.txt")};
+        return {Tr("trial.text-117", "Full C# PetData clone failed; formation retained. See logs")};
     }
     std::vector<SkillEntry> equip_skills;
     if (species_id > 0) CollectSpeciesSkills(runtime, species_id, equip_skills);
-    SyncCSharpPetCombatAndAttrs(runtime, guid, use_lv, job.dim_lv, equip_skills, equip_genes, log_path,
+    SyncCSharpPetCombatAndAttrs(runtime, guid, use_lv, job.dim_lv, equip_skills, equip_genes, log_channel,
                                 job.star_soul_stage, job.star_soul_node, job.wear_skin_id, job.talent_ids,
                                 job.custom_name);
 
@@ -3339,7 +3299,7 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
              (exc != nullptr ? " " + ManagedText(runtime, exc) : ""));
     }
     note("EQUIP_DONE");
-    return {Tr("trial.text-120", "Equipped the trial kibo and refreshed the formation. See out\\equip_status.txt")};
+    return {Tr("trial.text-120", "Equipped the trial kibo and refreshed the formation. See logs")};
 }
 
 #include "native_world.hpp"
@@ -3351,17 +3311,17 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
     if (out_rescue_valid != nullptr) *out_rescue_valid = false;
     if (out_dismounted != nullptr) *out_dismounted = false;
 
-    const std::string log_path = std::string(kOutDir) + "\\mount_status.txt";
-    { trial_kibo::FileOutput reset(g_files, log_path, std::ios::trunc); }
+    constexpr std::string_view log_channel{"mount"};
+
     auto note = [&](const std::string& s) {
-        trial_kibo::FileOutput app(g_files, log_path, std::ios::app | std::ios::binary);
+        trial_kibo::DiagnosticLog app(g_files, log_channel);
         if (app) app << s << "\n" << std::flush;
     };
     if (guid == 0 || !native_trial::Local(guid)) return {Tr("trial.text-113", "Generate a trial kibo first")};
     note("mount-start guid=" + std::to_string(guid));
 
-    const auto pet_names = LoadNameTable("pet_names.txt");
-    const auto feature_names = LoadNameTable("pet_feature.txt");
+    const auto pet_names = LoadNameTable("pet_names.json");
+    const auto feature_names = LoadNameTable("pet_feature.json");
     std::string err;
     int32_t species_id = static_cast<int32_t>((guid >> 32) & 0x00FFFFFFULL);
     if (job.species[0] != '\0') {
@@ -3381,7 +3341,7 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
     if (!EnsureClonedPetInCSharpPetDic(runtime, guid, 0, static_cast<uint32_t>(species_id), display_name, use_lv,
                                        static_cast<uint32_t>(feature_id), job.rank, special, job.attr_value, empty_genes,
                                        note)) {
-        return {Tr("trial.text-121", "C# PetData clone failed. See out\\mount_status.txt")};
+        return {Tr("trial.text-121", "C# PetData clone failed. See logs")};
     }
 
     auto* play_cls = runtime.FindClassAnyImage("Azur.Gameplay.Core.Play", "AzurPlay");
@@ -3431,21 +3391,13 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
         }
         note("MOUNT_DONE");
         if (ok && out_dismounted != nullptr) *out_dismounted = true;
-        return {ok ? Tr("trial.text-123", "Dismounted") : Tr("trial.text-124", "Dismount failed. See out\\mount_status.txt")};
+        return {ok ? Tr("trial.text-123", "Dismounted") : Tr("trial.text-124", "Dismount failed. See logs")};
     } else {
-        // Guard 1: Verify species_id is actually a mount in out\mount_list.txt (non-mounts cause void teleport).
+        // Guard 1: Verify species_id is actually a mount in out\mount_list.json (non-mounts cause void teleport).
         bool is_valid_mount = false;
         {
-            trial_kibo::FileInput min(g_files, std::string(kOutDir) + "\\mount_list.txt");
-            std::string line;
-            bool hdr = true;
-            while (std::getline(min, line)) {
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (!line.empty() && static_cast<unsigned char>(line[0]) == 0xEF && line.size() >= 3) line = line.substr(3);
-                if (hdr) { hdr = false; continue; }
-                const auto t1 = line.find('\t');
-                if (t1 == std::string::npos) continue;
-                if (std::atoi(line.substr(0, t1).c_str()) == species_id) {
+            for (const auto& row : g_files.ReadTable(std::string(kOutDir) + "\\mount_list.json", {"id"})) {
+                if (row.at("id").get<std::int32_t>() == species_id) {
                     is_valid_mount = true;
                     break;
                 }
@@ -3503,7 +3455,7 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
 
         note("MOUNT_DONE");
         return {ok ? Tr("trial.text-127", "Mounted locally and queued appearance sync. Click again to dismount")
-                   : Tr("trial.text-128", "RideLocalMount failed. See out\\mount_status.txt")};
+                   : Tr("trial.text-128", "RideLocalMount failed. See logs")};
     }
 }
 
@@ -3526,14 +3478,14 @@ std::vector<std::string> ApplyMountFlashAppearance(Context& runtime, const Job& 
     native_trial::Access access(runtime);const auto color=job.star_color_id>=1001&&job.star_color_id<=1015?job.star_color_id:1001U;
     const bool applied=native_trial::Flash(access,shiny,star,static_cast<std::int32_t>(color));
     if(out_applied)*out_applied=applied;
-    return {Tr("trial.text-133", "Mount appearance requested. See out\\flash_status.txt")};
+    return {Tr("trial.text-133", "Mount appearance requested. See logs")};
 }
 
 // C++ owns the combat energy state; all entity calls use typed native metadata.
 std::vector<std::string> TickOrFillLocalTrialPetSp(Context& runtime, int mode, double dt_sec, bool write_log) {
     native_trial::Access access(runtime);const bool active=native_trial::Energy(access,mode,dt_sec);
     if(!write_log)return {};
-    if(!active)return {Tr("trial.text-136", "No active trial kibo. Equip it first. See out\\sp_status.txt")};
+    if(!active)return {Tr("trial.text-136", "No active trial kibo. Equip it first. See logs")};
     if(mode==2)return {Tr("trial.text-135", "Trial kibo break skill activated. Use the break icon or Q")};
     return {Tr("trial.text-138", "Local trial kibo energy filled. Press Q")};
 }
@@ -3543,17 +3495,17 @@ std::vector<std::string> RestoreOriginalFormation(Context& runtime, bool* out_co
     native_trial::Access access(runtime);
     const bool changed=native_trial::RestoreFormation(access);
     if(out_completed)*out_completed=true;
-    return {changed?Tr("trial.text-142", "Original formation restored; trial kibo retained in the cottage. See out\\restore_status.txt"):
+    return {changed?Tr("trial.text-142", "Original formation restored; trial kibo retained in the cottage. See logs"):
         Tr("trial.text-141", "No original formation has been saved")};
 }
 
 #include "native_guard.hpp"
 
 std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vector<uint64_t>& spawned_guids) {
-    g_files.Reset(OutDir()+"\\spawn_status.txt");
-    const auto pet_names = LoadNameTable("pet_names.txt");
-    const auto dna_names = LoadNameTable("pet_dna.txt");
-    const auto feature_names = LoadNameTable("pet_feature.txt");
+    SpawnNote("BEGIN");
+    const auto pet_names = LoadNameTable("pet_names.json");
+    const auto dna_names = LoadNameTable("pet_dna.json");
+    const auto feature_names = LoadNameTable("pet_feature.json");
     if (pet_names.by_name.empty()) return {Tr("trial.text-143", "Kibo name table is missing. Export the tables first")};
 
     std::string error;
@@ -3655,67 +3607,42 @@ std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vect
     catch(...){native_trial::CaptureUiPet(access,guid);throw;}
     native_trial::CaptureUiPet(access,guid);
     native_trial::SetNumber(access,native_trial::CsPet(access,guid),"boxId",box*100U+slot);
-    SyncCSharpPetCombatAndAttrs(runtime,guid,level,job.dim_lv,species_skills,genes,OutDir()+"\\spawn_status.txt",stage,node,job.wear_skin_id,job.talent_ids,display_name);
+    SyncCSharpPetCombatAndAttrs(runtime,guid,level,job.dim_lv,species_skills,genes,"spawn",stage,node,job.wear_skin_id,job.talent_ids,display_name);
     if(auto* ui=values.GetGlobal("L_UI"))if(values.Get(ui,"getPage"))if(auto* page=native_trial::First(values.CallMethod(ui,"getPage",{values.String("pagePetBox")})))
         if(values.Get(page,"jumpToPetBoxIndex"))values.CallMethod(page,"jumpToPetBoxIndex",{values.Box<std::uint32_t>(box)});
     SpawnNote("DONE");
-    return {LocalizedStatus("status.spawned", "Generated trial kibo with six attributes and {0} skills. See out\\spawn_status.txt", {std::to_string(species_skills.size())})};
+    return {LocalizedStatus("status.spawned", "Generated trial kibo with six attributes and {0} skills. See logs", {std::to_string(species_skills.size())})};
 }
 
 void MergeOwnedNamesIntoPetFile(const std::vector<Owned>& pets) {
-    const std::string pet_path = std::string(kOutDir) + "\\pet.txt";
-    const std::string names_path = std::string(kOutDir) + "\\pet_names.txt";
-    trial_kibo::FileInput in(g_files, pet_path);
-    if (!in) return;
-    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
+    const std::string pet_path = std::string(kOutDir) + "\\pet.json";
+    const std::string names_path = std::string(kOutDir) + "\\pet_names.json";
+    auto rows = g_files.ReadTable(pet_path, {"id"}, {"name"});
+    if (rows.empty()) return;
     std::unordered_map<int32_t, std::string> owned_names;
     for (const auto& pet : pets) {
         if (pet.config_id != 0 && !pet.name.empty()) owned_names.emplace(pet.config_id, pet.name);
     }
-    std::istringstream stream(content);
-    std::string line;
-    std::ostringstream out;
-    bool first = true;
-    int filled = 0;
-    int total = 0;
-    while (std::getline(stream, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (first) {
-            out << line << '\n';
-            first = false;
-            continue;
-        }
-        if (line.empty()) continue;
-        const auto tab = line.find('\t');
-        if (tab == std::string::npos) continue;
-        const int32_t id = std::atoi(line.substr(0, tab).c_str());
-        std::string name = line.substr(tab + 1);
+    for (auto& row : rows) {
+        const auto id = row.at("id").get<std::int32_t>();
+        auto name = row.at("name").get<std::string>();
         if (!UsableDisplayName(name)) {
             if (const auto it = owned_names.find(id); it != owned_names.end()) name = it->second;
         }
-        if (UsableDisplayName(name)) ++filled;
-        ++total;
-        out << id << '\t' << name << '\n';
+        row["name"] = std::move(name);
     }
-    const auto text = out.str();
-    trial_kibo::FileOutput pet_out(g_files, pet_path, std::ios::trunc | std::ios::binary);
-    if (pet_out) pet_out << text;
-    trial_kibo::FileOutput names_out(g_files, names_path, std::ios::trunc | std::ios::binary);
-    if (names_out) names_out << text;
-    (void)filled;
-    (void)total;
+    g_files.WriteTable(pet_path, rows);
+    g_files.WriteTable(names_path, rows);
 }
 
 std::vector<std::string> Dump(Context& runtime) {
 
-    { trial_kibo::FileOutput reset(g_files, std::string(kOutDir) + "\\dump_status.txt", std::ios::trunc); }
     std::vector<Owned> pets;
     std::string error;
     std::vector<std::string> lines;
     if (LoadOwned(runtime, pets, error)) {
         WriteOwned(pets);
-        lines.push_back(LocalizedStatus("status.owned-exported", "owned_pets.txt: {0} kibo {1}", {std::to_string(pets.size()), error}));
+        lines.push_back(LocalizedStatus("status.owned-exported", "owned_pets.json: {0} kibo {1}", {std::to_string(pets.size()), error}));
         error.clear();
     } else {
         lines.push_back(error);
@@ -3723,16 +3650,16 @@ std::vector<std::string> Dump(Context& runtime) {
     std::string dna;
     std::string feature;
     std::string species;
-    DumpTable(runtime, "TDPetTable", "pet.txt", false, species);
-    DumpTable(runtime, "TDPetDnaTable", "pet_dna.txt", false, dna);
-    DumpTable(runtime, "TDPetFeatureTable", "pet_feature.txt", true, feature);
+    DumpTable(runtime, "TDPetTable", "pet.json", false, species);
+    DumpTable(runtime, "TDPetDnaTable", "pet_dna.json", false, dna);
+    DumpTable(runtime, "TDPetFeatureTable", "pet_feature.json", true, feature);
     MergeOwnedNamesIntoPetFile(pets);
     WriteSpecialTable();
     lines.push_back(species);
     lines.push_back(dna);
     lines.push_back(feature);
     lines.push_back(AuditAllPetSkills(runtime));
-    lines.push_back(Tr("trial.text-152", "special.txt wrote appearance types 0-5"));
+    lines.push_back(Tr("trial.text-152", "special.json wrote appearance types 0-5"));
     lines.push_back(std::string(Tr("trial.text-153", "Directory ")) + kOutDir);
     lines.push_back(Tr("trial.text-154", "Enter species, feature and genes as name:level:position"));
     return lines;
@@ -3755,8 +3682,8 @@ std::string DiagnosticValue(native_trial::Access& access,Object* value,int depth
 }
 
 std::vector<std::string> ProbePetData(Context& runtime) {
-    const auto path=OutDir()+"\\pet_diagnostics.txt";trial_kibo::FileOutput out(g_files,path,std::ios::trunc);
-    if(!out)return {Tr("status.probe-write-failed", "Cannot write pet_diagnostics.txt")};
+    trial_kibo::DiagnosticLog out(g_files, "pet");
+    if(!out)return {Tr("status.probe-write-failed", "Kibo diagnostic logging failed")};
     std::vector<Owned> owned;std::string error;
     if(!LoadOwned(runtime,owned,error))throw std::runtime_error(error);
     native_trial::Access access(runtime);auto& values=access.values;auto* store=native_trial::PetStore(access);auto* list=native_trial::PetList(access,store);
@@ -3782,7 +3709,7 @@ std::vector<std::string> ProbePetData(Context& runtime) {
             catch(const std::exception& failure){out<<name<<" -> ERR: "<<failure.what()<<"\n";}
         }
     }
-    return {Tr("status.probe-saved", "Kibo diagnostics saved to out\\pet_diagnostics.txt")};
+    return {Tr("status.probe-saved", "Kibo diagnostics written to logs")};
 }
 
 bool ClearTrialPets(Context& runtime, Plugin& plugin, bool uninstall_guard) {
@@ -3873,7 +3800,7 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api)
         } else if (job.kind == 3) {
             const size_t n = plugin.spawned_guids.size();
             if (!ClearTrialPets(runtime, plugin, false)) {
-                SetLines(plugin, {Tr("status.clear-failed", "Trial kibo cleanup failed. See out\\clear_status.txt and out\\restore_status.txt")});
+                SetLines(plugin, {Tr("status.clear-failed", "Trial kibo cleanup failed. See logs")});
                 return Ok();
             }
             SetLines(plugin, {LocalizedStatus("status.formation-cleared", "Cleared {0} trial kibo and restored the original kibo", {std::to_string(n)})});
@@ -3971,7 +3898,7 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api)
                         if (InvokeDone(runtime, leave_fn, mm, largs, &exc)) plugin.local_mount_owned = false;
                     }
                 }
-                SetLines(plugin, {Tr("trial.text-162", "Mount has no entity (mid=0); dismounted to recover the character. See out\\mount_status.txt")});
+                SetLines(plugin, {Tr("trial.text-162", "Mount has no entity (mid=0); dismounted to recover the character. See logs")});
             }
         } else if (job.kind == 10) {
             SetLines(plugin, TickOrFillLocalTrialPetSp(runtime, 1, 0.0, true));
@@ -4160,53 +4087,26 @@ void SameLine(const CabbirdUiServiceV1* ui) {
 void EnsureCatalog(Plugin& plugin) {
     if (plugin.catalog_loaded != 0) return;
     plugin.catalog_loaded = 1;
-    plugin.pet_catalog = LoadCatalogFile("pet_names.txt", false);
-    if (plugin.pet_catalog.empty()) plugin.pet_catalog = LoadCatalogFile("pet.txt", false);
-    // Tag rideable/flying pets from out\mount_list.txt if present
+    plugin.pet_catalog = LoadCatalogFile("pet_names.json", false);
+    if (plugin.pet_catalog.empty()) plugin.pet_catalog = LoadCatalogFile("pet.json", false);
     {
         std::unordered_map<int32_t, int32_t> mount_tags;
-        trial_kibo::FileInput min(g_files, std::string(kOutDir) + "\\mount_list.txt");
-        std::string line;
-        bool hdr = true;
-        while (std::getline(min, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty() && static_cast<unsigned char>(line[0]) == 0xEF && line.size() >= 3) line = line.substr(3);
-            if (hdr) { hdr = false; continue; }
-            const auto t1 = line.find('\t');
-            if (t1 == std::string::npos) continue;
-            const int32_t id = std::atoi(line.substr(0, t1).c_str());
-            const auto t2 = line.find('\t', t1 + 1);
-            const auto t3 = t2 != std::string::npos ? line.find('\t', t2 + 1) : std::string::npos;
-            const int32_t air = t3 != std::string::npos ? std::atoi(line.substr(t3 + 1).c_str()) : 0;
+        for (const auto& row : g_files.ReadTable(std::string(kOutDir) + "\\mount_list.json", {"id", "air"})) {
+            const auto id = row.at("id").get<std::int32_t>();
+            const auto air = row.at("air").get<std::int32_t>();
             if (id > 0) mount_tags[id] = (air == 2 || air == 6) ? 2 : 1;
         }
         for (auto& entry : plugin.pet_catalog) {
             if (const auto it = mount_tags.find(entry.id); it != mount_tags.end()) entry.mount_tag = it->second;
         }
     }
-    // Load main element, battle role & official pokedex flag (show==1) from out\pet_meta.txt
-    // Removes 43 unreleased/NPC/tower/human placeholder entries so only the 215 real playable kibos appear.
     {
         struct MetaRow { int32_t elem; int32_t tag; int32_t show; };
         std::unordered_map<int32_t, MetaRow> meta;
-        trial_kibo::FileInput min(g_files, std::string(kOutDir) + "\\pet_meta.txt");
-        std::string line;
-        bool hdr = true;
-        while (std::getline(min, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty() && static_cast<unsigned char>(line[0]) == 0xEF && line.size() >= 3) line = line.substr(3);
-            if (hdr) { hdr = false; continue; }
-            const auto t1 = line.find('\t');
-            if (t1 == std::string::npos) continue;
-            const auto t2 = line.find('\t', t1 + 1);
-            if (t2 == std::string::npos) continue;
-            const auto t3 = line.find('\t', t2 + 1);
-            const int32_t id = std::atoi(line.substr(0, t1).c_str());
-            const int32_t elem = std::atoi(line.substr(t1 + 1, t2 - t1 - 1).c_str());
-            const int32_t tag = std::atoi(t3 == std::string::npos ? line.substr(t2 + 1).c_str()
-                                                                  : line.substr(t2 + 1, t3 - t2 - 1).c_str());
-            const int32_t show = t3 == std::string::npos ? 1 : std::atoi(line.substr(t3 + 1).c_str());
-            if (id > 0) meta[id] = {elem, tag, show};
+        for (const auto& row : g_files.ReadTable(std::string(kOutDir) + "\\pet_meta.json", {"id", "elem", "tag", "show"})) {
+            const auto id = row.at("id").get<std::int32_t>();
+            if (id > 0) meta[id] = {row.at("elem").get<std::int32_t>(),
+                row.at("tag").get<std::int32_t>(), row.at("show").get<std::int32_t>()};
         }
         if (!meta.empty()) {
             std::vector<CatalogEntry> filtered;
@@ -4222,52 +4122,29 @@ void EnsureCatalog(Plugin& plugin) {
             plugin.pet_catalog = std::move(filtered);
         }
     }
-    plugin.dna_catalog = LoadCatalogFile("pet_dna.txt", true);
+    plugin.dna_catalog = LoadCatalogFile("pet_dna.json", true);
     std::sort(plugin.dna_catalog.begin(), plugin.dna_catalog.end(), [](const CatalogEntry& a, const CatalogEntry& b) {
         if (a.rarity != b.rarity) return a.rarity > b.rarity;
         return a.id < b.id;
     });
-    plugin.feature_catalog = LoadCatalogFile("pet_feature.txt", false);
+    plugin.feature_catalog = LoadCatalogFile("pet_feature.json", false);
     plugin.skin_catalog.clear();
-    {
-        trial_kibo::FileInput sin(g_files, std::string(kOutDir) + "\\pet_skins.txt");
-        std::string line;
-        bool hdr = true;
-        while (std::getline(sin, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (hdr) { hdr = false; continue; }
-            const auto t1 = line.find('\t');
-            if (t1 == std::string::npos) continue;
-            const auto t2 = line.find('\t', t1 + 1);
-            if (t2 == std::string::npos) continue;
-            const auto t3 = line.find('\t', t2 + 1);
-            if (t3 == std::string::npos) continue;
-            SkinEntry se{};
-            se.id = std::atoi(line.substr(0, t1).c_str());
-            se.kibo_id = std::atoi(line.substr(t1 + 1, t2 - t1 - 1).c_str());
-            se.is_normal = std::atoi(line.substr(t2 + 1, t3 - t2 - 1).c_str());
-            se.name = line.substr(t3 + 1);
-            if (se.id > 0) plugin.skin_catalog.push_back(std::move(se));
-        }
+    for (const auto& row : g_files.ReadTable(std::string(kOutDir) + "\\pet_skins.json",
+            {"id", "kiboId", "isNormal"}, {"name"})) {
+        SkinEntry entry{};
+        entry.id = row.at("id").get<std::int32_t>();
+        entry.kibo_id = row.at("kiboId").get<std::int32_t>();
+        entry.is_normal = row.at("isNormal").get<std::int32_t>();
+        entry.name = row.at("name").get<std::string>();
+        if (entry.id > 0) plugin.skin_catalog.push_back(std::move(entry));
     }
     plugin.talent_catalog.clear();
-    {
-        trial_kibo::FileInput tin(g_files, std::string(kOutDir) + "\\home_talents.txt");
-        std::string line;
-        bool hdr = true;
-        while (std::getline(tin, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (hdr) { hdr = false; continue; }
-            const auto t1 = line.find('\t');
-            if (t1 == std::string::npos) continue;
-            const auto t2 = line.find('\t', t1 + 1);
-            if (t2 == std::string::npos) continue;
-            TalentEntry te{};
-            te.id = std::atoi(line.substr(0, t1).c_str());
-            te.lv = std::atoi(line.substr(t1 + 1, t2 - t1 - 1).c_str());
-            te.name = line.substr(t2 + 1);
-            if (te.id > 0) plugin.talent_catalog.push_back(std::move(te));
-        }
+    for (const auto& row : g_files.ReadTable(std::string(kOutDir) + "\\home_talents.json", {"id", "lv"}, {"name"})) {
+        TalentEntry entry{};
+        entry.id = row.at("id").get<std::int32_t>();
+        entry.lv = row.at("lv").get<std::int32_t>();
+        entry.name = row.at("name").get<std::string>();
+        if (entry.id > 0) plugin.talent_catalog.push_back(std::move(entry));
     }
     SyncPicker(plugin, plugin.ui_state);
 }
@@ -4306,7 +4183,7 @@ void SyncPicker(Plugin& plugin, UiState& form) {
     if (form.genes[0] != '\0' && form.selected_genes.empty()) {
         std::vector<Gene> parsed;
         std::string error;
-        if (ParseGenes(form.genes, LoadNameTable("pet_dna.txt"), parsed, error)) {
+        if (ParseGenes(form.genes, LoadNameTable("pet_dna.json"), parsed, error)) {
             for (const auto& gene : parsed) {
                 if (form.selected_genes.size() == 12) break;
                 form.selected_genes.push_back(SelectedGeneState{static_cast<int32_t>(gene.id), std::min(gene.level, 10U)});
@@ -4603,7 +4480,7 @@ void DrawPicker(Plugin& plugin) {
         if (text) {
             ui->input_text(ui->user, StringView(Tr("trial.text-181", "Custom name (blank for default)")), form.custom_name, sizeof(form.custom_name), 0);
         }
-        // Skin picker (shown when selected species has skins in pet_skins.txt)
+        // Skin picker (shown when selected species has skins in pet_skins.json)
         if (form.species_id > 0 && !plugin.skin_catalog.empty()) {
             std::vector<const SkinEntry*> matching;
             for (const auto& sk : plugin.skin_catalog) {

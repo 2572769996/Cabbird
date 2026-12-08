@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cwctype>
 #include <exception>
@@ -809,6 +810,8 @@ DWORD PreparePluginHost(
     const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
     if (stop_token.stop_requested()) return ERROR_CANCELLED;
     try {
+        RuntimeLog(context, cabbird::LogLevel::Info, "plugin.host.starting",
+            "plugin_host=initializing");
         auto plugins = std::make_shared<unitymem::PluginManager>(
             context->runtime_root, context->config.plugin_directory,
             context->memory_services,
@@ -900,6 +903,8 @@ DWORD PreparePluginHost(
                 return runtime->Dispatchers().Invoke(cabbird::ExecutionDomain::Game,
                     std::move(operation), timeout, cabbird::InvocationTimeoutPolicy::ReturnWhileRunning);
             });
+        RuntimeLog(context, cabbird::LogLevel::Info, "plugin.host.loading",
+            "plugin_host=loading");
         plugins->LoadAll();
         PublishPluginHost(context, std::move(plugins));
         const auto published = PluginHostSnapshot(context);
@@ -1446,6 +1451,23 @@ cabbird::RuntimeSessionOptions BuildSessionOptions(
     }});
     options.workers.push_back({"platform", [context](std::stop_token stop_token) {
         return RunPlatform(context, stop_token);
+    }});
+    options.workers.push_back({"plugin-cache", [context](std::stop_token stop) {
+        const auto& configured = context->config.plugin_directory;
+        const auto directory = configured.is_absolute() ? configured : context->runtime_root / configured;
+        std::condition_variable_any timer;
+        std::mutex mutex;
+        while (!stop.stop_requested()) {
+            const auto began = GetTickCount64();
+            const auto result = cabbird::ReclaimStalePluginCaches(directory / L".cache", stop, context->logger);
+            RuntimeLog(context, cabbird::LogLevel::Info, "plugin.cache.sweep",
+                "reclaimed=" + std::to_string(result.reclaimed) +
+                    " in_use=" + std::to_string(result.in_use) + " failed=" + std::to_string(result.failed) +
+                    " elapsed_ms=" + std::to_string(GetTickCount64() - began));
+            std::unique_lock lock(mutex);
+            timer.wait_for(lock, stop, std::chrono::minutes(1), [] { return false; });
+        }
+        return ERROR_SUCCESS;
     }});
     return options;
 }

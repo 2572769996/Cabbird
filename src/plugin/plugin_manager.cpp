@@ -24,7 +24,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -117,72 +116,18 @@ constexpr std::wstring_view kPluginCacheOwnerFile{L".owner.lock"};
 constexpr std::array<std::uint8_t, 8> kPngSignature{
     0x89U, 0x50U, 0x4eU, 0x47U, 0x0dU, 0x0aU, 0x1aU, 0x0aU};
 
-std::optional<DWORD> CacheDirectoryProcessId(const std::filesystem::path& directory) noexcept {
-    const std::string name = directory.filename().string();
-    if (name.empty()) return std::nullopt;
-    std::uint32_t value{};
-    const auto parsed = std::from_chars(name.data(), name.data() + name.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size() || value == 0) {
-        return std::nullopt;
-    }
-    return static_cast<DWORD>(value);
-}
-
-bool CacheDirectoryHasOwner(const std::filesystem::path& directory) noexcept {
-    const std::filesystem::path owner_file = directory / kPluginCacheOwnerFile;
-    const HANDLE owner = CreateFileW(
-        owner_file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (owner != INVALID_HANDLE_VALUE) {
-        CloseHandle(owner);
-        return false;
-    }
-    const DWORD error = GetLastError();
-    if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) return true;
-    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
-    return true;
-}
-
-void PruneStalePluginCaches(const std::filesystem::path& cache_root) noexcept {
-    std::vector<std::filesystem::path> stale;
-    std::error_code error;
-    for (std::filesystem::directory_iterator iterator(cache_root, error), end;
-         !error && iterator != end; iterator.increment(error)) {
-        const auto process_id = CacheDirectoryProcessId(iterator->path());
-        if (!process_id || !iterator->is_directory(error)) {
-            error.clear();
-            continue;
-        }
-        if (!CacheDirectoryHasOwner(iterator->path())) {
-            stale.push_back(iterator->path());
-        }
-    }
-    for (const std::filesystem::path& directory : stale) {
-        error.clear();
-        std::filesystem::remove_all(directory, error);
-    }
-}
-
 std::unique_ptr<PluginCacheOwnerLease> AcquirePluginCacheOwner(
-    const std::filesystem::path& cache_root,
     const std::filesystem::path& process_cache) {
-    PruneStalePluginCaches(cache_root);
-    std::error_code error;
-    std::filesystem::remove_all(process_cache, error);
-    error.clear();
-    std::filesystem::create_directories(process_cache, error);
-    if (error) {
-        throw std::filesystem::filesystem_error(
-            "plugin cache directory could not be created", process_cache, error);
-    }
+    // The fresh directory was reserved without deleting a previous cache.
     const std::filesystem::path owner_file = process_cache / kPluginCacheOwnerFile;
     const HANDLE owner = CreateFileW(
-        owner_file.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        owner_file.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, nullptr);
     if (owner == INVALID_HANDLE_VALUE) {
         const std::error_code owner_error(
             static_cast<int>(GetLastError()), std::system_category());
-        std::filesystem::remove_all(process_cache, error);
+        std::error_code error;
+        std::filesystem::remove(process_cache, error);
         throw std::filesystem::filesystem_error(
             "plugin cache ownership could not be acquired", owner_file, owner_error);
     }
@@ -193,6 +138,7 @@ void RemoveEmptyPluginCacheRoot(const std::filesystem::path& cache_root) noexcep
     std::error_code error;
     static_cast<void>(std::filesystem::remove(cache_root, error));
 }
+
 
 class ScopedLogThreadDomain final {
 public:
@@ -206,6 +152,17 @@ public:
 private:
     cabbird::LogThreadDomain previous_;
 };
+
+void LogPluginHostStartup(
+    const std::shared_ptr<cabbird::StructuredLogger>& logger,
+    std::string_view phase) {
+    if (logger == nullptr) return;
+    cabbird::LogDetails details;
+    details.thread_domain = cabbird::LogThreadDomain::Lifecycle;
+    details.event_id = "plugin.host.startup";
+    static_cast<void>(logger->Log(cabbird::LogLevel::Info, "plugin-manager",
+        "plugin_host=startup phase=" + std::string(phase), std::move(details)));
+}
 
 class ScopedPluginCallback final {
 public:
@@ -4545,7 +4502,7 @@ PluginManager::PluginManager(
     : root_(std::filesystem::absolute(root)),
       plugin_directory_(plugin_directory.is_absolute() ? std::move(plugin_directory)
                                                         : root_ / plugin_directory),
-      cache_directory_(plugin_directory_ / L".cache" / std::to_wstring(GetCurrentProcessId())),
+      cache_directory_(CreatePluginCacheDirectory(plugin_directory_)),
       memory_services_(cabbird::NormalizeCoreMemoryServices(std::move(memory_services))),
       callback_budgets_(callback_budgets),
       logger_(std::move(logger)),
@@ -4558,19 +4515,29 @@ PluginManager::PluginManager(
        ui_resource_worker_dispatcher_(std::move(ui_resource_worker_dispatcher)),
        ui_resource_worker_gate_(std::make_shared<UiResourceWorkerGate>()),
        lifecycle_ledger_(std::make_shared<cabbird::ResourceLedger>()),
-      platform_services_(std::make_unique<cabbird::ScopedPlatformServices>(
-          memory_services_, lifecycle_ledger_)),
-      ipc_registry_(std::make_unique<cabbird::IpcRegistry>(std::move(ipc_post))) {
+      platform_services_([this] {
+          LogPluginHostStartup(logger_, "platform-services");
+          return std::make_unique<cabbird::ScopedPlatformServices>(
+              memory_services_, lifecycle_ledger_);
+      }()),
+      ipc_registry_([this, &ipc_post] {
+          LogPluginHostStartup(logger_, "ipc-registry");
+          return std::make_unique<cabbird::IpcRegistry>(std::move(ipc_post));
+      }()) {
     if (g_manager != nullptr || g_process_quarantined) {
         throw std::logic_error("only one PluginManager may be active at a time");
     }
-    cache_owner_ = AcquirePluginCacheOwner(plugin_directory_ / L".cache", cache_directory_);
+    LogPluginHostStartup(logger_, "cache-owner");
+    cache_owner_ = AcquirePluginCacheOwner(cache_directory_);
     g_manager = this;
+    LogPluginHostStartup(logger_, "window-state");
     LoadPersistentUiWindowState();
     std::string state_error;
+    LogPluginHostStartup(logger_, "enablement");
     if (!enablement_store_.Load(&state_error)) {
         Log(CABBIRD_CORE_LOG_LEVEL_V1_ERROR, "plugin enablement load failed: " + state_error);
     }
+    LogPluginHostStartup(logger_, "constructed");
 }
 
 PluginManager::~PluginManager() {
@@ -4600,7 +4567,7 @@ PluginManager::~PluginManager() {
     } else {
         cache_owner_.reset();
         error.clear();
-        std::filesystem::remove_all(cache_directory_, error);
+        RemovePluginCacheTree(cache_directory_, error);
         RemoveEmptyPluginCacheRoot(plugin_directory_ / L".cache");
     }
     if (g_manager == this) g_manager = nullptr;
