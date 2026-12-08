@@ -2248,8 +2248,11 @@ private:
         if (!settings_draft_) return;
         const auto& values = *settings_draft_;
         cabbird::glass::SetReduceMotion(values.interface_reduced_motion);
-        cabbird::glass::SetReduceTransparency(
-            values.interface_reduced_transparency || g_window != nullptr);
+        const bool transparency_changed =
+            cabbird::glass::ReduceTransparency() != values.interface_reduced_transparency;
+        if (transparency_changed) {
+            cabbird::glass::SetReduceTransparency(values.interface_reduced_transparency);
+        }
         const bool custom_colors_changed =
             cabbird::GetCabbirdUiCustomColors() != values.interface_custom_colors;
         if (custom_colors_changed) {
@@ -2266,7 +2269,7 @@ private:
             }
             theme_changed_.notify_all();
         }
-        if (palette_changed ||
+        if (palette_changed || transparency_changed ||
             (values.interface_palette == cabbird::CabbirdUiPalette::Custom &&
                 custom_colors_changed)) {
             ApplyCabbirdUiStyle();
@@ -8680,12 +8683,6 @@ void RunPlatform(
     // collapsed when `Visible` is off.
     if (host.attached) host.visible = true;
     g_window = &host;
-    // A standalone (window-mode) host has no game frame behind the overlay
-    // swap chain: the back buffer is cleared to transparent, so glass
-    // refraction would sample transparent black and render every glass
-    // surface invisible. Force the solid fallback so the manager and plugin
-    // overlays (status bar) stay readable in window mode.
-    cabbird::glass::SetReduceTransparency(true);
 
     class_registered = RegisterClassExW(&window_class) != 0;
     const DWORD extended_style = host.attached ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW;

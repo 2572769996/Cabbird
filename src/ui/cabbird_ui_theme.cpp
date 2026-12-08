@@ -508,10 +508,12 @@ void ApplyCabbirdUiStyle() noexcept {
     // The owning window paints the surface. Layout children remain transparent,
     // matching Anomaly; an opaque ChildBg creates white cards over that surface.
     colors[ImGuiCol_ChildBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    // Ordinary popups remain readable and opaque; a local glass surface may
-    // opt out explicitly, rather than making every menu reveal the game.
-    colors[ImGuiCol_PopupBg] = ImVec4(theme.popup_background.red,
-        theme.popup_background.green, theme.popup_background.blue, 1.0f);
+    // Popups, menus and tooltips receive a glass body from the renderer, so
+    // their own fill must stay out of its way.
+    colors[ImGuiCol_PopupBg] = glass
+        ? ImVec4(theme.popup_background.red, theme.popup_background.green,
+              theme.popup_background.blue, 0.0f)
+        : ImGuiColor(theme.popup_background);
     colors[ImGuiCol_Border] = ink(0.12f);
     colors[ImGuiCol_BorderShadow] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
     colors[ImGuiCol_FrameBg] = ink(0.075f);
