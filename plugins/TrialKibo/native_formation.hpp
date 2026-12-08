@@ -17,8 +17,8 @@ inline void RefreshFormation(Access& access,bool dispatch) {
     auto* fm=World(access,"formationMgr");Call(access,fm,"RefreshMyPlayerFormationData","System.Void");
     if(dispatch)Call(access,fm,"TempDispatchSwitchToFormation","System.Void",{"System.Boolean"},{&immediate});
 }
-inline void Equip(Access& access,const Job& job,std::uint64_t guid,std::int32_t config) {
-    managed::Require(CurrentLocalPet(access,guid),"The local kibo publication was replaced by the game");
+inline void Equip(Access& access,const Job& job,std::uint64_t guid) {
+    if(const auto* reason=LocalPublicationFailure(access,guid))throw std::runtime_error(std::string("The local kibo publication is unavailable: ")+reason);
     auto* item=Target(access,LocalPetById(guid)->item);
     auto& r=access.runtime;auto& v=access.values;auto* player=MyPlayer(access);auto* formation=Formation(access);
     auto* heroes=Get(access,formation,"posData");auto* pets=Get(access,formation,"petData");
@@ -38,29 +38,39 @@ inline void Equip(Access& access,const Job& job,std::uint64_t guid,std::int32_t 
     }
     formation_refresh_pending=true;
     Assign(access,ChangeKind::List,pets,{},r.Box<std::uint64_t>(guid),slot);
-    Assign(access,ChangeKind::Member,hero,"petId",r.Box<std::uint64_t>(guid));
+    // GetWearPet prefers a nonzero trailPetId. Bind the field actually consumed
+    // by formation rebuilding, retaining its current value for Stop/Restore.
+    const auto binding=Integer(access,hero,"trailPetId")?"trailPetId":"petId";
+    Assign(access,ChangeKind::Member,hero,binding,r.Box<std::uint64_t>(guid));
     auto* hero_store=v.GetGlobal("L_HeroStore");
-    if(hero_store&&v.Get(hero_store,"getHero"))if(auto* local=First(v.CallMethod(hero_store,"getHero",{v.Box<std::uint64_t>(hero_guid)}))) {
+    Object* local{};
+    if(hero_store&&v.Get(hero_store,"getHero")) {
+        try {local=First(v.CallMethod(hero_store,"getHero",{v.Box<std::uint64_t>(hero_guid)}));}
+        catch(const std::exception& error) {LogOptionalFailure("Read hero UI mirror",error);}
+    }
+    // HeroData was already bound above. Only a Lua table needs separate aliases;
+    // the store may return the managed HeroData itself instead of a Lua mirror.
+    if(v.IsTable(local)) {
         Assign(access,ChangeKind::Table,local,"pet_id",v.Box<std::uint64_t>(guid));
         Assign(access,ChangeKind::Table,local,"petId",v.Box<std::uint64_t>(guid));
     }
     managed::Require(item!=nullptr,"The trial kibo UI data is unavailable");
     Assign(access,ChangeKind::Table,item,"hero_id",v.Box<std::uint64_t>(hero_guid));
     Assign(access,ChangeKind::Member,CsPet(access,guid),"heroId",r.Box<std::uint64_t>(hero_guid));
-    if(auto* current=FormationHero(access,player,slot))if(auto* data=Get(access,current,"createData")) {
-        Assign(access,ChangeKind::Member,data,"petGuid",r.Box<std::uint64_t>(guid));
-        Assign(access,ChangeKind::Member,data,"petConfigId",Scalar(access,Get(access,data,"petConfigId"),config));
-    }
+    // HeroCreateData is rebuilt from GetWearPet and returned to ClassManager's
+    // pool. A GC handle cannot make that transient record a safe restore target.
     Event(access,"L_HeroStore","heroSync",v.Box<std::uint64_t>(hero_guid));Event(access,"L_HeroStore","refreshHero",v.Box<std::uint64_t>(hero_guid));
-    Event(access,"L_PetStore","refreshPetCombindHero",v.Box<std::uint64_t>(guid));Event(access,"L_PetStore","refreshPet",v.Box<std::uint64_t>(guid));
+    Event(access,"L_PetStore","refreshPetCombindHero",v.Box<std::uint64_t>(guid));Event(access,"L_PetStore","refreshPet",item);
     auto* form_store=v.GetGlobal("L_FormationStore");auto* events=form_store?v.Get(form_store,"event"):nullptr;
     if(events&&v.Get(form_store,"call"))for(auto* key:v.Keys(events)) {
         if(v.Type(key)!="System.String")continue;const auto name=v.Text(key);
         if(name.find("Pet")!=name.npos||name.find("pet")!=name.npos||name.find("Refresh")!=name.npos||name.find("Update")!=name.npos)
-            v.CallMethod(form_store,"call",{v.Get(events,key)});
+            try {v.CallMethod(form_store,"call",{v.Get(events,key)});}
+            catch(const std::exception& error) {LogOptionalFailure("Formation event "+name,error);}
     }
-    RefreshFormation(access,false);
     auto* adapter=Get(access,World(access,"playerMgr"),"myPlayerUnitAdapter");
+    bool immediate=true;
+    Call(access,adapter,"RefreshFormation","System.Void",{"System.Action","System.Boolean"},{nullptr,&immediate});
     Call(access,adapter,"RecreateFormationEntity","System.Void",{"System.UInt64","System.UInt64","System.Action"},{&hero_guid,&guid,nullptr});
 }
 inline bool RestoreFormation(Access& access) {
@@ -71,7 +81,7 @@ inline bool RestoreFormation(Access& access) {
         // A different login or a server replacement owns the current model.
         // Restore retained instances, but never recreate another model's entity.
         if(hero==Target(access,row.hero)) {
-            auto pet=Integer(access,hero,"petId");auto id=row.guid;
+            auto pet=access.runtime.Value<std::uint64_t>(Call(access,hero,"GetWearPet","System.UInt64"));auto id=row.guid;
             auto* adapter=Get(access,World(access,"playerMgr"),"myPlayerUnitAdapter");
             Call(access,adapter,"RecreateFormationEntity","System.Void",{"System.UInt64","System.UInt64","System.Action"},{&id,&pet,nullptr});
             Event(access,"L_HeroStore","heroSync",access.values.Box<std::uint64_t>(id));

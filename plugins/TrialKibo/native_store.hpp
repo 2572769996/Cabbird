@@ -32,6 +32,9 @@ inline Object* NumericKey(Values& values,std::uint64_t id) {
     // Lua numeric indexes use exact numbers; large identifiers retain UInt64.
     return id<=9007199254740991ULL?values.Box<double>(static_cast<double>(id)):values.Box<std::uint64_t>(id);
 }
+inline void LogOptionalFailure(std::string_view operation,const std::exception& error) {
+    g_files.LogWarning("TrialKibo: "+std::string(operation)+": "+error.what());
+}
 inline Object* GetNumeric(Values& values,Object* table,std::uint64_t id) {
     if(!table)return nullptr;
     if(auto* value=values.Get(table,NumericKey(values,id)))return value;
@@ -53,10 +56,19 @@ inline void Notify(Access& access,Object* store,std::uint64_t guid,std::uint32_t
     auto& values=access.values;auto* events=values.Get(store,"event");auto* call=values.Get(store,"call");
     if(!events||!call)return;
     for(const auto name:{"refreshPet","refreshPetBox","refreshSinglePetBox","refreshPetDatas"}) {
+        // A zero box requests a whole-cottage refresh, not a box at index zero.
+        if(!box&&std::string_view(name)=="refreshSinglePetBox")continue;
+        try {
         auto* event=values.Get(events,name);if(!event)continue;
-        if(std::string_view(name)=="refreshPet")values.CallMethod(store,"call",{event,values.Box<std::uint64_t>(guid)});
+        if(std::string_view(name)=="refreshPet") {
+            // petState's refresh subscriber consumes a pet table, not its GUID.
+            // A removed pet has no per-pet notification; whole-box events follow.
+            auto* item=GetNumeric(values,PetList(access,store),guid);
+            if(item)values.CallMethod(store,"call",{event,item});
+        }
         else if(std::string_view(name)=="refreshSinglePetBox")values.CallMethod(store,"call",{event,values.Box<std::uint32_t>(box)});
         else values.CallMethod(store,"call",{event});
+        } catch(const std::exception& error) {LogOptionalFailure(std::string("Notify ")+name,error);}
     }
 }
 inline Object* Genes(Values& values,const std::vector<Gene>& genes) {
@@ -103,7 +115,11 @@ inline void Synchronize(Access& access,std::uint64_t guid,std::uint64_t seed_gui
     if(customize)customize(values,payload);
     if(values.Get(store,"rsp_syncPet")) {
         auto* message=values.NewTable();auto* pets=values.NewTable();SetNumeric(values,pets,1,payload);
-        values.Set(message,"pets",pets);Number(values,message,"is_init",false);values.CallMethod(store,"rsp_syncPet",{message});
+        values.Set(message,"pets",pets);Number(values,message,"is_init",false);
+        // The original sync handler can fail in a UI subscriber after updating
+        // petList. Inspect that result, or use the existing local clone below.
+        try {values.CallMethod(store,"rsp_syncPet",{message});}
+        catch(const std::exception& error) {LogOptionalFailure("Synchronize rsp_syncPet",error);}
     }
     auto* item=GetNumeric(values,list,guid);
     if(!item) {

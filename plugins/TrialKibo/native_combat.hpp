@@ -32,30 +32,43 @@ inline void CaptureUiPet(Access& access,std::uint64_t guid) {
     auto* row=LocalPetById(guid);managed::Require(row!=nullptr,"The local UI publication record is unavailable");
     if(!row->item)row->item=Retain(access,GetNumeric(access.values,Target(access,row->list),guid));
 }
-inline bool NativeOwned(Access& access,const LocalPet& row,Object* object) {
-    if(!object||object!=Target(access,row.native))return false;
-    return !DictGet(access,Target(access,row.owned),access.runtime.Box<std::uint64_t>(row.guid));
+inline const char* NativeOwnershipFailure(Access& access,const LocalPet& row,Object* object) {
+    if(!object)return "petDic no longer contains the local entry";
+    if(object!=Target(access,row.native))return "petDic points to another object";
+    if(DictGet(access,Target(access,row.owned),access.runtime.Box<std::uint64_t>(row.guid)))return "the GUID now exists in ownPetDic";
+    return nullptr;
 }
+inline bool NativeOwned(Access& access,const LocalPet& row,Object* object){return NativeOwnershipFailure(access,row,object)==nullptr;}
 inline bool Recyclable(Access& access,std::uint64_t guid) {
     const auto* row=LocalPetById(guid);if(!row||!row->item)return false;
     auto* current=DictGet(access,Target(access,row->dictionary),access.runtime.Box<std::uint64_t>(guid));
     return NativeOwned(access,*row,current)&&Same(access,GetNumeric(access.values,Target(access,row->list),guid),Target(access,row->item));
 }
 inline Object* CsPet(Access& access,std::uint64_t guid) {
-    auto* object=First(access.values.CallMethod(PetStore(access),"getCsPetData",{access.values.Box<std::uint64_t>(guid)}));
     if(Local(guid)) {
         const auto* row=LocalPetById(guid);
-        managed::Require(row&&NativeOwned(access,*row,object),"The local kibo data was replaced by the game");
+        managed::Require(row!=nullptr,"The local publication record is unavailable");
+        // Local clones are published only in petDic. The game's Lua getter is
+        // not the owner of that publication and can return another model/null.
+        auto* object=DictGet(access,Target(access,row->dictionary),access.runtime.Box<std::uint64_t>(guid));
+        if(const auto* reason=NativeOwnershipFailure(access,*row,object))throw std::runtime_error(std::string("The local kibo data is unavailable: ")+reason);
+        return object;
     }
-    return object;
+    return First(access.values.CallMethod(PetStore(access),"getCsPetData",{access.values.Box<std::uint64_t>(guid)}));
 }
-inline bool CurrentLocalPet(Access& access,std::uint64_t guid) {
-    const auto* row=LocalPetById(guid);if(!row||!Local(guid))return false;
-    auto* store=PetStore(access);auto* object=First(access.values.CallMethod(store,"getCsPetData",{access.values.Box<std::uint64_t>(guid)}));
-    if(!NativeOwned(access,*row,object))return false;
+inline const char* LocalPublicationFailure(Access& access,std::uint64_t guid) {
+    const auto* row=LocalPetById(guid);if(!row||!Local(guid))return "the GUID is not registered as local";
+    auto* store=PetStore(access);if(!Same(access,store,Target(access,row->store)))return "the active Lua pet store changed";
+    auto* object=DictGet(access,Target(access,row->dictionary),access.runtime.Box<std::uint64_t>(guid));
+    if(const auto* reason=NativeOwnershipFailure(access,*row,object))return reason;
     auto* list=PetList(access,store);
-    return Same(access,list,Target(access,row->list))&&Same(access,GetNumeric(access.values,list,guid),Target(access,row->item));
+    if(!Same(access,list,Target(access,row->list)))return "the active petList table changed";
+    auto* item=GetNumeric(access.values,list,guid);
+    if(!item)return "petList no longer contains the local entry";
+    if(!Same(access,item,Target(access,row->item)))return "the local petList entry points to another object";
+    return nullptr;
 }
+inline bool CurrentLocalPet(Access& access,std::uint64_t guid){return LocalPublicationFailure(access,guid)==nullptr;}
 inline Object* FreshMember(Access& access,Object* object,std::string_view name,Object* prototype=nullptr,bool copy_dictionary=false) {
     auto* original=Get(access,object,name);if(!prototype)prototype=original;
     managed::Require(prototype!=nullptr,"The local kibo collection type is unavailable");

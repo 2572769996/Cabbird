@@ -150,10 +150,12 @@ inline void VerifyGuard(Access& access) {
     auto& v=access.values;auto* proxy=RequestDelegate(access);GuardSlot probe;
     try{probe.proxy=Retain(access,proxy);probe.original=Retain(access,v.GetGlobal("tostring"));guard.slots.push_back(probe);}
     catch(...){FreeSlot(access,probe);throw;}
+    const char* operation="forward a request";
     try {
         auto* protected_call=v.GetGlobal("pcall");auto* token=v.String("cabbird-native-request-admission");
         auto first=v.Call(protected_call,{proxy,token});
         managed::Require(first.size()==2&&v.Boolean(first[0])&&v.Text(first[1])==v.Text(token),"The actual XLua delegate bridge is unavailable");
+        operation="preserve arguments and results";
         auto& row=guard.slots.back();Release(access,row.original);row.original=Retain(access,v.GetGlobal("select"));
         auto* self=v.NewTable();auto* integer=v.Box<std::uint64_t>(9007199254740993ULL);
         auto multiple=v.Call(protected_call,{proxy,v.Box<std::int32_t>(1),self,nullptr,integer});
@@ -162,10 +164,11 @@ inline void VerifyGuard(Access& access) {
         // The game can replace global error with a logger. Use an existing
         // native numeric operation's argument error, then compare its actual
         // protected result instead of assuming that error(token, 0) throws token.
-        auto* operation=v.Get(v.GetGlobal("math"),"abs");
-        managed::Require(v.IsFunction(operation),"The native numeric error operation is unavailable");
+        operation="read the original numeric error";
+        auto* numeric=v.Get(v.GetGlobal("math"),"abs");
+        managed::Require(v.IsFunction(numeric),"The native numeric error operation is unavailable");
         auto* invalid=v.NewTable();
-        const auto baseline=v.Call(protected_call,{operation,invalid});
+        const auto baseline=v.Call(protected_call,{numeric,invalid});
         const auto describe=[&](const std::vector<Object*>& result) {
             auto detail="count="+std::to_string(result.size());
             for(std::size_t i{};i<result.size();++i) {
@@ -177,7 +180,8 @@ inline void VerifyGuard(Access& access) {
         };
         const bool rejected=baseline.size()==2&&v.Type(baseline[0])=="System.Boolean"&&!v.Boolean(baseline[0])&&v.Type(baseline[1])=="System.String";
         if(!rejected)throw std::runtime_error("The native numeric argument error was not raised: "+describe(baseline));
-        Release(access,row.original);row.original=Retain(access,operation);
+        operation="preserve the original numeric error";
+        Release(access,row.original);row.original=Retain(access,numeric);
         const auto observed=guard.observed;
         const auto failure=v.Call(protected_call,{proxy,invalid});
         const bool shape=failure.size()==2&&v.Type(failure[0])=="System.Boolean"&&!v.Boolean(failure[0])&&v.Type(failure[1])==v.Type(baseline[1]);
@@ -187,6 +191,9 @@ inline void VerifyGuard(Access& access) {
             "The native request guard did not preserve the original error: shape="+std::to_string(shape)+
             " value="+std::to_string(same_error)+" dispatch="+std::to_string(dispatched)+
             " baseline{"+describe(baseline)+"} proxy{"+describe(failure)+"} observed="+std::to_string(guard.observed-observed));
+    } catch(const std::exception& error) {
+        FreeSlot(access,guard.slots.back());guard.slots.pop_back();
+        throw std::runtime_error(std::string("Verify request guard / ")+operation+": "+error.what());
     } catch(...) {FreeSlot(access,guard.slots.back());guard.slots.pop_back();throw;}
     FreeSlot(access,guard.slots.back());guard.slots.pop_back();guard.admitted=true;
 }
@@ -199,7 +206,8 @@ inline void ProtectStore(Access& access,std::string_view name) {
         GuardSlot row;row.key=text;
         try{row.table=Retain(access,table);row.original=Retain(access,original);row.proxy=Retain(access,RequestDelegate(access));guard.slots.push_back(row);}
         catch(...){FreeSlot(access,row);throw;}
-        v.Set(table,text,Target(access,guard.slots.back().proxy));
+        try {v.Set(table,text,Target(access,guard.slots.back().proxy));}
+        catch(const std::exception& error) {throw std::runtime_error("Protect request "+std::string(name)+"."+text+": "+error.what());}
     }
 }
 inline void EnsureGuard(Context& borrowed) {

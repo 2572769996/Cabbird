@@ -112,7 +112,9 @@ inline bool Flash(Access& a,bool shiny,bool star,std::int32_t color) {
         Detach(a,Call(a,player,"GetHeroEntity","Lens.Gameplay.Modules.BigWorld.EntityHandle"));
         if(star)Call(a,mount,"OnSetStarColor","System.Void",{"System.Int32"},{&color});
         if(shiny) {
-            bool enabled=true;Call(a,mount,"SetFlashEffectActive","System.Void",{"System.Boolean"},{&enabled});
+            bool enabled=true;
+            if(const auto* active=a.runtime.TryMethod(a.runtime.Api().v1.il2cpp_object_get_class(mount),"SetFlashEffectActive","System.Void",{"System.Boolean"}))
+                a.runtime.Invoke(active,mount,{&enabled});
             auto* target=go;Object* fallback{};
             auto* children=Call(a,go,"GetComponentsInChildren","UnityEngine.Component[]",{"System.Type"},{a.runtime.SystemType("UnityEngine.SkinnedMeshRenderer")});
             for(auto* renderer:a.runtime.Items(children)) {

@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -3210,7 +3211,7 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
     };
     if (guid == 0 || !native_trial::Local(guid)) return {Tr("trial.text-113", "Generate a trial kibo first")};
     native_trial::Access access(runtime);
-    native_trial::managed::Require(native_trial::CurrentLocalPet(access,guid),"The local kibo publication was replaced by the game");
+    if(const auto* reason=native_trial::LocalPublicationFailure(access,guid))throw std::runtime_error(std::string("The local kibo publication is unavailable: ")+reason);
     note("equip-start guid=" + std::to_string(guid));
 
     // Safety: avoid calling RefreshFormation/RecreateFormationEntity while riding a mount (can corrupt rider state).
@@ -3277,7 +3278,7 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
 
     // SyncCombat publishes refresh events above. Equip checks the current
     // publication again at its own mutation boundary after those game callbacks.
-    native_trial::Equip(access,job,guid,species_id);
+    native_trial::Equip(access,job,guid);
     note("native-equip=ok");
 
     // Step 3: Trigger C# FormationManager.RefreshMyPlayerFormationData() & TempDispatchSwitchToFormation(true)
@@ -3304,12 +3305,11 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
 
 #include "native_world.hpp"
 
-std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, uint64_t guid, bool* out_started_ride = nullptr,
+std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, uint64_t guid, bool& mount_owned, bool* out_started_ride = nullptr,
                                               float* out_rescue_pos = nullptr, float* out_rescue_rot = nullptr,
-                                              bool* out_rescue_valid = nullptr, bool* out_dismounted = nullptr) {
+                                              bool* out_rescue_valid = nullptr) {
     if (out_started_ride != nullptr) *out_started_ride = false;
     if (out_rescue_valid != nullptr) *out_rescue_valid = false;
-    if (out_dismounted != nullptr) *out_dismounted = false;
 
     constexpr std::string_view log_channel{"mount"};
 
@@ -3390,7 +3390,9 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
             note(std::string("TempDispatchLeaveMount=") + (ok ? "y" : "n") + (exc != nullptr ? " " + ManagedText(runtime, exc) : ""));
         }
         note("MOUNT_DONE");
-        if (ok && out_dismounted != nullptr) *out_dismounted = true;
+        if (ok) {
+            mount_owned = false;
+        }
         return {ok ? Tr("trial.text-123", "Dismounted") : Tr("trial.text-124", "Dismount failed. See logs")};
     } else {
         // Guard 1: Verify species_id is actually a mount in out\mount_list.json (non-mounts cause void teleport).
@@ -3444,18 +3446,19 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
         auto* null_status=checked.New(nullable_class,false);
         int32_t cfg_val=species_id;bool b_flag=true;
         auto create_type=checked.Enum("Gameplay.Modules.BigWorld.Core.Enum.EPetCreateType","None");
+        // Record ownership before the game call; a failed or partial ride must
+        // still be unwound even if the immediate pose rescue throws afterwards.
+        mount_owned=true;
         checked.Invoke(ride_fn,mount_mgr,{&cfg_val,&b_flag,nullptr,checked.Payload(null_status),&create_type,nullptr});
-        const bool ok=true;Object* exc=nullptr;
-        note(std::string("RideLocalMount=") + (ok ? "y" : "n") + (exc != nullptr ? " " + ManagedText(runtime, exc) : ""));
-        if (ok && out_started_ride != nullptr) *out_started_ride = true;
+        note("RideLocalMount=y");
+        if (out_started_ride != nullptr) *out_started_ride = true;
 
         // If prepare still placed the mount in the void, move mount only to the captured live pose.
         // Do not write rider world pos (breaks saddle parenting -> sky/fixed drops).
-        if(ok&&got_live)native_trial::Rescue(access,native_position,native_rotation);
+        if(got_live)native_trial::Rescue(access,native_position,native_rotation);
 
         note("MOUNT_DONE");
-        return {ok ? Tr("trial.text-127", "Mounted locally and queued appearance sync. Click again to dismount")
-                   : Tr("trial.text-128", "RideLocalMount failed. See logs")};
+        return {Tr("trial.text-127", "Mounted locally and queued appearance sync. Click again to dismount")};
     }
 }
 
@@ -3502,6 +3505,8 @@ std::vector<std::string> RestoreOriginalFormation(Context& runtime, bool* out_co
 #include "native_guard.hpp"
 
 std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vector<uint64_t>& spawned_guids) {
+    const char* operation = "prepare tables";
+    try {
     SpawnNote("BEGIN");
     const auto pet_names = LoadNameTable("pet_names.json");
     const auto dna_names = LoadNameTable("pet_dna.json");
@@ -3533,6 +3538,7 @@ std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vect
         return {error};
     }
 
+    operation = "read owned kibo";
     native_trial::Access access(runtime);auto& values=access.values;
     auto* ui_store=native_trial::PetStore(access);auto* list=native_trial::PetList(access,ui_store);
     Object* seed{};std::uint32_t seed_index{};
@@ -3557,6 +3563,7 @@ std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vect
     for(std::uint64_t salt{};salt<256;++salt){const auto candidate=base^salt;
         if(candidate&&!native_trial::GetNumeric(values,list,candidate)&&!DictionaryContains(runtime,own,candidate)&&!DictionaryContains(runtime,all,candidate)){guid=candidate;break;}}
     if(!guid)return {Tr("status.spawn-guid-exhausted", "No free trial GUID is available. Clear trial kibo before generating more")};
+    operation = "select cottage slot";
     auto* data=values.Get(ui_store,"data");auto* boxes=values.Get(data,"petBoxList");
     std::vector<std::uint32_t> box_ids;
     for(auto* key:values.Keys(boxes)){const auto id=values.Integer(key);if(id&&id<=20)box_ids.push_back(static_cast<std::uint32_t>(id));}
@@ -3570,7 +3577,9 @@ std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vect
     if(!box)return {Tr("status.spawn-full", "The cottage is full of owned kibo. Free a slot before generating a trial kibo")};
     // Guard admission precedes every publication. Pending/failed construction is
     // retained in the cleanup journal, so partial models are never abandoned.
+    operation = "install local request guard";
     native_trial::EnsureGuard(runtime);
+    operation = "retain local publication";
     native_trial::BeginLocalPet(access,guid,all,own,ui_store,list);
     spawned_guids.push_back(guid);native_trial::local_guids.push_back(guid);
     SpawnNote("guid="+std::to_string(guid)+" cfg="+std::to_string(species_id));
@@ -3578,12 +3587,14 @@ std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vect
     const auto stage=job.star_soul_stage>=1&&job.star_soul_stage<=6?job.star_soul_stage:1U;
     const auto node=job.star_soul_node>=1&&job.star_soul_node<=StarSoulMaxNode(stage)?job.star_soul_node:1U;
     const auto color=(special==4||special==5)&&job.star_color_id>=1001&&job.star_color_id<=1015?job.star_color_id:0U;
+    operation = "clone native kibo";
     bool cloned{};
     try {cloned=EnsureClonedPetInCSharpPetDic(runtime,guid,seed_guid,static_cast<std::uint32_t>(species_id),display_name,level,feature,rank,special,
         job.attr_value,genes,SpawnNote,favor,color,stage,node,job.wear_skin_id);}
     catch(...){native_trial::CaptureNativePet(access,guid);throw;}
     native_trial::CaptureNativePet(access,guid);
     if(!cloned)throw std::runtime_error("A complete native kibo clone is unavailable");
+    operation = "collect species skills";
     std::vector<SkillEntry> species_skills;CollectSpeciesSkills(runtime,species_id,species_skills);
     auto customize=[&](native_trial::Values& v,Object* item){
         auto* comprehension=native_trial::Comprehension(v,job.dim_lv);v.Set(item,"comprehension",comprehension);v.Set(item,"kibo_comprehension",comprehension);
@@ -3599,6 +3610,7 @@ std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vect
             if(skill.slot==1||skill.slot==2||skill.slot==206||skill.slot==601)native_trial::SetNumeric(v,slots,skill.slot,entry);}
         v.Set(item,"skills",skills);v.Set(item,"skillSlotInfo",slots);
     };
+    operation = "synchronize cottage model";
     auto* replaced=native_trial::GetNumeric(values,native_trial::GetNumeric(values,boxes,box),slot);const auto replaced_guid=values.Integer(replaced);
     if(replaced_guid&&native_trial::Recyclable(access,replaced_guid)){
         native_trial::SetNumeric(values,list,replaced_guid,nullptr);if(auto* index=values.Get(data,"petBoxIndex"))native_trial::SetNumeric(values,index,replaced_guid,nullptr);
@@ -3607,11 +3619,20 @@ std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vect
     catch(...){native_trial::CaptureUiPet(access,guid);throw;}
     native_trial::CaptureUiPet(access,guid);
     native_trial::SetNumber(access,native_trial::CsPet(access,guid),"boxId",box*100U+slot);
+    operation = "synchronize combat attributes";
     SyncCSharpPetCombatAndAttrs(runtime,guid,level,job.dim_lv,species_skills,genes,"spawn",stage,node,job.wear_skin_id,job.talent_ids,display_name);
+    operation = "refresh cottage page";
+    try {
     if(auto* ui=values.GetGlobal("L_UI"))if(values.Get(ui,"getPage"))if(auto* page=native_trial::First(values.CallMethod(ui,"getPage",{values.String("pagePetBox")})))
         if(values.Get(page,"jumpToPetBoxIndex"))values.CallMethod(page,"jumpToPetBoxIndex",{values.Box<std::uint32_t>(box)});
+    } catch(const std::exception& error) {native_trial::LogOptionalFailure("Open cottage box",error);}
     SpawnNote("DONE");
     return {LocalizedStatus("status.spawned", "Generated trial kibo with six attributes and {0} skills. See logs", {std::to_string(species_skills.size())})};
+    } catch (const std::exception& error) {
+        const auto detail = std::string("Generate trial kibo / ") + operation + ": " + error.what();
+        SpawnNote("FAIL " + detail);
+        throw std::runtime_error(detail);
+    }
 }
 
 void MergeOwnedNamesIntoPetFile(const std::vector<Owned>& pets) {
@@ -3713,6 +3734,8 @@ std::vector<std::string> ProbePetData(Context& runtime) {
 }
 
 bool ClearTrialPets(Context& runtime, Plugin& plugin, bool uninstall_guard) {
+    const char* operation = "leave local mount";
+    try {
     {native_trial::Access access(runtime);native_trial::RestoreDetached(access);}
     if (plugin.local_mount_owned) {
         auto* play = runtime.FindClassAnyImage("Azur.Gameplay.Core.Play", "AzurPlay");
@@ -3731,23 +3754,32 @@ bool ClearTrialPets(Context& runtime, Plugin& plugin, bool uninstall_guard) {
         if (!leave || !InvokeDone(runtime, leave, mount, args, &exception)) return false;
         plugin.local_mount_owned = false;
     }
+    operation = "restore formation";
     bool restored = false;
     RestoreOriginalFormation(runtime, &restored);
     if (!restored) return false;
+    operation = "remove cottage model";
     if (!RemoveFromPetStore(runtime, plugin.spawned_guids, uninstall_guard)) return false;
+    operation = "remove native kibo";
     {native_trial::Access access(runtime);native_trial::RemoveNativePets(access);}
     plugin.spawned_guids.clear();
     native_trial::local_guids.clear();
+    operation = "restore local request guard";
     if(uninstall_guard){native_trial::Access access(runtime);native_trial::RestoreGuard(access);}
     plugin.auto_mount_appearance = false;
     plugin.mount_void_rescue = false;
     if (uninstall_guard) plugin.game_state_touched = false;
     return true;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string("Clear trial kibo / ") + operation + ": " + error.what());
+    }
 }
 
-void LogRuntimeFailure(const Plugin& plugin, const char* message) noexcept {
+void LogRuntimeFailure(const Plugin& plugin, const char* message, int action_kind = 0) noexcept {
     try {
-        const auto detail = std::string("TrialKibo: ") + message;
+        auto detail = std::string("TrialKibo: ");
+        if (action_kind) detail += "Action " + std::to_string(action_kind) + ": ";
+        detail += message;
         if (plugin.core && plugin.core->log)
             plugin.core->log(plugin.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
     } catch (...) {}
@@ -3779,6 +3811,7 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
 
 CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     struct ExportAfter { ~ExportAfter() { g_files.ScheduleFlush(); } } export_after;
+    int action_kind{};
     try {
         auto& plugin = *static_cast<Plugin*>(raw);
         if (!RuntimeAvailable(api)) return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
@@ -3787,6 +3820,7 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api)
         {
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
             job = plugin.pending;
+            action_kind = job.kind;
             plugin.pending.kind = 0;
             if (job.kind == 2 || job.kind == 5 || job.kind == 6 || job.kind == 7)
                 plugin.game_state_touched = true;
@@ -3812,15 +3846,12 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api)
         } else if (job.kind == 6) {
             const uint64_t target_guid = plugin.spawned_guids.empty() ? 0 : plugin.spawned_guids.back();
             bool started_ride = false;
-            bool dismounted = false;
             bool rescue_valid = false;
             float rescue_pos[3]{};
             float rescue_rot[4]{0.f, 0.f, 0.f, 1.f};
-            SetLines(plugin, MountTrialPetLocally(runtime, job, target_guid, &started_ride, rescue_pos, rescue_rot,
-                                                  &rescue_valid, &dismounted));
+            SetLines(plugin, MountTrialPetLocally(runtime, job, target_guid, plugin.local_mount_owned, &started_ride, rescue_pos, rescue_rot,
+                                                  &rescue_valid));
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
-            if (started_ride) plugin.local_mount_owned = true;
-            else if (dismounted) plugin.local_mount_owned = false;
             if (started_ride) {
                 if (rescue_valid) {
                     plugin.mount_rescue_valid = true;
@@ -3850,9 +3881,9 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api)
             bool applied = false;
             ApplyMountFlashAppearance(runtime, job, &applied);
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
-            if (applied || --plugin.auto_mount_retries <= 0) {
+            if (applied) {
                 plugin.auto_mount_appearance = false;
-                if (applied) plugin.lines = {Tr("trial.text-160", "Mount ready with appearance synced. Click again to dismount")};
+                plugin.lines = {Tr("trial.text-160", "Mount ready with appearance synced. Click again to dismount")};
             }
         } else if (job.kind == 9) {
             bool still_void = true;
@@ -3869,12 +3900,14 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api)
                 qz = plugin.mount_rescue_rot[2];
                 qw = plugin.mount_rescue_rot[3];
             }
-            if (valid)
-                RescueMountFromVoid(runtime, px, py, pz, qx, qy, qz, qw, &still_void);
+            std::exception_ptr rescue_error;
+            try {
+                if (valid) RescueMountFromVoid(runtime, px, py, pz, qx, qy, qz, qw, &still_void);
+            } catch (...) { rescue_error = std::current_exception(); }
             bool give_up_rollback = false;
             {
                 std::lock_guard<std::recursive_mutex> lock(plugin.gate);
-                if (!still_void || --plugin.mount_void_retries <= 0) {
+                if (!still_void || plugin.mount_void_retries <= 0) {
                     plugin.mount_void_rescue = false;
                     if (!still_void) {
                         plugin.lines = {Tr("trial.text-161", "Mount position recovered. Click again to dismount")};
@@ -3900,6 +3933,7 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api)
                 }
                 SetLines(plugin, {Tr("trial.text-162", "Mount has no entity (mid=0); dismounted to recover the character. See logs")});
             }
+            if (rescue_error) std::rethrow_exception(rescue_error);
         } else if (job.kind == 10) {
             SetLines(plugin, TickOrFillLocalTrialPetSp(runtime, 1, 0.0, true));
         } else if (job.kind == 11) {
@@ -3912,7 +3946,7 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api)
         return Ok();
     } catch (const std::exception& error) {
         const auto& plugin = *static_cast<Plugin*>(raw);
-        LogRuntimeFailure(plugin, error.what());
+        LogRuntimeFailure(plugin, error.what(), action_kind);
         return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
     } catch (...) {
         return Fail(CABBIRD_STATUS_V1_FAILED);
@@ -3982,11 +4016,16 @@ void CABBIRD_CALL Update(void* raw, double dt) noexcept {
                 }
             }
             job = plugin.pending;
+            // Consume an attempt even when the runtime service cannot enter
+            // OnRuntime. Failed callbacks must not turn bounded work into a loop.
+            if (job.kind == 8 && --plugin.auto_mount_retries <= 0) plugin.auto_mount_appearance = false;
+            if (job.kind == 9 && --plugin.mount_void_retries <= 0) plugin.mount_void_rescue = false;
             plugin.busy = true;
         }
         const auto status = plugin.il2cpp->with_runtime_v2(plugin.il2cpp->user, OnRuntime, &plugin);
         if (!Succeeded(status)) SetLines(plugin, {Tr("status.operation-unavailable", "The requested operation is unavailable. See the log")});
         std::lock_guard<std::recursive_mutex> lock(plugin.gate);
+        if (!Succeeded(status)) plugin.pending.kind = 0;
         plugin.busy = false;
     } catch (...) {
         auto& plugin = *static_cast<Plugin*>(raw);

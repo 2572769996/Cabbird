@@ -174,8 +174,10 @@ inline void RestoreChanges(Access& access) {
     }
 }
 inline void Event(Access& access,std::string_view store_name,std::string_view name,Object* argument=nullptr) {
+    try {
     auto& v=access.values;auto* store=v.GetGlobal(store_name);auto* events=store?v.Get(store,"event"):nullptr;
     auto* event=events?v.Get(events,name):nullptr;
     if(event&&v.Get(store,"call")){if(argument)v.CallMethod(store,"call",{event,argument});else v.CallMethod(store,"call",{event});}
+    } catch(const std::exception& error) {LogOptionalFailure(std::string(store_name)+" event "+std::string(name),error);}
 }
 }

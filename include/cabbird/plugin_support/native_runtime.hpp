@@ -265,11 +265,16 @@ public:
         Require(method && api_.v1.il2cpp_method_get_param_count(method) == arguments.size(), "Managed invocation argument count mismatch");
         std::uint32_t implementation{};
         const auto flags = api_.v1.il2cpp_method_get_flags(method, &implementation);
+        const auto method_name = [&] {
+            return TypeName(api_.v1.il2cpp_class_get_type(api_.il2cpp_method_get_class(method))) + "." +
+                api_.v1.il2cpp_method_get_name(method);
+        };
         void* receiver = object;
         if (!(flags & 0x10U)) {
-            Require(object != nullptr, "Managed instance receiver is null");
+            if (!object) throw std::runtime_error("Managed instance receiver is null: " + method_name());
             auto* declaring = api_.il2cpp_method_get_class(method);
-            Require(declaring && Is(object, declaring), "Managed invocation receiver type mismatch");
+            if (!declaring || !Is(object, declaring))
+                throw std::runtime_error("Managed invocation receiver type mismatch: " + method_name() + " received " + TypeName(object));
             if ((flags & 0x40U) != 0) {
                 method = api_.il2cpp_object_get_virtual_method(object, method);
                 Require(method != nullptr, "Managed virtual implementation unavailable");
@@ -280,7 +285,22 @@ public:
         Object *result{}, *exception{};
         const bool succeeded = View().Invoke(method, static_cast<Object*>(receiver),
             arguments.size() ? const_cast<void**>(arguments.data()) : nullptr, &result, &exception);
-        Require(succeeded, exception ? "Managed invocation raised " + TypeName(exception) : "Managed invocation failed");
+        if (!succeeded) {
+            auto detail = "Managed invocation failed: " + method_name();
+            if (exception) {
+                Keep(exception);
+                detail += " raised " + TypeName(exception);
+                // Read Exception's message through checked metadata. Calling
+                // ToString/get_Message here could invoke failing game code again.
+                try {
+                    if (auto* field = TryField(api_.v1.il2cpp_object_get_class(exception), "_message", "System.String")) {
+                        if (auto message = View().ReadString(Read<Object*>(exception, field)); message && !message->empty())
+                            detail += ": " + *message;
+                    }
+                } catch (...) {} // Preserve the original failure if diagnostics are unavailable.
+            }
+            throw std::runtime_error(detail);
+        }
         return Keep(result);
     }
     Object* Invoke(const MethodInfo* method, Object* object = nullptr, std::initializer_list<void*> arguments = {}) {
