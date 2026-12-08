@@ -1456,6 +1456,15 @@ private:
                 PublishSettingsFailure(saved.message);
                 return;
             }
+            if (reload_language) {
+                // The injected Core reads the adjacent runtime's cabbird.ini.
+                // Mirroring its language is best-effort and must not fail the launcher settings save.
+                const std::wstring language_value = Utf8Wide(cabbird::LanguagePreferenceName(
+                    cabbird::ParseLanguagePreference(updated.language).preference));
+                static_cast<void>(WritePrivateProfileStringW(
+                    L"Platform", L"Language", language_value.c_str(),
+                    (runtime_directory_ / CABBIRD_TEXT(L"cabbird.ini")).c_str()));
+            }
             std::scoped_lock lock(state_mutex_);
             updated.update = configuration_.update;
             configuration_ = std::move(updated);
@@ -1476,10 +1485,7 @@ private:
     }
 
     [[nodiscard]] cabbird::RuntimeLaunchResult ResolveLaunchRuntime() const {
-        auto bundled = cabbird::ResolveRuntimeLaunch({runtime_directory_});
-        if (bundled.Ok()) return bundled;
-        auto installed = cabbird::ResolveRuntimeLaunch({GameDirectory() / CABBIRD_TEXT(L"Cabbird")});
-        return installed.Ok() ? installed : bundled;
+        return cabbird::ResolveRuntimeLaunch({runtime_directory_});
     }
 
     void PublishRuntimeFailure(const cabbird::RuntimeLaunchResult& selected) {
@@ -1529,22 +1535,8 @@ private:
             ? executable : std::filesystem::path{};
     }
 
-    [[nodiscard]] std::filesystem::path RuntimeSettingsRoot() const {
-        const auto game_directory = GameDirectory();
-        if (!game_directory.empty()) {
-            const auto installed = game_directory / CABBIRD_TEXT(L"Cabbird");
-            std::error_code error;
-            if (std::filesystem::is_regular_file(
-                    installed / CABBIRD_TEXT(L"Cabbird.Core.dll"), error) && !error) {
-                return installed;
-            }
-        }
-        return runtime_directory_;
-    }
-
     void RefreshHotkeyImpl() {
-        const auto root = RuntimeSettingsRoot();
-        const auto config = unitymem::AnalyzerConfig::Load(root / CABBIRD_TEXT(L"cabbird.ini"));
+        const auto config = unitymem::AnalyzerConfig::Load(runtime_directory_ / CABBIRD_TEXT(L"cabbird.ini"));
         std::scoped_lock lock(state_mutex_);
         state_.toggle_key = config.platform_toggle_key;
     }
@@ -1553,7 +1545,7 @@ private:
         const std::wstring value = std::to_wstring(key);
         return WritePrivateProfileStringW(
             L"Platform", L"ToggleKey", value.c_str(),
-            (RuntimeSettingsRoot() / CABBIRD_TEXT(L"cabbird.ini")).c_str()) != FALSE;
+            (runtime_directory_ / CABBIRD_TEXT(L"cabbird.ini")).c_str()) != FALSE;
     }
 
     bool Queue(cabbird::MessageId activity, Work work) {

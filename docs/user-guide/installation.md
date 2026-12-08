@@ -48,17 +48,13 @@ game-package\
 
 ## 2. 放到哪里
 
-启动器按下面的顺序找宿主配置根（`apps/launcher/main.cpp` 的 `RuntimeSettingsRoot()`）：
+将完整运行包解压到任意目录，保持 `CabbirdLauncher.exe` 与 `Cabbird\` 文件夹同级。
+启动器始终从旁边的 `Cabbird\` 加载 Core，并在该目录的 `cabbird.ini` 中读写宿主设置。
+切换客户端或游戏目录时，仍共用这份运行包与配置。
 
-1. `<游戏目录>\Cabbird\`，**且**该目录里存在 `Cabbird.Core.dll`；
-2. 否则用它自己所在目录。
-
-所以两种放法都成立：
-
-| 放法 | 目录形状 | 适用 |
-|---|---|---|
-| 挨着游戏放 | `<游戏目录>\Cabbird\Cabbird.Core.dll` + `CabbirdLauncher.exe` 放在游戏目录或包目录 | 想固定跟游戏绑在一起 |
-| 独立目录 | 整包放在任意目录，启动器用自己所在目录 | 想把包和游戏分开管理 |
+正常使用无需将 Cabbird 放进游戏目录，也不会自动安装到游戏目录。
+手动把完整运行包放到游戏目录仍可使用，但启动器只加载自己旁边的 `Cabbird\`；
+该目录缺少 `Cabbird.Core.dll` 时会提示不可用，需要重新完整解压运行包。
 
 `<游戏目录>` 指包含 `AzurPromilia.exe`（日服为 `AzurPromiliaJP.exe`）的那个目录，启动器对话框
 会按当前所选客户端把文件名写进提示里。

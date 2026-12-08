@@ -29,7 +29,7 @@
     "buff.no_description": "遊戲設定未提供說明",
     "result.added": "例項已登記，效果按遊戲條件執行",
     "result.pending": "例項已排隊，等待遊戲處理",
-    "result.removed": "已移除本外掛新增的 Buff",
+    "result.removed": "已移除本插件新增的 Buff",
     "result.exists": "已有同類效果，未重複新增",
     "result.rejected": "遊戲未保留該 Buff，請檢查所需技能、來源與觸發條件",
     "result.invalid": "請輸入有效的 Buff 效果 ID",

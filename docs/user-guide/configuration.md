@@ -79,8 +79,9 @@ Game=ap
 | 旧 `[Performance] ActorSnapshotTickInterval` | 已移除。Unity 的实体集合由 `EntitySnapshotTickInterval` 控制，读取旧键时记录配置诊断 |
 | `[Profiles] Game` | 目标游戏 id，本作是 **`ap`**（AzurPromilia） |
 
-启动器的 `设置 → 主窗口快捷键` 改的就是 `[Platform] ToggleKey`，写回的是
-`RuntimeSettingsRoot()` 指向的那份 `cabbird.ini`（优先 `<游戏目录>\Cabbird\cabbird.ini`）。
+启动器的 `设置 → 主窗口快捷键` 改的就是 `[Platform] ToggleKey`，写回启动器旁
+`Cabbird\cabbird.ini`，与实际加载的 Core 使用同一份配置。切换启动器语言时，也会将
+`[Platform] Language` 写入这份配置，在下次加载 Core 时生效；切换客户端或游戏目录不改变配置位置。
 `Delete` 是隐藏或恢复全部 UI 的独立快捷键；主窗口快捷键只控制主面板。
 每次启动的使用须知必须重新同意，确认前这两个快捷键都不能隐藏它；配置文件不能跳过须知。
 

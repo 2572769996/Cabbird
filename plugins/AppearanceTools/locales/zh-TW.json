@@ -29,7 +29,7 @@
     "record-file": "紀錄檔案",
     "save": "匯出紀錄",
     "load": "匯入紀錄",
-    "error.hook-coverage": "重新載入外掛程式以還原方法掛鉤",
+    "error.hook-coverage": "重新載入插件程式以還原方法掛鉤",
     "hotkeys.title": "快捷鍵",
     "hotkeys.listening": "請按下快捷鍵…",
     "hotkeys.clear": "清除",
