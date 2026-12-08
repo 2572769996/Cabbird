@@ -67,6 +67,7 @@ struct CoreContext {
     std::shared_ptr<cabbird::StructuredLogger> logger;
     std::shared_ptr<cabbird::PlatformSettingsStore> settings;
     HMODULE game_module{};
+    bool compatibility_mode{false};
     std::shared_ptr<cabbird::UnityProfileRuntime> profile_runtime;
     std::shared_ptr<cabbird::RepositoryCoordinator> repository;
     std::shared_ptr<cabbird::WebSocketServer> websocket;
@@ -862,6 +863,7 @@ DWORD PreparePluginHost(
                     domain, std::move(owner), generation, std::move(callback)));
             });
         plugins->SetTranslator(context->translator);
+        plugins->SetCompatibilityMode(context->compatibility_mode);
         const auto profile_adapter = context->profile_runtime ? context->profile_runtime->Adapter() : nullptr;
         if (profile_adapter && profile_adapter->Started()) {
             const auto evidence = context->profile_runtime->Evidence();
@@ -1202,7 +1204,9 @@ DWORD ValidateStartInfo(const CabbirdStartInfo* start_info) noexcept {
     if (start_info->bootstrap_abi_version != CABBIRD_BOOTSTRAP_ABI_VERSION) {
         return ERROR_REVISION_MISMATCH;
     }
-    if (start_info->flags != 0) return ERROR_INVALID_FLAGS;
+    if ((start_info->flags & ~CABBIRD_START_FLAG_COMPATIBILITY_MODE) != 0) {
+        return ERROR_INVALID_FLAGS;
+    }
     if (start_info->bootstrap_type > CABBIRD_BOOTSTRAP_TYPE_EXTERNAL) {
         return ERROR_INVALID_PARAMETER;
     }
@@ -1507,6 +1511,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI CabbirdStart(
         core_context->runtime_root = start_context.runtime_root;
         core_context->log_directory = start_context.log_directory;
         core_context->game_module = start_context.game_module;
+        core_context->compatibility_mode =
+            (start_info->flags & CABBIRD_START_FLAG_COMPATIBILITY_MODE) != 0;
         auto session = std::make_shared<cabbird::RuntimeSession>(
             start_context, BuildSessionOptions(core_context));
         core_context->session = session;

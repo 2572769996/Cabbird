@@ -579,6 +579,7 @@ struct MappedNode final {
     std::byte* base{};
     std::size_t image_size{};
     HANDLE section{};
+    bool virtual_alloc_backed{};
     std::shared_ptr<ExportTable> exports;
     PRUNTIME_FUNCTION exception_table{};
     DWORD exception_count{};
@@ -632,12 +633,17 @@ struct MappedNode final {
         }
         system_dependencies.clear();
         if (base != nullptr) {
-            const auto unmap = reinterpret_cast<NtUnmapViewOfSectionFn>(
-                GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtUnmapViewOfSection"));
-            if (unmap != nullptr) {
-                static_cast<void>(unmap(GetCurrentProcess(), base));
+            if (virtual_alloc_backed) {
+                static_cast<void>(VirtualFree(base, 0, MEM_RELEASE));
+                virtual_alloc_backed = false;
             } else {
-                static_cast<void>(UnmapViewOfFile(base));
+                const auto unmap = reinterpret_cast<NtUnmapViewOfSectionFn>(
+                    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtUnmapViewOfSection"));
+                if (unmap != nullptr) {
+                    static_cast<void>(unmap(GetCurrentProcess(), base));
+                } else {
+                    static_cast<void>(UnmapViewOfFile(base));
+                }
             }
             base = nullptr;
             image_size = 0;
@@ -686,6 +692,7 @@ struct MappedNode final {
 
 struct LoadGraph final {
     std::filesystem::path system_directory;
+    bool compatibility_mode{false};
     std::unordered_map<std::wstring, std::shared_ptr<MappedNode>> mapped_by_path;
     std::unordered_set<std::wstring> in_progress_paths;
     // Initialization order: dependencies precede dependents, so reverse teardown
@@ -1372,19 +1379,32 @@ struct LoadGraph final {
     auto node = std::make_shared<MappedNode>();
     node->source_path = std::filesystem::absolute(path);
 
-    PlaceholderGuard placeholders;
-    placeholders.Reserve();
-    placeholders.Reserve();
-    const std::size_t mapping_padding = RandomPages(3) * PageBytes();
-    void* allocated{};
-    HANDLE section{};
-    if (!MapImageSection(image_size, mapping_padding, allocated, section, failure)) {
-        return nullptr;
+    if (graph.compatibility_mode) {
+        void* allocated = VirtualAlloc(
+            nullptr, image_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (allocated == nullptr) {
+            failure = "plugin image allocation failed (err=" +
+                std::to_string(GetLastError()) + ")";
+            return nullptr;
+        }
+        node->base = static_cast<std::byte*>(allocated);
+        node->image_size = image_size;
+        node->virtual_alloc_backed = true;
+    } else {
+        PlaceholderGuard placeholders;
+        placeholders.Reserve();
+        placeholders.Reserve();
+        const std::size_t mapping_padding = RandomPages(3) * PageBytes();
+        void* allocated{};
+        HANDLE section{};
+        if (!MapImageSection(image_size, mapping_padding, allocated, section, failure)) {
+            return nullptr;
+        }
+        placeholders.Release();
+        node->base = static_cast<std::byte*>(allocated);
+        node->image_size = image_size;
+        node->section = section;
     }
-    placeholders.Release();
-    node->base = static_cast<std::byte*>(allocated);
-    node->image_size = image_size;
-    node->section = section;
 
     std::memcpy(node->base, file.data(), source_headers->OptionalHeader.SizeOfHeaders);
     for (WORD index = 0; index < source_headers->FileHeader.NumberOfSections; ++index) {
@@ -1495,7 +1515,7 @@ struct LoadGraph final {
         node->attached_entry = true;
     }
 
-    if (!ScrubNodeHeaders(*node, failure)) return nullptr;
+    if (!graph.compatibility_mode && !ScrubNodeHeaders(*node, failure)) return nullptr;
 
     graph.mapped_by_path.emplace(key, node);
     graph.initialized_nodes.push_back(node);
@@ -1525,7 +1545,7 @@ MappedPluginImage::MappedPluginImage(std::unique_ptr<Impl> impl) noexcept
 MappedPluginImage::~MappedPluginImage() { Unload(); }
 
 MappedPluginImage::LoadResult MappedPluginImage::Load(
-    const std::filesystem::path& entry_path) noexcept {
+    const std::filesystem::path& entry_path, const bool compatibility_mode) noexcept {
     LoadResult result;
     try {
         if (entry_path.empty()) {
@@ -1534,6 +1554,7 @@ MappedPluginImage::LoadResult MappedPluginImage::Load(
         }
         LoadGraph graph;
         graph.system_directory = SystemDirectory();
+        graph.compatibility_mode = compatibility_mode;
         if (graph.system_directory.empty()) {
             result.error = "Windows system directory is unavailable";
             return result;

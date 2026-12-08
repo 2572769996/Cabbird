@@ -4634,6 +4634,10 @@ void PluginManager::SetTranslator(
     translator_ = std::move(translator);
 }
 
+void PluginManager::SetCompatibilityMode(const bool enabled) noexcept {
+    compatibility_mode_ = enabled;
+}
+
 void PluginManager::LogImpl(
     CabbirdCoreLogLevelV1 level,
     std::string message,
@@ -5181,7 +5185,7 @@ bool PluginManager::LoadBinary(
 
     cabbird::MappedPluginImage::LoadResult mapped;
     RunPluginLoadStep([&] {
-        mapped = cabbird::MappedPluginImage::Load(binary);
+        mapped = cabbird::MappedPluginImage::Load(binary, compatibility_mode_);
     });
     if (!mapped.Ok()) {
         reject("manual map failed for " + source.string() + ": " + mapped.error);

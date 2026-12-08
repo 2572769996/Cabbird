@@ -226,6 +226,7 @@ public:
     void SetUiService(const CabbirdUiServiceV1* service);
     // Must be set before LoadAll; locale and plugin catalogs are frozen per generation.
     void SetTranslator(std::shared_ptr<const cabbird::Translator> translator) noexcept;
+    void SetCompatibilityMode(bool enabled) noexcept;
     // Render ingress publishes host-normalized state. Persistent input state is
     // deliberately independent from the frame-local UI capture arbitration.
     void PublishInputFrame(
@@ -332,6 +333,7 @@ private:
     std::filesystem::path root_;
     std::filesystem::path plugin_directory_;
     std::filesystem::path cache_directory_;
+    bool compatibility_mode_{false};
     std::unique_ptr<PluginCacheOwnerLease> cache_owner_;
     cabbird::CoreMemoryServices memory_services_;
     PluginCallbackBudgets callback_budgets_;

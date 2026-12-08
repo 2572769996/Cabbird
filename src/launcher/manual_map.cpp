@@ -2497,7 +2497,7 @@ static ManualMapResult ManualMapRuntimeCoreLegacy(
             .struct_size = CABBIRD_START_INFO_V1_SIZE,
             .bootstrap_abi_version = CABBIRD_BOOTSTRAP_ABI_VERSION,
             .bootstrap_type = CABBIRD_BOOTSTRAP_TYPE_EXTERNAL,
-            .flags = 0,
+            .flags = CABBIRD_START_FLAG_COMPATIBILITY_MODE,
             .bootstrap_module = nullptr,
             .game_module = reinterpret_cast<HMODULE>(main_module->second.base),
             .runtime_root = reinterpret_cast<const WCHAR*>(remote_root.address),
