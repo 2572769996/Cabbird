@@ -181,6 +181,7 @@ struct LauncherSnapshot final {
         cabbird::launcher::AzurPromiliaClient::MainlandChina};
     bool skip_official_launcher{true};
     bool close_after_attach{true};
+    bool compatibility_mode{false};
     bool close_pending{};
     std::filesystem::path game_directory;
     std::filesystem::path launcher_executable;
@@ -750,6 +751,7 @@ public:
           configuration_path_(cabbird::launcher::LauncherConfigurationPath(payload_root_)),
           state_{.skip_official_launcher = initial_configuration.skip_official_launcher,
               .close_after_attach = initial_configuration.close_after_attach,
+              .compatibility_mode = initial_configuration.compatibility_mode,
               .theme = initial_configuration.theme, .language = initial_configuration.language,
               .artwork = initial_configuration.artwork, .custom_colors = initial_configuration.custom_colors,
               .frame_rate_limit = initial_configuration.frame_rate_limit,
@@ -928,6 +930,7 @@ public:
             options.manual_map.core_path = selected.core_path;
             options.manual_map.runtime_root = selected.runtime_root;
             options.manual_map.log_directory = options.manual_map.runtime_root / L"logs";
+            options.manual_map.compatibility_mode = snapshot.compatibility_mode;
             const auto result =
                 cabbird::launcher::LaunchAndManualMapRuntimeCore(options, worker_.get_stop_token());
             bool should_close{};
@@ -992,6 +995,10 @@ public:
 
     void SetCloseAfterAttach(const bool enabled) {
         ChangeSettings([enabled](auto& configuration) { configuration.close_after_attach = enabled; });
+    }
+
+    void SetCompatibilityMode(const bool enabled) {
+        ChangeSettings([enabled](auto& configuration) { configuration.compatibility_mode = enabled; });
     }
 
     void SetAutoCheckUpdates(const bool enabled) {
@@ -1474,6 +1481,7 @@ private:
             configuration_ = std::move(updated);
             state_.skip_official_launcher = configuration_.skip_official_launcher;
             state_.close_after_attach = configuration_.close_after_attach;
+            state_.compatibility_mode = configuration_.compatibility_mode;
             state_.theme = configuration_.theme;
             state_.language = configuration_.language;
             state_.artwork = configuration_.artwork;
@@ -1645,6 +1653,7 @@ private:
             state_.selected_client = configuration_.selected_client;
             state_.skip_official_launcher = configuration_.skip_official_launcher;
             state_.close_after_attach = configuration_.close_after_attach;
+            state_.compatibility_mode = configuration_.compatibility_mode;
             state_.theme = configuration_.theme;
             state_.language = configuration_.language;
             state_.artwork = configuration_.artwork;
@@ -2477,6 +2486,7 @@ struct LauncherActions final {
     std::function<void()> refresh_processes;
     std::function<void(bool)> set_skip_official_launcher;
     std::function<void(bool)> set_close_after_attach;
+    std::function<void(bool)> set_compatibility_mode;
     std::function<void(bool)> set_auto_check_updates;
     std::function<void(std::string)> skip_update_version;
     std::function<void()> check_for_updates;
@@ -2501,6 +2511,7 @@ LauncherActions ActionsFor(LauncherController& controller) {
         [&controller] { controller.RefreshProcesses(); },
         [&controller](bool enabled) { controller.SetSkipOfficialLauncher(enabled); },
         [&controller](bool enabled) { controller.SetCloseAfterAttach(enabled); },
+        [&controller](bool enabled) { controller.SetCompatibilityMode(enabled); },
         [&controller](bool enabled) { controller.SetAutoCheckUpdates(enabled); },
         [&controller](std::string version) { controller.SkipUpdateVersion(std::move(version)); },
         [&controller] { controller.CheckForUpdates(); },
@@ -2757,6 +2768,15 @@ void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherS
     ImGui::BeginDisabled(snapshot.busy);
     if (cabbird::glass::Switch("##close-after-attach", &close_after_attach)) {
         actions.set_close_after_attach(close_after_attach);
+    }
+    ImGui::EndDisabled();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherSettingCompatibilityMode));
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - Scale(80.0f));
+    bool compatibility_mode = snapshot.compatibility_mode;
+    ImGui::BeginDisabled(snapshot.busy);
+    if (cabbird::glass::Switch("##compatibility-mode", &compatibility_mode)) {
+        actions.set_compatibility_mode(compatibility_mode);
     }
     ImGui::EndDisabled();
     DrawProcessOverview(actions, snapshot, translator);

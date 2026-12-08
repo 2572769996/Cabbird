@@ -462,6 +462,7 @@
     "launcher.setting.menu_toggle": "主窗口快捷键",
     "launcher.setting.skip_official_launcher": "直接启动游戏",
     "launcher.setting.close_after_attach": "注入成功后自动关闭启动器",
+    "launcher.setting.compatibility_mode": "兼容模式（不安全）",
     "launcher.setting.press_key": "请按一个键...",
     "launcher.setting.escape_hint": "按 Escape 取消",
     "launcher.action.choose_game_directory": "选择游戏目录",

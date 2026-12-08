@@ -462,6 +462,7 @@
     "launcher.setting.menu_toggle": "Main window hotkey",
     "launcher.setting.skip_official_launcher": "Launch game directly",
     "launcher.setting.close_after_attach": "Close launcher after attach",
+    "launcher.setting.compatibility_mode": "Compatibility mode (unsafe)",
     "launcher.setting.press_key": "Press a key...",
     "launcher.setting.escape_hint": "Press Escape to cancel",
     "launcher.action.choose_game_directory": "Choose game directory",
