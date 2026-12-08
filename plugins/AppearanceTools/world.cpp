@@ -305,17 +305,12 @@ ULONGLONG next_pet_catalog{};
 std::string pet_catalog_error;
 bool refresh_pending{};
 ULONGLONG next_skin_tick{}, next_refresh{};
-std::unique_ptr<ManagedRoot> hero_refresh_player;
+// Rebuild for a changed local selection, not for a replaced player-data snapshot.
+// Synchronization can replace managed records while the displayed model stays alive.
 std::unordered_map<std::uint32_t, std::uint32_t> refreshed_hero_skins;
 
 void ResetHeroRefreshes() {
     refreshed_hero_skins.clear();
-    hero_refresh_player.reset();
-}
-void HeroRefreshContext(ManagedObject* player) {
-    if (hero_refresh_player && hero_refresh_player->Get() == player) return;
-    ResetHeroRefreshes();
-    hero_refresh_player = std::make_unique<ManagedRoot>(*api, player);
 }
 
 std::uint32_t Read32(ManagedObject* object, void* field) {
@@ -486,7 +481,6 @@ bool ApplyHeroRecords(ManagedObject* player, ManagedObject* hero, std::uint32_t 
     if (changed && refresh_model)
         if (auto* hero_manager = ReadStatic(sb.hero_manager_field)) Call(sb.dispatch_refresh, hero_manager, nullptr, error);
     if (error.empty()) {
-        HeroRefreshContext(player);
         refreshed_hero_skins[config] = skin;
     }
     return error.empty();
@@ -555,7 +549,6 @@ bool ApplySavedHeroes(std::string& error) {
     auto* player = Player(error);
     if (!player || !error.empty()) return false;
     ManagedRoot player_root(*api, player);
-    HeroRefreshContext(player);
     auto* heroes = Read(player, sb.hero_store);
     if (!heroes) { error = "Hero store is not active"; return false; }
     ManagedRoot heroes_root(*api, heroes);
