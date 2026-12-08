@@ -2066,6 +2066,14 @@ private:
         next_snapshot_refresh_ = now + std::chrono::milliseconds(100);
         const auto refresh_started = measure ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};
+        // The notice only needs persisted UI settings. Polling the hidden shell's
+        // plugin, repository and Unity diagnostics can wait on backend locks in Present.
+        if (NoticeGateClosed()) {
+            RefreshSettingsState();
+            RecordPerformance(PlatformUiPerformanceStage::SettingsRefresh, refresh_started);
+            RecordPerformance(PlatformUiPerformanceStage::RefreshTotal, refresh_started);
+            return;
+        }
         auto phase_started = refresh_started;
         const auto catalog = CatalogSnapshot();
         contact_ = catalog ? catalog->contact : std::nullopt;
@@ -6220,6 +6228,7 @@ private:
 
     void AcceptNotice() {
         notice_accepted_ = true;
+        next_snapshot_refresh_ = {};
         cabbird::SetHostUiPluginDrawSuppressed(false);
         if (diagnostics_.settings_record_notice_scroll &&
             (!settings_snapshot_.ready ||
