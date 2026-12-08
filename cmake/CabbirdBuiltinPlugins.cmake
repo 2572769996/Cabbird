@@ -194,11 +194,17 @@ target_link_libraries(MapMarkers PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(MapMarkers PRIVATE /utf-8)
 
 cabbird_add_plugin(RarityScan
-    SOURCES plugins/RarityScan/plugin.cpp
+    SOURCES plugins/RarityScan/plugin.cpp plugins/RarityScan/pet_catch.cpp
     MANIFEST plugins/RarityScan/manifest.json
     PACKAGE_NAME RarityScan)
 target_link_libraries(RarityScan PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(RarityScan PRIVATE /utf-8)
+# The restored scan owns managed roots that must unwind after an SEH fault.
+get_target_property(rarity_scan_compile_options RarityScan COMPILE_OPTIONS)
+list(REMOVE_ITEM rarity_scan_compile_options /EHsc)
+set_property(TARGET RarityScan PROPERTY COMPILE_OPTIONS "${rarity_scan_compile_options}")
+target_compile_options(RarityScan PRIVATE /utf-8 /EHa)
+# The shared plugin PCH uses /EHsc and cannot share this exception model.
+set_property(TARGET RarityScan PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 
 cabbird_add_plugin(Collectibles
     SOURCES plugins/Collectibles/plugin.cpp
@@ -206,6 +212,13 @@ cabbird_add_plugin(Collectibles
     PACKAGE_NAME Collectibles)
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(KiboRelease
+    SOURCES plugins/KiboRelease/plugin.cpp
+            plugins/KiboRelease/release_assist.cpp
+            plugins/KiboRelease/release_scan.cpp
+    MANIFEST plugins/KiboRelease/manifest.json
+    PACKAGE_NAME KiboRelease)
+target_link_libraries(KiboRelease PRIVATE nlohmann_json::nlohmann_json)
 cabbird_add_plugin(BetterPose
     SOURCES plugins/BetterPose/plugin.cpp plugins/BetterPose/mmd_retarget.cpp
     MANIFEST plugins/BetterPose/manifest.json

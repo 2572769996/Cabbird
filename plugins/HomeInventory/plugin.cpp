@@ -8,8 +8,8 @@
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/config_save_queue.hpp"
 
-#include "inventory_native.hpp"
-#include "release_native.hpp"
+#include "cabbird/plugin_support/inventory_native.hpp"
+#include "cabbird/plugin_support/inventory_release.hpp"
 
 #include "release_assist.hpp"
 #include "release_scan.hpp"
@@ -133,8 +133,8 @@ struct Context final {
     CabbirdGenerationHandleV1 cleanup{};
     CabbirdGenerationHandleV1 window{};
     cabbird::plugins::native::Cache runtimeMetadata;
-    ::homeinventory::native::Export exportData, scanData;
-    ::homeinventory::native::Release nativeRelease;
+    cabbird::plugins::inventory::Export exportData, scanData;
+    cabbird::plugins::inventory::Release nativeRelease;
     cabbird::sdk::ConfigSaveQueue saves;
     std::wstring stateDirectory{};
     // The step of the export that runs now.
@@ -327,8 +327,8 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV2* api) noexc
     auto& c = *static_cast<Context*>(user);
     try {
         cabbird::plugins::native::Runtime runtime(*api, &c.runtimeMetadata);
-        ::homeinventory::native::Data data(runtime);
-        if (!c.scanData.owner) c.scanData.Begin(runtime, data);
+        cabbird::plugins::inventory::Data data(runtime);
+        if (!c.scanData.owner) c.scanData.Begin(runtime, data, true);
         if (!c.scanData.Batch(runtime, data)) return Success();
         const auto result = c.scanData.Finish(runtime, data, true).dump();
         std::vector<::homeinventory::release::Pet> pets;
@@ -974,7 +974,7 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
     try {
         c.lastAttempt = GetTickCount64();
         cabbird::plugins::native::Runtime runtime(*api, &c.runtimeMetadata);
-        ::homeinventory::native::Data data(runtime);
+        cabbird::plugins::inventory::Data data(runtime);
         const auto stepName = c.step == 0 ? "goods" : "pets";
         {
             std::scoped_lock lock(c.stateMutex);
@@ -982,7 +982,7 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
             c.report.stage = "exporting"; c.report.step = stepName;
         }
         if (c.step == 0) {
-            const auto document = ::homeinventory::native::Inventory(runtime, data);
+            const auto document = cabbird::plugins::inventory::Inventory(runtime, data);
             const auto uid = FieldOf(document, "player_uid");
             {
                 std::scoped_lock lock(c.stateMutex);
