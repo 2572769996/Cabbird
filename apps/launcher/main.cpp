@@ -155,6 +155,8 @@ struct LauncherUpdateStatus final {
     cabbird::launcher::ReleaseAsset asset;
     // The release notes the dialog shows before the user decides.
     std::string notes;
+    std::string quark_url;
+    std::string baidu_url;
     LauncherUpdateFailure failure{LauncherUpdateFailure::None};
     // The HTTP status of a failed lookup, and the diagnostic a failed install reported.
     int http_status{};
@@ -1247,6 +1249,8 @@ private:
             state_.update.remote_version = release->version;
             state_.update.page_url = release->page_url;
             state_.update.notes = release->notes;
+            state_.update.quark_url = release->quark_url;
+            state_.update.baidu_url = release->baidu_url;
             const auto* const asset = cabbird::launcher::FindRuntimeAsset(*release);
             state_.update.asset = asset != nullptr
                 ? *asset : cabbird::launcher::ReleaseAsset{};
@@ -3452,14 +3456,14 @@ void DrawUpdatePrompt(
             (std::max)(0.0f, (ImGui::GetContentRegionAvail().x - links_width) * 0.5f);
         ImGui::SetCursorPosX(links_left);
         if (LauncherChip(Text(translator, cabbird::MessageId::LauncherUpdateQuark),
-                ImVec2(quark_width, row_height), !cabbird::launcher::kReleaseQuarkUrl.empty())) {
-            const std::wstring url(cabbird::launcher::kReleaseQuarkUrl);
+                ImVec2(quark_width, row_height), !update.quark_url.empty())) {
+            const std::wstring url = Utf8Wide(update.quark_url);
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
         ImGui::SameLine(0.0f, Scale(8.0f));
         if (LauncherChip(Text(translator, cabbird::MessageId::LauncherUpdateBaidu),
-                ImVec2(baidu_width, row_height), !cabbird::launcher::kReleaseBaiduUrl.empty())) {
-            const std::wstring url(cabbird::launcher::kReleaseBaiduUrl);
+                ImVec2(baidu_width, row_height), !update.baidu_url.empty())) {
+            const std::wstring url = Utf8Wide(update.baidu_url);
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
     }
