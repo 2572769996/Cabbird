@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <string>
 
 #if defined(_MSC_VER)
@@ -369,13 +370,15 @@ void QueueImeCharacter(WPARAM wparam, ImGuiIO& io) noexcept {
     }
 }
 
-bool IsRawMouseInput(LPARAM lparam) noexcept {
+std::optional<DWORD> RawInputType(LPARAM lparam) noexcept {
     RAWINPUTHEADER header{};
     UINT size = sizeof(header);
-    return GetRawInputData(
-               reinterpret_cast<HRAWINPUT>(lparam), RID_HEADER, &header, &size,
-               sizeof(RAWINPUTHEADER)) == sizeof(header) &&
-        header.dwType == RIM_TYPEMOUSE;
+    if (GetRawInputData(
+            reinterpret_cast<HRAWINPUT>(lparam), RID_HEADER, &header, &size,
+            sizeof(RAWINPUTHEADER)) != sizeof(header)) {
+        return std::nullopt;
+    }
+    return header.dwType;
 }
 
 LRESULT ForwardToGameWindowProc(
@@ -394,10 +397,9 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
         ImGui::GetCurrentContext() != nullptr) {
         // A locked window remains visible while menus are collapsed, but it
         // never owns input. The menu gate therefore precedes all ImGui flags.
-        const bool menus_expanded =
-            !cabbird::HostUiAllHidden() && !cabbird::HostUiMenusCollapsed();
+        const bool menus_expanded = cabbird::HostUiMenusCaptureMouse();
         const ImGuiIO& io = ImGui::GetIO();
-        const bool capture_mouse = cabbird::HostUiMenusCaptureMouse();
+        const bool capture_mouse = menus_expanded;
         const bool capture_keyboard = menus_expanded && io.WantCaptureKeyboard;
         // WantTextInput is the explicit desktop/mobile text-input signal. On
         // desktop ImGui versions it is commonly false for InputText, while
@@ -405,7 +407,9 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
         const bool capture_text = menus_expanded &&
             (io.WantTextInput || io.WantCaptureKeyboard);
         const bool mouse_message = IsMouseMessage(message);
-        const bool raw_mouse = message == WM_INPUT && IsRawMouseInput(lparam);
+        const auto raw_type = message == WM_INPUT ? RawInputType(lparam) : std::nullopt;
+        const bool raw_mouse = raw_type == RIM_TYPEMOUSE;
+        const bool raw_keyboard = raw_type == RIM_TYPEKEYBOARD;
         const bool keyboard_message = IsKeyboardMessage(message);
         const bool text_message = IsTextMessage(message);
         const bool ime_message = IsImeMessage(message);
@@ -425,9 +429,9 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
         if (capture_mouse && mouse_message) {
             return TRUE;
         }
-        if (capture_mouse && raw_mouse) {
-            // DefWindowProc performs the required WM_INPUT cleanup after the
-            // backend has observed the packet. Do not leave raw input queued.
+        if ((capture_mouse && raw_mouse) || (capture_keyboard && raw_keyboard)) {
+            // DefWindowProc performs the required WM_INPUT cleanup without
+            // letting the game's procedure observe a captured packet.
             return DefWindowProcW(window, message, wparam, lparam);
         }
 
