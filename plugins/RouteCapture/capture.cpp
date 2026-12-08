@@ -2456,7 +2456,12 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
             hotkey.id = StringView(ids[i]);
             if (i == 2) hotkey.flags = CABBIRD_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED;
             const auto registered = c.input->register_hotkey(c.input->user, &hotkey, Hotkey, &c, &c.hotkeys[i]);
-            if (!Succeeded(registered)) return registered;
+            if (!Succeeded(registered)) {
+                if (registered.code != CABBIRD_STATUS_V1_CONFLICT) return registered;
+                // Shortcuts are optional; an occupied key must not block the plugin.
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string(kName) + ": hotkey '" +
+                    std::string(ids[i]) + "' conflicts with another binding; shortcut disabled");
+            }
         }
         if (c.textures) {
             for (std::size_t i = 0; i < kCardIds.size(); ++i) {

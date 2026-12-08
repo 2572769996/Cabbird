@@ -127,6 +127,7 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 点击清除或在录入时按 `Backspace` / `Delete` 清空绑定，`Esc` 取消。开关可选择按下切换或按住临时启用，
 松开后恢复当前保存设置；操作类快捷键按下执行一次。绑定保存在各插件配置目录的 `config-feature-hotkeys.json`，
 临时按住状态不写入功能设置。
+快捷键被其他插件占用时，只跳过冲突的绑定，插件仍可正常启用，其余快捷键和窗口操作不受影响。
 
 ## Special Kibo Markers
 
