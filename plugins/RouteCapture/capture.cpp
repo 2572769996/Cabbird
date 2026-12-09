@@ -51,7 +51,7 @@ constexpr bool kRoute = false;
 constexpr std::string_view kContract = "sakuya.capture.v1", kId = "sakuya.capture", kName = "Capture",
                            kConfigId = "capture-settings", kWindowId = "azur-capture";
 #endif
-constexpr std::string_view kVersion = "0.4.0";
+constexpr std::string_view kVersion = "0.4.4";
 constexpr int kSpotMode = 5;
 constexpr std::size_t kMaximumTargets = 40;
 constexpr std::size_t kNameBytes = 64;
@@ -59,9 +59,9 @@ constexpr std::size_t kMaximumSpots = 500;
 constexpr std::size_t kMaximumRouteFamilies = 64;
 constexpr double kCoordinateLimit = 1000000.0;
 constexpr auto kTickInterval = 200ms;
-constexpr auto kGotoTimeout = 9s;
-constexpr auto kPendingLimit = 6s;
 constexpr double kArriveRadius = 6.0;
+// smallWindow: the window used while capturing (UnityEngine.FullScreenMode.Windowed = 3).
+constexpr std::int32_t kSmallWidth = 800, kSmallHeight = 600, kWindowedMode = 3;
 
 // Star knot cards on the JP client (common_item type 410). Names come from the locale.
 constexpr std::array<std::uint32_t, 10> kCardIds{1000001, 1000002, 1000003, 1000004, 1000005,
@@ -105,8 +105,9 @@ Json Schema() {
         {"ballList", {{"type", "string"}, {"maxLength", 512}}},
         {"catalogPetId", IntegerSchema(0, 2147483647)},
         {"weakenBoss", ToggleSchema()}, {"hpPercent", NumberSchema(5, 60)}, {"allowUnknown", ToggleSchema()},
-        {"ball", IntegerSchema(0, 99999999)}, {"allowedBalls", IntegerSchema(0, 1023)},
-        {"tpDelay", NumberSchema(0, 15)}, {"capDelay", NumberSchema(0, 60)}, {"skipAir", ToggleSchema()},
+        {"ball", IntegerSchema(0, 99999999)}, {"allowedBalls", IntegerSchema(0, 1023)}, {"shinyPrismatic", ToggleSchema()},
+        {"tpDelay", NumberSchema(0, 15)}, {"tpLoadSeconds", NumberSchema(2, 30)}, {"tpRetries", IntegerSchema(1, 100)},
+        {"tpRetryGap", NumberSchema(0, 15)}, {"smallWindow", ToggleSchema()}, {"capDelay", NumberSchema(0, 60)}, {"skipAir", ToggleSchema()},
         {"skipBoss", ToggleSchema()}, {"pointOnce", ToggleSchema()}, {"livePoints", ToggleSchema()},
         {"killNonSpecial", ToggleSchema()}, {"killDexFull", ToggleSchema()}, {"mapUnfilled", ToggleSchema()},
         {"requireCatchable", ToggleSchema()}, {"muteToasts", ToggleSchema()}, {"killOthers", ToggleSchema()},
@@ -146,7 +147,8 @@ Json Schema() {
         "verifyCapture", "spotAttempts", "spotBatch", "groupKill", "spotStagger", "waitPoints", "targetFilter",
         "routeFilter", "addToKill", "skipSpecialTypes", "specialMask", "mapRadius", "dexRadius", "mapWait",
         "dexWait", "spotKillRadius", "spotKillHits", "ballList", "catalogPetId", "hideDamageText", "spotLandSeconds",
-        "scanGapSeconds", "scanBatch", "captureLimit", "releaseCaught", "craftQuick", "craftItem"};
+        "scanGapSeconds", "scanBatch", "captureLimit", "releaseCaught", "craftQuick", "craftItem", "tpLoadSeconds", "shinyPrismatic",
+        "tpRetries", "tpRetryGap", "smallWindow"};
     auto& required = schema["required"];
     std::erase_if(required.get_ref<Json::array_t&>(), [&](const Json& key) {
         return std::find(std::begin(added), std::end(added), key.get<std::string>()) != std::end(added);
@@ -155,7 +157,7 @@ Json Schema() {
 }
 
 bool Valid(const Settings& s) {
-    const auto toggles = {s.weakenBoss, s.allowUnknown, s.skipAir, s.skipBoss, s.pointOnce, s.livePoints,
+    const auto toggles = {s.weakenBoss, s.allowUnknown, s.shinyPrismatic, s.smallWindow, s.skipAir, s.skipBoss, s.pointOnce, s.livePoints,
                           s.killNonSpecial, s.killDexFull, s.mapUnfilled, s.requireCatchable, s.muteToasts,
                           s.killOthers, s.killSkipUnfilled, s.skipSpecial, s.killOnFull, s.resumeTimer,
                           s.routeLine, s.routeTargets, s.autoEnter, s.autoRelease, s.autoCraft,
@@ -164,7 +166,8 @@ bool Valid(const Settings& s) {
     if (!std::all_of(toggles.begin(), toggles.end(), Toggle)) return false;
     if (std::find(kModes.begin(), kModes.end(), s.mode) == kModes.end()) return false;
     if (!Range(s.radius, 5, 120) || s.waitSeconds < 1 || s.waitSeconds > 30 || !Range(s.hpPercent, 5, 60) ||
-        s.ball > 99999999 || s.allowedBalls > 1023 || !Range(s.tpDelay, 0, 15) || !Range(s.capDelay, 0, 60) ||
+        s.ball > 99999999 || s.allowedBalls > 1023 || !Range(s.tpDelay, 0, 15) || !Range(s.tpLoadSeconds, 2, 30) || !Range(s.capDelay, 0, 60) ||
+        s.tpRetries < 1 || s.tpRetries > 100 || !Range(s.tpRetryGap, 0, 15) ||
         s.killHits < 1 || s.killHits > 64 || !Range(s.killRadius, 5, 60) || s.respawnSeconds < 0 ||
         s.respawnSeconds > 7200 || s.spotSettleSeconds < 2 || s.spotSettleSeconds > 60 || s.spotRadius < 5 ||
         s.spotRadius > 500 || s.targets.size() > kMaximumTargets || s.spots.size() > kMaximumSpots ||
@@ -408,6 +411,8 @@ struct Context {
     Clock::time_point next_bind{}, next_tick{}, next_retry{}, next_points{}, next_snapshot{}, next_position{};
     Clock::time_point pending_since{}, goto_deadline{};
     bool goto_pending{}, arrived{}, kill_switch{}, hold_lost{};
+    // The screen mode taken before switching to the small capture window; restored when capture ends.
+    struct Screen { bool saved{}; std::int32_t width{}, height{}, mode{}; Clock::time_point retry{}; } screen;
     Clock::time_point round_wait_until{};  // a finished round waits here for the respawn
     azur::Vec3 goto_target{};
     int slow_ticks{};
@@ -809,18 +814,46 @@ void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r) {
     c.local.status.clear(); c.local.error.clear(); c.stop_pending = false;
 }
 
+// smallWindow: windowed 800 x 600 while capturing is on; the width, height and mode taken before go back after it.
+// The window size is a side setting: a failure is logged and retried on its own, it does not hold up capturing.
+void SyncScreen(Context& c, const azur::Managed& m, bool small, Clock::time_point now) {
+    if (small == c.screen.saved || now < c.screen.retry) return;
+    try {
+        constexpr auto kInt = "System.Int32", kMode = "UnityEngine.FullScreenMode";
+        auto* screen = m.RequireClass("UnityEngine", "Screen");
+        const auto* set = m.RequireMethod(screen, "SetResolution", {kInt, kInt, kMode}, "System.Void", true);
+        if (small) {
+            const auto width = m.Call<std::int32_t>(m.RequireMethod(screen, "get_width", {}, kInt, true), kInt);
+            const auto height = m.Call<std::int32_t>(m.RequireMethod(screen, "get_height", {}, kInt, true), kInt);
+            const auto mode = m.Call<std::int32_t>(m.RequireMethod(screen, "get_fullScreenMode", {}, kMode, true), kMode);
+            azur::Require(width > 0 && height > 0, "The window size is unavailable");
+            std::int32_t smallWidth = kSmallWidth, smallHeight = kSmallHeight, smallMode = kWindowedMode;
+            m.Call(set, nullptr, {&smallWidth, &smallHeight, &smallMode});
+            c.screen.width = width; c.screen.height = height; c.screen.mode = mode;
+            c.screen.saved = true;
+            return;
+        }
+        m.Call(set, nullptr, {&c.screen.width, &c.screen.height, &c.screen.mode});
+        c.screen.saved = false;
+    } catch (const std::exception& error) {
+        c.screen.retry = now + 5s;
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what());
+    }
+}
+
 void Goto(Context& c, const azur::Managed& m, azur::Vec3 target, Clock::time_point now) {
     azur::Require(c.collision_mask >= 0, "The capture compatibility profile is unavailable");
     if (!c.ground.Bound()) c.ground.Bind(m, c.collision_mask);
     if (c.ground.Active()) c.ground.Cancel(m, c.hold);
-    c.ground.Start(m, c.mover, c.hold, target, true, 200.f);
+    c.ground.Start(m, c.mover, c.hold, target, true, 200.f, c.s.tpLoadSeconds);
     c.goto_pending = true;
     c.arrived = false;
     c.goto_target = target;
-    c.goto_deadline = now + kGotoTimeout;
+    // Landing may take the whole load wait; the arrival check gets a few seconds more on top.
+    c.goto_deadline = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(c.s.tpLoadSeconds + 5.f));
 }
 
-void PollArrival(Context& c, const azur::Managed& m, native::Runtime& r, Clock::time_point now) {
+void PollArrival(Context& c, const azur::Managed& m, Clock::time_point now) {
     if (!c.goto_pending) return;
     try {
         const auto p = c.mover.Position(m, c.mover.Controlled(m));
@@ -828,14 +861,17 @@ void PollArrival(Context& c, const azur::Managed& m, native::Runtime& r, Clock::
         if (std::sqrt(dx * dx + dz * dz) <= kArriveRadius && std::fabs(dy) <= 80.0) {
             c.goto_pending = false;
             c.arrived = true;
+            c.local.position = p;
+            c.local.has_position = true;
             c.local.status = c.w.Text("status.arrived", "Arrived at the target point");
             return;
         }
     } catch (const azur::ManagedError&) {}
     if (now >= c.goto_deadline) {
-        DisableCapture(c);
-        StopCapture(c, m, r);
-        c.local.error = c.w.Text("status.goto_timeout", "Teleport timed out; capturing stopped");
+        // Not there in time: the route decides (teleport again or skip the stop) instead of stopping the run.
+        c.goto_pending = false;
+        c.arrived = true;
+        c.local.status = c.w.Text("status.goto_timeout", "Teleport wait timed out; checking the stop again");
     }
 }
 
@@ -864,7 +900,7 @@ void ReturnFromMining(Context& c, const azur::Managed& m) {
     c.mining_exhausted = true;
     if (c.mining_active && c.wait_position_valid && c.local.world == c.wait_world) {
         if (!c.ground.Bound()) c.ground.Bind(m, c.collision_mask);
-        c.ground.Start(m, c.mover, c.hold, c.wait_position, true, 200.f);
+        c.ground.Start(m, c.mover, c.hold, c.wait_position, true, 200.f, c.s.tpLoadSeconds);
         c.mining_returning = true;
     }
     c.mining_active = false;
@@ -904,7 +940,7 @@ void TickMining(Context& c, const azur::Managed& m, native::Runtime& r, Clock::t
     if (!result.position) { ReturnFromMining(c, m); return; }
     const auto p = *result.position;
     if (!c.ground.Bound()) c.ground.Bind(m, c.collision_mask);
-    c.ground.Start(m, c.mover, c.hold, {p.x, p.y, p.z}, true, 200.f);
+    c.ground.Start(m, c.mover, c.hold, {p.x, p.y, p.z}, true, 200.f, c.s.tpLoadSeconds);
     c.mining_active = c.mining_target = true;
     c.mine_timeout = now + 20s;
 }
@@ -1004,7 +1040,7 @@ void CaptureTick(Context& c, const azur::Managed& m, native::Runtime& r, std::in
     if (PollTask(c, m, r, now)) return;
     if (c.ground.Active()) {
         if (c.pending_since == Clock::time_point{}) c.pending_since = now;
-        else if (now - c.pending_since > kPendingLimit) {
+        else if (now - c.pending_since > std::chrono::duration<float>(c.s.tpLoadSeconds + 3.f)) {
             // A transfer that never lands would keep the player pinned.
             c.ground.Cancel(m, c.hold);
             c.pending_since = {};
@@ -1036,7 +1072,8 @@ void CaptureTick(Context& c, const azur::Managed& m, native::Runtime& r, std::in
         c.mining_returning = false;
         c.engine.Resume();
     }
-    PollArrival(c, m, r, now);
+    // Held in the air until landing: arrival only counts on the ground.
+    if (!c.ground.Active()) PollArrival(c, m, now);
     if (!c.running) return;
     if (c.goto_pending || c.ground.Active()) {
         c.local.phase = "travel";
@@ -1205,6 +1242,7 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             try { c.ground.Tick(m, c.mover, c.hold); }
             catch (const std::exception& error) { RuntimeFailure(c, error.what(), now); }
         }
+        SyncScreen(c, m, c.enabled.load() && c.s.smallWindow, now);
         c.local.world_ready = c.mover.WorldReady(m);
         if (!c.local.world_ready) {
             if (c.running) StopCapture(c, m, r);
@@ -1292,6 +1330,8 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         }
         else if (c.task_active) static_cast<void>(PollTask(c, m, r, now));
         else if (c.mining_manual) TickMining(c, m, r, now);
+        for (const auto& line : c.engine.TakeNotes())
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": " + line);
         const bool visible = NowMs() - c.drawn_at.load() < 1000;
         if (visible && now >= c.next_snapshot) {
             c.next_snapshot = now + 500ms;
@@ -1355,7 +1395,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         const bool visible = NowMs() - c.drawn_at.load() < 1000;
         if (!pending && !c.enabled.load() && !c.running && !c.task_active && !c.mining_manual && !c.s.autoEnter &&
             !c.cancel_task.load() && c.record_requests.load() == 0 &&
-            !c.ground.Active() && !c.stop_pending && !c.engine.Owned() && !visible) return;
+            !c.ground.Active() && !c.stop_pending && !c.engine.Owned() && !c.screen.saved && !visible) return;
         c.hold.KeepSampled();
         if (!c.hold.Maintain()) c.hold_lost = true;
         const auto status = c.il2cpp->with_runtime_v2(c.il2cpp->user, Work, &c);
@@ -1376,6 +1416,8 @@ CabbirdStatusV1 CABBIRD_CALL CleanupWork(void* raw, const CabbirdIl2CppApiV2* ap
         const azur::Runtime runtime(api->v1);
         const azur::Managed m(runtime);
         StopCapture(c, m, r);
+        c.screen.retry = {};
+        SyncScreen(c, m, false, Clock::now());
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -1566,6 +1608,15 @@ void DrawOverview(Context& c, const Json& snap) {
         else Text(c, c.w.Format("catalog.unknown", "No catalog count for Kibo {0}", {std::to_string(c.shown.catalog_id)}));
     }
     if (!Str(snap, "capError").empty()) Wrapped(c, "! " + Str(snap, "capError"));
+    if (snap.contains("killNames") && snap["killNames"].is_object() && !snap["killNames"].empty()) {
+        // Kills per kibo since the last counter reset, most first.
+        std::vector<std::pair<int, std::string>> kills;
+        for (const auto& [name, count] : snap["killNames"].items()) kills.emplace_back(count.get<int>(), name);
+        std::stable_sort(kills.begin(), kills.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string text;
+        for (const auto& [count, name] : kills) text += (text.empty() ? "" : "  ") + name + " x" + std::to_string(count);
+        Wrapped(c, c.w.Format("overview.kill_names", "Kills by kibo: {0}", {text}));
+    }
     Text(c, c.w.Format("overview.points", "Map {0}: {1} spawn points, {2} loaded kibo",
                        {std::to_string(c.shown.world), std::to_string(static_cast<int>(Num(snap, "staticPoints"))),
                         std::to_string(static_cast<int>(Num(snap, "livePoints")))}));
@@ -1970,6 +2021,10 @@ void DrawSettings(Context& c, const Json& snap) {
     auto& timeout = s.mode == 1 ? s.mapWait : s.mode == 2 ? s.dexWait : s.waitSeconds;
     Slider(c, c.w.Text("set.radius", "Search radius (m)"), radius, 5, 120);
     Slider(c, c.w.Text("set.tp_delay", "Wait after teleport (s)"), s.tpDelay, 0, 15);
+    Slider(c, c.w.Text("set.tp_load_seconds", "Longest wait for the target area to load (s)"), s.tpLoadSeconds, 2, 30);
+    SliderInt(c, c.w.Text("set.tp_retries", "Teleports per route stop until arrived"), s.tpRetries, 1, 100);
+    Slider(c, c.w.Text("set.tp_retry_gap", "Wait before teleporting again (s)"), s.tpRetryGap, 0, 15);
+    Check(c, c.w.Text("set.small_window", "Windowed 800 x 600 while capturing"), s.smallWindow);
     Slider(c, c.w.Text("set.cap_delay", "Delay between captures (s)"), s.capDelay, 0, 60);
     SliderInt(c, c.w.Text("set.wait_seconds", "Protocol reply timeout (s)"), timeout, 1, 30);
     Check(c, c.w.Text("set.skip_air", "Skip airborne kibo (height difference over 12 m)"), s.skipAir);
@@ -2015,6 +2070,10 @@ void DrawSettings(Context& c, const Json& snap) {
         Check(c, CardName(c, kCardIds[i]) + "##allow" + std::to_string(i), on);
         s.allowedBalls = on ? (s.allowedBalls | (1u << i)) : (s.allowedBalls & ~(1u << i));
     }
+    Check(c, c.w.Text("set.shiny_prismatic",
+                      "Use the prismatic card first on plain shiny kibo (experimental: untested, the developer never "
+                      "meets shinies; no responsibility for any loss)"),
+          s.shinyPrismatic);
     c.ui->separator(c.ui->user);
 
     Text(c, c.w.Text("group.filter", "Capture filters"));

@@ -30,13 +30,13 @@ bool GroundValid(Vec3 p, Vec3 origin, float max_horizontal_squared = 400.f) {
     const float x = p.x - origin.x, z = p.z - origin.z;
     return Finite(p) && p.y > -500 && p.y < 2000 && x * x + z * z < max_horizontal_squared;
 }
-Vec3 Landing(Vec3 target, Vec3 sampled, bool known_height, bool immediate) {
+Vec3 Landing(Vec3 target, Vec3 sampled, bool known_height) {
     if (known_height) {
         target.y = (std::fabs(sampled.y - target.y) > 3.f || sampled.y < target.y - .5f) ? target.y + .55f
                                                                                        : sampled.y + .35f;
         return target;
     }
-    sampled.y += immediate ? .45f : .55f;
+    sampled.y += .55f;
     return sampled;
 }
 }  // namespace
@@ -195,6 +195,16 @@ void GroundTeleporter::Bind(const Managed& m, std::int32_t collision_mask) {
     align_ = m.RequireMethod(nav, "AlignCollisionPosition", {kVector3, kInt}, kVector3, true);
     nearest_nav_ = m.RequireMethod(scene, "FindNearestNavGroundPoint", {kVector3, "UnityEngine.Vector3&", kFloat, kFloat}, kBool, true);
     height_ = m.RequireMethod(scene, "GetPositionHeightIgnoreWaterDepth", {kVector3}, kFloat, true);
+    constexpr auto WS = "Lens.Gameplay.Managers.WorldScene";
+    constexpr auto kStreamState = "Lens.Gameplay.Managers.WorldScene.ColliderStreamingState";
+    auto* streaming = m.RequireClass(WS, "ColliderStreaming");
+    scene_instance_ = m.RequireMethod(scene, "get__instance", {}, "Lens.Gameplay.Managers.WorldScene.WorldSceneManager", true);
+    collider_streaming_ = m.RequireField(scene, "_colliderStreaming", "Lens.Gameplay.Managers.WorldScene.ColliderStreaming");
+    tracing_ = m.RequireField(streaming, "m_tracingPosition", kVector3);
+    stream_loaded_ = m.RequireMethod(streaming, "IsStreamAllLoaded", {}, kStreamState);
+    m.Api().il2cpp_field_static_get_value(
+        m.RequireField(m.RequireClass(WS, "ColliderStreamingState"), "PosBlockNotLoaded", kStreamState, true),
+        &block_not_loaded_);
     collision_mask_ = collision_mask;
     bound_ = true;
 }
@@ -249,6 +259,20 @@ void GroundTeleporter::RestoreChecks(const Managed& m, PositionHold& hold) {
     transfer_.component_root = nullptr;
     transfer_.component = nullptr;
     transfer_.checks_owned = false;
+}
+
+bool GroundTeleporter::CollidersLoaded(const Managed& m, Vec3 at) const {
+    // Scenes without collider streaming have nothing to wait for.
+    auto* scene = m.Call(scene_instance_);
+    auto* streaming = scene ? m.Read<Object*>(scene, collider_streaming_) : nullptr;
+    if (!streaming) return true;
+    // The tracing position is the player's position as of the streaming's last update; before it
+    // reaches the target the state still describes the departure block.
+    const auto tracing = m.Read<Vec3>(streaming, tracing_);
+    const float x = tracing.x - at.x, z = tracing.z - at.z;
+    if (x * x + z * z > 4.f) return false;
+    return m.Call<std::int32_t>(stream_loaded_, "Lens.Gameplay.Managers.WorldScene.ColliderStreamingState", streaming) !=
+           block_not_loaded_;
 }
 
 bool GroundTeleporter::HeightHint(const Managed& m, float x, float z, float& output) const {
@@ -341,7 +365,7 @@ bool GroundTeleporter::Sample(const Managed& m, Vec3 target, bool known_height, 
 }
 
 void GroundTeleporter::Start(const Managed& m, const Mover& mover, PositionHold& hold, Vec3 target, bool has_height,
-                             float search_height) {
+                             float search_height, float load_seconds) {
     Require(bound_, "Ground teleport metadata is not bound");
     Require(!transfer_.active, "A ground teleport is already pending");
     if (transfer_.checks_owned) RestoreChecks(m, hold);
@@ -353,12 +377,9 @@ void GroundTeleporter::Start(const Managed& m, const Mover& mover, PositionHold&
     if (!std::isfinite(target.y) || std::fabs(target.y) > 5000) has_height = false;
     if (!has_height) target.y = mover.Position(m, player).y;
     const float search = std::isfinite(search_height) && search_height > 1 && search_height < 2000 ? search_height : 200.f;
+    // No immediate landing: a navmesh hit at an unvisited block is found before its colliders stream in,
+    // and a player placed there falls and is moved by the game. Tick() lands once the block is loaded.
     Vec3 sampled = target;
-    if (Sample(m, target, has_height, search, true, sampled)) {
-        mover.Place(m, player, Landing(target, sampled, has_height, true));
-        landed_ = true;
-        return;
-    }
     AcquireChecks(m, mover, hold);
     try {
         float hold_y{};
@@ -375,6 +396,8 @@ void GroundTeleporter::Start(const Managed& m, const Mover& mover, PositionHold&
         transfer_.has_height = has_height;
         transfer_.search_height = search;
         transfer_.started = GetTickCount64();
+        const float wait = std::isfinite(load_seconds) ? std::clamp(load_seconds, 0.f, 60.f) : 0.f;
+        transfer_.deadline = transfer_.started + static_cast<std::uint64_t>(wait * 1000.f);
         transfer_.frame = 0;
         transfer_.active = true;
         mover.Place(m, player, transfer_.hold);
@@ -396,7 +419,11 @@ void GroundTeleporter::Tick(const Managed& m, const Mover& mover, PositionHold& 
         if (!transfer_.active) return;
         const auto player = mover.Controlled(m);
         Vec3 sampled = transfer_.target;
-        if (GetTickCount64() - transfer_.started > 3500) {
+        const auto now = GetTickCount64();
+        const bool loaded = CollidersLoaded(m, transfer_.hold);
+        // Once loaded, ground that the samples still cannot find (water, open air) keeps Kibo's 3.5 s window.
+        if (loaded) transfer_.deadline = std::min(transfer_.deadline, now + 3500);
+        if (now >= transfer_.deadline) {
             Vec3 probe = transfer_.target;
             if (!transfer_.has_height) probe.y = transfer_.hold.y;  // Kibo 0x70A30 probes from the hold height.
             if (Sample(m, probe, transfer_.has_height, transfer_.search_height, false, sampled)) {
@@ -409,9 +436,9 @@ void GroundTeleporter::Tick(const Managed& m, const Mover& mover, PositionHold& 
             return;
         }
         ++transfer_.frame;
-        if (transfer_.frame % 3 == 0 &&
+        if (loaded && transfer_.frame % 3 == 0 &&
             Sample(m, transfer_.target, transfer_.has_height, transfer_.search_height, true, sampled)) {
-            mover.Place(m, player, Landing(transfer_.target, sampled, transfer_.has_height, false));
+            mover.Place(m, player, Landing(transfer_.target, sampled, transfer_.has_height));
             landed_ = true;
             RestoreChecks(m, hold);
             return;

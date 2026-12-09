@@ -40,6 +40,12 @@ cabbird_add_plugin(HomeAutomation
     PACKAGE_NAME HomeAutomation)
 target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomation PRIVATE /utf-8)
+cabbird_add_plugin(DormOutfit
+    SOURCES plugins/DormOutfit/plugin.cpp
+    MANIFEST plugins/DormOutfit/manifest.json
+    PACKAGE_NAME DormOutfit)
+target_link_libraries(DormOutfit PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(DormOutfit PRIVATE /utf-8)
 cabbird_add_plugin(WorldTools
     SOURCES plugins/WorldTools/plugin.cpp
     MANIFEST plugins/WorldTools/manifest.json
