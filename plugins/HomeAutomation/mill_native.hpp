@@ -7,6 +7,7 @@
 // to its quality, and a crop makes the product of the same quality. An order is
 // ReqCook(building, recipe, units, {crop}, {per unit}); finished output is ReqProductFinish.
 #include "cabbird/plugin_support/native_runtime.hpp"
+#include "names.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -90,6 +91,7 @@ inline std::vector<std::vector<std::int32_t>> Pairs(Runtime& r, Object* row, con
     return result;
 }
 inline std::string ItemName(Runtime& r, int id) {
+    if (const auto* name = home_names::Shared().Find(home_names::Item, id)) return *name;
     auto* row = Row(r, "TDCommonItem", id);
     auto* name = row ? Call(r, row, "get_name", "Lens.Gameplay.Modules.BigWorld.Config.LangString") : nullptr;
     return name ? Text(r, Call(r, name, "get_value", "System.String")) : std::string{};
@@ -191,7 +193,8 @@ public:
             Recipe recipe;
             recipe.id = r.Read<std::int32_t>(config, "Id", "System.Int32");
             recipe.locked = r.Read<bool>(config, "IsLock", "System.Boolean");
-            recipe.name = Text(r, r.Read<Object*>(config, "ItemName", "System.String"));
+            const auto* name = home_names::Shared().Find(home_names::Recipe, recipe.id);
+            recipe.name = name ? *name : Text(r, r.Read<Object*>(config, "ItemName", "System.String"));
             auto* row = Row(r, "TDProductsMultiQuality", recipe.id);
             if (!row) continue;
             const auto need = Pairs(r, row, "get_calculateNeedMaterial");

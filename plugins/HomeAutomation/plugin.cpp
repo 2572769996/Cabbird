@@ -4,6 +4,7 @@
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "home_native.hpp"
 #include "mill_panel.hpp"
+#include "workshop_panel.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
 
 #include <atomic>
@@ -32,6 +33,7 @@ struct Context {
     cabbird::plugins::native::Cache metadata;
     cabbird::plugins::home::State native;
     cabbird::plugins::mill::Panel mill;
+    cabbird::plugins::workshop::Panel workshop;
     const CabbirdCoreServiceV1* core{};
     const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdWindowServiceV1* windows{};
@@ -123,6 +125,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         if (!c.running.load()) return;
         c.mill.Update(c.il2cpp);
+        c.workshop.Update(c.il2cpp);
         CabbirdWindowStateV1 state{sizeof(state)};
         if (c.windows->state && Succeeded(c.windows->state(c.windows->user, c.window, &state)) && !state.open) {
             c.visible.store(false);
@@ -148,6 +151,7 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
         c.collectRequested.store(false); c.farmRequested.store(false); c.inventoryRequested.store(false);
         c.native.Clear();
         c.mill.Cleanup();
+        c.workshop.Cleanup();
         c.initialized = false;
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -220,7 +224,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             }
             if (reading.failed) ui->text(ui->user,
                 StringView(c.text.Text("action.failed", "Cannot run home actions; check the log")));
-        }, c.text.Text("mill.title", "Stone mill"), [&] { c.mill.Draw(ui); });
+        }, c.text.Text("mill.title", "Stone mill"), [&] { c.mill.Draw(ui); },
+           c.text.Text("workshop.title", "Workshop"), [&] { c.workshop.Draw(ui); });
     } catch (...) {}
 }
 
@@ -248,7 +253,18 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         catch (...) { c->core->log(c->core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
             StringView("HomeAutomation: invalid saved settings; using defaults")); }
         c->effective = c->settings;
+        std::size_t size{};
+        configured = c->core->plugin_directory(c->core->user, nullptr, &size);
+        if (!Succeeded(configured) && configured.code != CABBIRD_STATUS_V1_BUFFER_TOO_SMALL) return configured;
+        std::string directory(size, '\0');
+        configured = c->core->plugin_directory(c->core->user, directory.data(), &size);
+        if (!Succeeded(configured)) return configured;
+        while (!directory.empty() && directory.back() == '\0') directory.pop_back();
+        home_names::Shared().Load(std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(directory.data()), directory.size())) / "assets" / "names.json");
+        home_names::Shared().SetLocale(c->text.Locale());
         configured = c->mill.Bind(host, c->text, c->core);
+        if (!Succeeded(configured)) return configured;
+        configured = c->workshop.Bind(host, c->text, c->core);
         if (!Succeeded(configured)) return configured;
         configured = BindHotkeys(*c, host);
         if (!Succeeded(configured)) return configured;
@@ -280,7 +296,8 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         const bool hotkeysSaved = c.hotkeys.Stop();
         const bool saved = c.config.Stop();
         const bool millSaved = c.mill.Stop();
-        if (c.initialized || !hotkeysSaved || !saved || !millSaved) return Status(CABBIRD_STATUS_V1_FAILED);
+        const bool workshopSaved = c.workshop.Stop();
+        if (c.initialized || !hotkeysSaved || !saved || !millSaved || !workshopSaved) return Status(CABBIRD_STATUS_V1_FAILED);
         if (c.cleanup.id) {
             const auto status = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
@@ -302,6 +319,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation"), StringView("Home Automation"),
-        StringView("Cabbird / Sakuya"), StringView("1.1.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Cabbird / Sakuya"), StringView("1.2.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

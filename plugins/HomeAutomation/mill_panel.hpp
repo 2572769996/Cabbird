@@ -97,7 +97,7 @@ public:
             Log("invalid saved mill settings; using defaults");
         }
         const auto profile = sdk::LoadProfile(sdk::Host(host), "compatibility.profile.json",
-            {"ap", "GameAssembly.dll", "il2cpp", "cabbird.home.mill.v1"});
+            {"ap", "GameAssembly.dll", "il2cpp", "cabbird.home.v2"});
         if (profile) {
             try {
                 const auto& value = profile.value();
