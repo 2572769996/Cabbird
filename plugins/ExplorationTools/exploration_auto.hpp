@@ -365,9 +365,11 @@ private:
     }
     void Book(Access& a, Vec3 origin) {
         auto* manager = a.Static(kWorld,"InteractMgr"); Require(manager,"World interaction manager is unavailable");
-        Object* output{};
-        a.r.Invoke(a.r.Method(a.r.Api().v1.il2cpp_object_get_class(manager),"GetAllWorldInteracts","System.Void",
-            {"System.Collections.Generic.List<Azur.Gameplay.World.WorldInteract.WorldInteractObject>&"}),manager,{&output});
+        const auto* getAll = a.r.Method(a.r.Api().v1.il2cpp_object_get_class(manager),"GetAllWorldInteracts","System.Void",
+            {"System.Collections.Generic.List<Azur.Gameplay.World.WorldInteract.WorldInteractObject>&"});
+        // The game clears and fills this ref list; it does not allocate it, so a null list throws inside the game.
+        Object* output = a.r.New(a.r.Api().il2cpp_class_from_type(a.r.Api().v1.il2cpp_method_get_param(getAll,0)));
+        a.r.Invoke(getAll,manager,{&output});
         a.r.Keep(output);
         const auto book = a.r.Enum("Azur.Gameplay.World.WorldInteract.InteractType","pickUpBook");
         const auto voice = a.r.Enum("Azur.Gameplay.World.WorldInteract.InteractType","FoundVoiceOnce");

@@ -243,7 +243,7 @@ public:
         }
         return result;
     }
-    enum class Presence { Gone, Present, Waiting };
+    enum class Presence { Gone, Present, Waiting, Empty };
     Presence Present(Access& a, const Target& target) {
         if (target.world != a.Scene()) return Presence::Gone;
         if (target.id < 0) {
@@ -253,14 +253,17 @@ public:
         if (target.spot) {
             const auto now = GetTickCount64();
             if (arrivalId_ != target.id || now - arrivalStarted_ > 30000) { arrivalId_ = target.id; arrivalStarted_ = now; RefreshRemote(a, true); }
-            for (const auto& egg : Live(a, false)) if (egg.group == 4 && Distance(egg.position, target.position) <= 36) { arrivalId_ = 0; return Presence::Present; }
+            if (spotId_ != target.id || now - spotSince_ > 30000) { spotId_ = target.id; spotSince_ = now; spotSeen_ = false; }
+            for (const auto& egg : Live(a, false)) if (egg.group == 4 && Distance(egg.position, target.position) <= 36) { arrivalId_ = 0; spotSeen_ = true; return Presence::Present; }
             ReadRemote(a);
             if (remoteFresh_ >= arrivalStarted_) {
                 arrivalId_ = 0;
                 for (const auto& egg : remoteRows_) if (!egg.complete && Distance(egg.position, target.position) <= 36) return Presence::Present;
                 return Presence::Gone;
             }
-            if (now - arrivalStarted_ >= 2000) { arrivalId_ = 0; return Presence::Present; }
+            // Without the server's egg list a candidate spot is only a place an egg may appear: give the egg
+            // five seconds to load, then report an empty spot (or a cleared one if an egg was seen and is gone).
+            if (now - spotSince_ >= 5000) return spotSeen_ ? Presence::Gone : Presence::Empty;
             return Presence::Waiting;
         }
         return !Complete(a, target.id) && Active(a, target.id) ? Presence::Present : Presence::Gone;
@@ -351,7 +354,7 @@ private:
     bool ready_{}, eggCatalogueReady_{}, buildingReady_{}, lastScanReady_{};
     std::vector<Target> rows_, building_, travelRows_, remoteRows_;
     ULONGLONG nextRemote_{}, remoteSent_{}, remoteFresh_{}, arrivalStarted_{};
-    int arrivalId_{};
+    int arrivalId_{}, spotId_{}; ULONGLONG spotSince_{}; bool spotSeen_{};
     bool remoteKnown_{};
     std::uint32_t revision_{};
     std::set<int> seen_;
