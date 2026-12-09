@@ -1692,10 +1692,38 @@ bool ResolveThunkTable(
     return false;
 }
 
+void PreloadTargetAdjacentModule(
+    HANDLE process,
+    const std::filesystem::path& target_directory,
+    const std::filesystem::path& image_directory,
+    const std::wstring& wide_name,
+    RemoteModuleMap& modules,
+    bool compatibility_mode) noexcept {
+    if (target_directory.empty() || IsApiSetModuleName(wide_name)) return;
+    std::error_code error;
+    const auto image_adjacent = image_directory / wide_name;
+    if (std::filesystem::is_regular_file(image_adjacent, error) && !error) return;
+    error.clear();
+    const auto target_adjacent = target_directory / wide_name;
+    if (!std::filesystem::is_regular_file(target_adjacent, error) || error) return;
+    if (modules.find(Fold(wide_name)) != modules.end()) return;
+    // Load the game-adjacent proxy/override DLL (e.g. winhttp.dll, dxgi.dll) into
+    // the target process before resolving the same bare module name from System32.
+    // Otherwise RemoteLoadLibrary(System32\...) registers System32\<dll> under
+    // that bare name first in the PEB and stops the game from loading its proxy.
+    DWORD loader_result{};
+    DWORD win32_error{};
+    std::string failure;
+    static_cast<void>(RemoteLoadLibrary(
+        process, std::filesystem::absolute(target_adjacent), modules,
+        failure, loader_result, win32_error, compatibility_mode));
+}
+
 bool ResolveImports(
     HANDLE process, ParsedImage& parsed,
     RemoteModuleMap& modules, std::string& failure, DWORD& win32_error,
-    ImportOverride* import_override = nullptr, bool compatibility_mode = false) {
+    ImportOverride* import_override = nullptr, bool compatibility_mode = false,
+    const std::filesystem::path& target_directory = {}) {
     win32_error = ERROR_SUCCESS;
     auto* headers = Headers(parsed.mapped);
     if (headers == nullptr) {
@@ -1748,6 +1776,8 @@ bool ResolveImports(
                 failure = "local dependency path could not be resolved: " + std::string(name);
                 return false;
             }
+            PreloadTargetAdjacentModule(
+                process, target_directory, image_directory, wide_name, modules, compatibility_mode);
             if (!EnsureRemoteModule(
                     process, remote_request, modules, failure, win32_error, compatibility_mode)) {
                 return false;
@@ -1818,6 +1848,8 @@ bool ResolveImports(
             failure = "delay import dependency path could not be resolved: " + std::string(name);
             return false;
         }
+        PreloadTargetAdjacentModule(
+            process, target_directory, image_directory, wide_name, modules, compatibility_mode);
         if (!EnsureRemoteModule(
                 process, remote_request, modules, failure, win32_error, compatibility_mode) ||
             !ResolveThunkTable(
@@ -2409,7 +2441,7 @@ static ManualMapResult ManualMapRuntimeCoreLegacy(
         DWORD import_error{};
         if (!ResolveImports(
                 process.Get(), *parsed, modules, image_failure, import_error,
-                &cxx_throw_override, true)) {
+                &cxx_throw_override, true, inspected.executable_path.parent_path())) {
             return Failure(
                 ManualMapError::DependencyFailure,
                 import_error != ERROR_SUCCESS ? import_error : ERROR_MOD_NOT_FOUND,
@@ -2896,7 +2928,7 @@ static ManualMapResult ManualMapRuntimeCoreWithHandle(
         DWORD import_error{};
         if (!ResolveImports(
                 process.Get(), *parsed, modules, image_failure, import_error,
-                &cxx_throw_override, false)) {
+                &cxx_throw_override, false, inspected.executable_path.parent_path())) {
             return Failure(
                 ManualMapError::DependencyFailure,
                 import_error != ERROR_SUCCESS ? import_error : ERROR_MOD_NOT_FOUND,

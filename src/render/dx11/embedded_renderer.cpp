@@ -427,6 +427,11 @@ bool CreateD3D11RenderTarget(EmbeddedState& state) {
     return state.d3d11_render_target.Update(state.d3d11_device, state.source_swap_chain);
 }
 
+bool HasOverlayDrawCommands(const ImDrawData* data) noexcept {
+    return data != nullptr && data->CmdListsCount > 0 &&
+        data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f;
+}
+
 void ReleaseD3D11RenderTarget(EmbeddedState& state) noexcept {
     state.d3d11_render_target.Reset();
 }
@@ -501,6 +506,7 @@ bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
         return false;
     }
+    ReleaseD3D11RenderTarget(state);
     IMGUI_CHECKVERSION();
     state.imgui_context = ImGui::CreateContext();
     if (state.imgui_context == nullptr) {
@@ -651,13 +657,6 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         !InitializeGraphics(*state, swap_chain)) return;
     if (state->source_swap_chain != swap_chain) return;
     const EmbeddedD3D11ContextProtection::Lock context_lock(state->d3d11_context_protection);
-    // Frame-generation proxies can replace their logical output while leaving
-    // the DXGI object alive. Resolve it before both fresh and retained UI draws.
-    if (!CreateD3D11RenderTarget(*state)) {
-        state->completed_ui_frame = false;
-        ReportEmbeddedGate(*state, "could not acquire the current D3D11 back buffer");
-        return;
-    }
 
     // One lease covers resource preparation and drawing. When Game/Lifecycle
     // owns the gate, retain the completed UI instead of presenting a bare game
@@ -670,24 +669,35 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     if (!plugin_frame_lock.owns_lock()) {
         if (!state->completed_ui_frame ||
             ImGui::GetCurrentContext() != state->imgui_context ||
-            state->d3d11_context == nullptr || state->d3d11_render_target.Get() == nullptr) return;
+            state->d3d11_context == nullptr) return;
         ImDrawData* const data = ImGui::GetDrawData();
-        if (data == nullptr) return;
+        if (!HasOverlayDrawCommands(data)) return;
+        if (!CreateD3D11RenderTarget(*state) || state->d3d11_render_target.Get() == nullptr) {
+            ReleaseD3D11RenderTarget(*state);
+            return;
+        }
         ID3D11Resource* resource{};
         state->d3d11_render_target.Get()->GetResource(&resource);
         ID3D11Texture2D* texture{};
         const HRESULT queried = resource->QueryInterface(IID_PPV_ARGS(&texture));
         resource->Release();
-        if (FAILED(queried)) return;
+        if (FAILED(queried)) {
+            ReleaseD3D11RenderTarget(*state);
+            return;
+        }
         D3D11_TEXTURE2D_DESC target{};
         texture->GetDesc(&target);
         texture->Release();
         if (data->DisplaySize.x * data->FramebufferScale.x != target.Width ||
-            data->DisplaySize.y * data->FramebufferScale.y != target.Height) return;
+            data->DisplaySize.y * data->FramebufferScale.y != target.Height) {
+            ReleaseD3D11RenderTarget(*state);
+            return;
+        }
         // Glass callbacks and their deque payloads belong to this completed
         // ImGui frame. Captures still read the current game's backbuffer.
         cabbird::glass::RenderDrawData(state->d3d11_context, data,
             state->d3d11_render_target.Get());
+        ReleaseD3D11RenderTarget(*state);
         return;
     }
     // Preparation can retire textures or rebuild the atlas used by the old
@@ -843,12 +853,22 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
 
     PerformanceTimer command_timer(
         state->performance, EmbeddedPerformanceStage::RenderCommands, sampled);
-    if (state->d3d11_context == nullptr || state->d3d11_render_target.Get() == nullptr) {
+    if (state->d3d11_context == nullptr) {
         static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
         return;
     }
-    cabbird::glass::RenderDrawData(state->d3d11_context, ImGui::GetDrawData(),
-        state->d3d11_render_target.Get());
+    ImDrawData* const draw_data = ImGui::GetDrawData();
+    if (HasOverlayDrawCommands(draw_data)) {
+        if (!CreateD3D11RenderTarget(*state) || state->d3d11_render_target.Get() == nullptr) {
+            ReleaseD3D11RenderTarget(*state);
+            state->completed_ui_frame = false;
+            ReportEmbeddedGate(*state, "could not acquire the current D3D11 back buffer");
+            return;
+        }
+        cabbird::glass::RenderDrawData(state->d3d11_context, draw_data,
+            state->d3d11_render_target.Get());
+        ReleaseD3D11RenderTarget(*state);
+    }
     state->completed_ui_frame = true;
     command_timer.Stop();
     // Lifecycle mutations are submitted only after the render mutex and the
@@ -878,6 +898,7 @@ void CompleteEmbeddedResize(IDXGISwapChain* swap_chain) {
     // Recover the current buffer even when ResizeBuffers failed: DXGI retains
     // the old buffers on failure, and the overlay must keep drawing on them.
     if (CreateD3D11RenderTarget(*state)) {
+        ReleaseD3D11RenderTarget(*state);
         state->renderer = RendererLifecycle::Ready;
     } else {
         static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));

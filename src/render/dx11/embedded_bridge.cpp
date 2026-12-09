@@ -44,6 +44,36 @@ std::string DescribeCodeAddress(void* address) {
     return text.str();
 }
 
+struct ProcessWindowProbe final {
+    DWORD process_id{};
+    bool found{};
+};
+
+BOOL CALLBACK CheckProcessMainWindow(HWND hwnd, LPARAM lparam) noexcept {
+    auto* probe = reinterpret_cast<ProcessWindowProbe*>(lparam);
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    DWORD window_pid{};
+    GetWindowThreadProcessId(hwnd, &window_pid);
+    if (window_pid != probe->process_id) return TRUE;
+    RECT rect{};
+    if (!GetClientRect(hwnd, &rect)) return TRUE;
+    if ((rect.right - rect.left) >= 640 && (rect.bottom - rect.top) >= 360) {
+        probe->found = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void WaitForProcessGameWindow(const std::stop_token& stop_token) noexcept {
+    const DWORD pid = GetCurrentProcessId();
+    while (!stop_token.stop_requested()) {
+        ProcessWindowProbe probe{pid, false};
+        EnumWindows(CheckProcessMainWindow, reinterpret_cast<LPARAM>(&probe));
+        if (probe.found) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
 }  // namespace
 
 std::atomic<EmbeddedState*> g_state{};
@@ -784,6 +814,9 @@ void RunEmbeddedPlatform(
         }
         return result;
     };
+
+    WaitForProcessGameWindow(stop_token);
+    if (stop_token.stop_requested()) return;
 
     EmbeddedState* expected_state{};
     if (!g_state.compare_exchange_strong(
