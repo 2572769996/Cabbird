@@ -4,7 +4,7 @@
   "name": "No Skill Cooldown",
   "author": "NEKONIKO",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Clears cooldowns and restores charges for characters, pet joint strikes, ridden mount skills and dashes.",
   "entry": "plugin.dll",
   "api": {
@@ -33,10 +33,6 @@
       "minVersion": 1
     },
     {
-      "id": "cabbird.unity.entities",
-      "minVersion": 1
-    },
-    {
       "id": "cabbird.ui",
       "minVersion": 1
     },
@@ -60,7 +56,6 @@
   "capabilities": [
     "ui",
     "unity-il2cpp",
-    "unity-entities",
     "configuration",
     "scheduler",
     "input"
