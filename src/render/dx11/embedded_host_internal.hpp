@@ -267,6 +267,8 @@ struct EmbeddedState {
     bool plugins_loaded{};
     std::atomic<RendererLifecycle> renderer{RendererLifecycle::Cold};
     std::uint64_t selected_area{};
+    // Updated under render_mutex after a usable frame or successful resize.
+    std::chrono::steady_clock::time_point last_source_present{};
     cabbird::UiServiceRegistry ui_services;
     EmbeddedInputMailbox input_mailbox;
 };

@@ -248,22 +248,36 @@ void UpdateMenuCursor(EmbeddedState& state, bool active) {
     // cursor message here races its WndProc and causes visible flicker.
 }
 
-std::uint64_t SwapChainArea(IDXGISwapChain* swap_chain) {
-    DXGI_SWAP_CHAIN_DESC description{};
-    if (swap_chain == nullptr || FAILED(swap_chain->GetDesc(&description))) return 0;
+constexpr LONG kMinimumOutputWidth = 640;
+constexpr LONG kMinimumOutputHeight = 360;
+
+std::uint64_t SwapChainArea(const DXGI_SWAP_CHAIN_DESC& description) {
     RECT rectangle{};
     if (description.OutputWindow == nullptr ||
+        !IsWindowVisible(description.OutputWindow) ||
         !GetClientRect(description.OutputWindow, &rectangle)) return 0;
     const auto width = (std::max)(0L, rectangle.right - rectangle.left);
     const auto height = (std::max)(0L, rectangle.bottom - rectangle.top);
+    DWORD output_process{};
+    GetWindowThreadProcessId(description.OutputWindow, &output_process);
+    if (output_process != GetCurrentProcessId() ||
+        width < kMinimumOutputWidth || height < kMinimumOutputHeight) return 0;
     return static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
 }
 
-bool PreferSwapChain(const EmbeddedState& state, IDXGISwapChain* candidate) {
-    if (state.source_swap_chain == candidate) return false;
+// The caller has already established that this is a different chain.
+bool PreferSwapChain(
+    const EmbeddedState& state, const DXGI_SWAP_CHAIN_DESC& description,
+    const std::uint64_t candidate_area) {
     if (state.window == nullptr || !IsWindow(state.window) || !IsWindowVisible(state.window)) return true;
-    const std::uint64_t candidate_area = SwapChainArea(candidate);
-    return candidate_area > state.selected_area + state.selected_area / 4;
+    if (candidate_area > state.selected_area + state.selected_area / 4) return true;
+    // A replacement chain for the same HWND need not be larger. Keeping the
+    // retired chain leaves the startup modal invisible while input stays gated.
+    // Wait for the selected chain to stop presenting so concurrent proxy chains
+    // do not repeatedly replace a live renderer.
+    constexpr auto kSourceIdleTimeout = std::chrono::milliseconds(250);
+    return std::chrono::steady_clock::now() - state.last_source_present >= kSourceIdleTimeout &&
+        description.OutputWindow == state.window;
 }
 
 // Names the graphics API behind a swap chain.
@@ -436,58 +450,94 @@ void ReleaseD3D11RenderTarget(EmbeddedState& state) noexcept {
     state.d3d11_render_target.Reset();
 }
 
+enum class SwapChainRetargetResult { Rejected, Rebuild, Retargeted };
+
+struct SwapChainTarget final {
+    DXGI_SWAP_CHAIN_DESC description{};
+    std::uint64_t area{};
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    EmbeddedD3D11RenderTarget render_target;
+};
+
+bool PrepareSwapChainTarget(
+    EmbeddedState& state, IDXGISwapChain* candidate, SwapChainTarget& target) {
+    if (target.description.BufferCount == 0 || target.area == 0) {
+        ReportEmbeddedGate(state, "swap chain buffers or output window rejected", {}, "embedded overlay: ");
+        return false;
+    }
+    if (FAILED(candidate->GetDevice(IID_PPV_ARGS(&target.device))) || target.device == nullptr) {
+        ReportEmbeddedGate(state, "swap chain D3D11 device unavailable", {}, "embedded overlay: ");
+        return false;
+    }
+    // Reject a bad candidate before tearing down a working renderer, including
+    // candidates that would otherwise require a device/window rebuild.
+    if (!target.render_target.Update(target.device.Get(), candidate)) {
+        ReportEmbeddedGate(state, "swap chain render target unavailable", {}, "embedded overlay: ");
+        return false;
+    }
+    return true;
+}
+
+SwapChainRetargetResult RetargetSwapChain(
+    EmbeddedState& state, IDXGISwapChain* candidate, SwapChainTarget& target,
+    Microsoft::WRL::ComPtr<IDXGISwapChain>& retired_source) {
+    if (!PrepareSwapChainTarget(state, candidate, target)) return SwapChainRetargetResult::Rejected;
+    Microsoft::WRL::ComPtr<IUnknown> current_identity;
+    Microsoft::WRL::ComPtr<IUnknown> candidate_identity;
+    if (state.d3d11_device == nullptr || target.description.OutputWindow != state.window ||
+        FAILED(state.d3d11_device->QueryInterface(IID_PPV_ARGS(&current_identity))) ||
+        FAILED(target.device.As(&candidate_identity)) || current_identity != candidate_identity) {
+        return SwapChainRetargetResult::Rebuild;
+    }
+    // The window and device still own all UI resources. Rebind only the target
+    // so accepting/reading the notice survives an ordinary chain replacement.
+    target.render_target.Reset();
+    ReleaseD3D11RenderTarget(state);
+    candidate->AddRef();
+    retired_source.Attach(std::exchange(state.source_swap_chain, candidate));
+    state.render_target_format = target.description.BufferDesc.Format;
+    state.selected_area = target.area;
+    // The completed draw data still owns this UI generation. Replay checks the
+    // new buffer dimensions and keeps the notice visible while plugins are busy.
+    return SwapChainRetargetResult::Retargeted;
+}
+
 // Brings the overlay up on a swap chain owned by a D3D11 device.
 //
 // Far smaller than the D3D12 path because the immediate context is the entire
 // submission model: no command queue to capture, no allocators, no fences, no
 // resource barriers, and one render target view instead of a descriptor heap.
-bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
+bool InitializeGraphicsD3D11(
+    EmbeddedState& state, IDXGISwapChain* swap_chain, SwapChainTarget* prepared_target) {
     if (state.plugins == nullptr || state.quarantined_plugin_owner != nullptr ||
         PlatformUiQuarantined(state.plugins)) {
         ReportEmbeddedGate(state, "plugin host unavailable or quarantined");
         return false;
     }
-    if (state.platform_ui_initialized &&
-        !ReleaseGraphics(state, RendererLifecycle::Cold)) {
+    SwapChainTarget local_target;
+    if (prepared_target == nullptr) {
+        if (FAILED(swap_chain->GetDesc(&local_target.description))) {
+            ReportEmbeddedGate(state, "swap chain description unavailable", DescribeSwapChainApi(swap_chain));
+            return false;
+        }
+        local_target.area = SwapChainArea(local_target.description);
+        if (!PrepareSwapChainTarget(state, swap_chain, local_target)) return false;
+        prepared_target = &local_target;
+    }
+    if (state.platform_ui_initialized && !ReleaseGraphics(state, RendererLifecycle::Cold)) {
         return false;
     }
     state.renderer = RendererLifecycle::Discovering;
-    ID3D11Device* device{};
-    DXGI_SWAP_CHAIN_DESC description{};
-    if (FAILED(swap_chain->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr ||
-        FAILED(swap_chain->GetDesc(&description)) || description.BufferCount == 0 ||
-        description.OutputWindow == nullptr) {
-        Release(device);
-        ReportEmbeddedGate(
-            state, "swap chain is not a usable D3D11 target",
-            DescribeSwapChainApi(swap_chain));
-        state.renderer = RendererLifecycle::Cold;
-        return false;
-    }
-    DWORD output_process{};
-    GetWindowThreadProcessId(description.OutputWindow, &output_process);
-    RECT output_rect{};
-    GetClientRect(description.OutputWindow, &output_rect);
-    const LONG width = output_rect.right - output_rect.left;
-    const LONG height = output_rect.bottom - output_rect.top;
-    if (output_process != GetCurrentProcessId() || !IsWindowVisible(description.OutputWindow) ||
-        width < 640 || height < 360) {
-        Release(device);
-        ReportEmbeddedGate(
-            state, "output window rejected",
-            "process=" + std::to_string(output_process) +
-                " visible=" + std::to_string(IsWindowVisible(description.OutputWindow) ? 1 : 0) +
-                " size=" + std::to_string(width) + "x" + std::to_string(height));
-        state.renderer = RendererLifecycle::Cold;
-        return false;
-    }
+    const auto& description = prepared_target->description;
+    ID3D11Device* const device = prepared_target->device.Get();
+    device->AddRef();
     state.d3d11_device = device;
     device->GetImmediateContext(&state.d3d11_context);
     swap_chain->AddRef();
     state.source_swap_chain = swap_chain;
     state.window = description.OutputWindow;
     state.render_target_format = description.BufferDesc.Format;
-    state.selected_area = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+    state.selected_area = prepared_target->area;
     if (state.d3d11_context == nullptr) {
         ReportEmbeddedGate(state, "could not acquire the D3D11 immediate context");
         static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
@@ -501,12 +551,8 @@ bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         return false;
     }
     const EmbeddedD3D11ContextProtection::Lock context_lock(state.d3d11_context_protection);
-    if (!CreateD3D11RenderTarget(state)) {
-        ReportEmbeddedGate(state, "could not bind a render target to the D3D11 back buffer");
-        static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
-        return false;
-    }
-    ReleaseD3D11RenderTarget(state);
+    // Candidate validation already acquired a view; consume that probe once.
+    prepared_target->render_target.Reset();
     IMGUI_CHECKVERSION();
     state.imgui_context = ImGui::CreateContext();
     if (state.imgui_context == nullptr) {
@@ -542,12 +588,13 @@ bool InitializeGraphicsD3D11(EmbeddedState& state, IDXGISwapChain* swap_chain) {
     return CompleteGraphicsInitialization(state);
 }
 
-bool InitializeGraphics(EmbeddedState& state, IDXGISwapChain* swap_chain) {
+bool InitializeGraphics(
+    EmbeddedState& state, IDXGISwapChain* swap_chain, SwapChainTarget* prepared_target) {
     if (swap_chain == nullptr) return false;
     // Anomaly settled the backend by asking the swap chain for its device and dispatching on
     // the answer.  This build carries only the Direct3D11 path, so
     // what is left of that branch is the answer the D3D11 title always produced.
-    return InitializeGraphicsD3D11(state, swap_chain);
+    return InitializeGraphicsD3D11(state, swap_chain, prepared_target);
 }
 
 
@@ -556,6 +603,7 @@ bool InitializeGraphics(EmbeddedState& state, IDXGISwapChain* swap_chain) {
 bool ReleaseGraphics(
     EmbeddedState& state, RendererLifecycle final_state, bool force_release) {
     state.completed_ui_frame = false;
+    state.last_source_present = {};
     state.renderer = final_state;
     if (state.imgui_context != nullptr &&
         ImGui::GetCurrentContext() != state.imgui_context) {
@@ -629,6 +677,9 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     const bool sampled = state->performance.SampleRender();
     PerformanceTimer total_timer(
         state->performance, EmbeddedPerformanceStage::RenderTotal, sampled);
+    // A proxy's final Release can reenter Resize hooks. Keep it alive until
+    // every render/context/plugin lock in the inner scope has been released.
+    Microsoft::WRL::ComPtr<IDXGISwapChain> retired_source;
     {
     const auto lock_started = sampled ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
@@ -646,15 +697,38 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     const RendererLifecycle lifecycle = state->renderer.load();
     if (lifecycle == RendererLifecycle::ResizePending ||
         lifecycle == RendererLifecycle::Stopping || lifecycle == RendererLifecycle::Stopped) return;
+    SwapChainTarget target;
+    SwapChainTarget* prepared_target{};
     if (lifecycle == RendererLifecycle::Ready && state->source_swap_chain != swap_chain) {
-        if (!PreferSwapChain(*state, swap_chain)) return;
-        // A failed release means the previous UI/device generation is still
-        // owned by an in-flight callback. Do not initialize a second
-        // generation against the same PluginManager or ImGui context.
-        if (!ReleaseGraphics(*state, RendererLifecycle::Cold)) return;
+        if (FAILED(swap_chain->GetDesc(&target.description))) return;
+        target.area = SwapChainArea(target.description);
+        if (!PreferSwapChain(*state, target.description, target.area)) return;
+        IDXGISwapChain* const previous_source = state->source_swap_chain;
+        const auto result = RetargetSwapChain(
+            *state, swap_chain, target, retired_source);
+        if (result == SwapChainRetargetResult::Rejected) return;
+        std::ostringstream transition;
+        transition << "from=0x" << std::hex << reinterpret_cast<std::uintptr_t>(previous_source)
+                   << " to=0x" << reinterpret_cast<std::uintptr_t>(swap_chain)
+                   << std::dec << " area=" << target.area;
+        ReportEmbeddedGate(*state,
+            result == SwapChainRetargetResult::Retargeted
+                ? "swap chain retargeted" : "swap chain rebuild required",
+            transition.str(), "embedded overlay: ");
+        if (result == SwapChainRetargetResult::Rebuild) {
+            // Retain this reference even if teardown is deferred: the old
+            // generation still owns its resources until its callbacks drain.
+            retired_source = state->source_swap_chain;
+            if (!ReleaseGraphics(*state, RendererLifecycle::Cold)) return;
+            prepared_target = &target;
+        }
     }
-    if (state->renderer.load() != RendererLifecycle::Ready &&
-        !InitializeGraphics(*state, swap_chain)) return;
+    if (state->renderer.load() != RendererLifecycle::Ready) {
+        if (state->source_swap_chain != swap_chain && retired_source == nullptr) {
+            retired_source = state->source_swap_chain;
+        }
+        if (!InitializeGraphics(*state, swap_chain, prepared_target)) return;
+    }
     if (state->source_swap_chain != swap_chain) return;
     const EmbeddedD3D11ContextProtection::Lock context_lock(state->d3d11_context_protection);
 
@@ -698,6 +772,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         cabbird::glass::RenderDrawData(state->d3d11_context, data,
             state->d3d11_render_target.Get());
         ReleaseD3D11RenderTarget(*state);
+        state->last_source_present = std::chrono::steady_clock::now();
         return;
     }
     // Preparation can retire textures or rebuild the atlas used by the old
@@ -858,23 +933,27 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         return;
     }
     ImDrawData* const draw_data = ImGui::GetDrawData();
+    // Even an empty UI frame needs a usable target before it can keep this
+    // chain selected; a failed GetBuffer must not renew its ownership timeout.
+    if (!CreateD3D11RenderTarget(*state) || state->d3d11_render_target.Get() == nullptr) {
+        ReleaseD3D11RenderTarget(*state);
+        state->completed_ui_frame = false;
+        ReportEmbeddedGate(*state, "could not acquire the current D3D11 back buffer");
+        return;
+    }
     if (HasOverlayDrawCommands(draw_data)) {
-        if (!CreateD3D11RenderTarget(*state) || state->d3d11_render_target.Get() == nullptr) {
-            ReleaseD3D11RenderTarget(*state);
-            state->completed_ui_frame = false;
-            ReportEmbeddedGate(*state, "could not acquire the current D3D11 back buffer");
-            return;
-        }
         cabbird::glass::RenderDrawData(state->d3d11_context, draw_data,
             state->d3d11_render_target.Get());
-        ReleaseD3D11RenderTarget(*state);
     }
+    ReleaseD3D11RenderTarget(*state);
     state->completed_ui_frame = true;
+    state->last_source_present = std::chrono::steady_clock::now();
     command_timer.Stop();
     // Lifecycle mutations are submitted only after the render mutex and the
     // plugin draw lock have been released, so a slow reload cannot block
     // Resize/Present teardown.
     }
+    retired_source.Reset();
     FlushPlatformUiActions();
 }
 void PrepareEmbeddedResize(IDXGISwapChain* swap_chain) {
@@ -899,6 +978,7 @@ void CompleteEmbeddedResize(IDXGISwapChain* swap_chain) {
     // the old buffers on failure, and the overlay must keep drawing on them.
     if (CreateD3D11RenderTarget(*state)) {
         ReleaseD3D11RenderTarget(*state);
+        state->last_source_present = std::chrono::steady_clock::now();
         state->renderer = RendererLifecycle::Ready;
     } else {
         static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
