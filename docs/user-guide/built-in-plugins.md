@@ -43,6 +43,7 @@
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
 | 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
+| 保留一滴血（Keep One HP） | `laoyb114514.keep-one-hp` | laoyb114514 | 用游戏自带血量锁把敌对怪物压在一滴血，含快捷键、刷新间隔与 BOSS/变体筛选 |
 
 ## 作者与移植来源
 
@@ -530,3 +531,22 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 读取仓库奇波并按规则分组，硬保护个体不参与放生；全选会选中其余可放生个体，执行前需要再次确认。可导出包裹、家园与奇波数据，文件按账号保存在插件状态目录。
 
 设置保存在宿主配置目录中的 `config-kibo-release-settings.json`。
+
+## 保留一滴血（Keep One HP）
+
+用游戏自带的血量锁（`AliveProperty.AddLockHpData`，下限为最大血量的万分之一）把敌对怪物压在最后一点血上，
+不拦截伤害也不改写伤害数值。锁挂在目标身上，因此任何来源的伤害都不会致死：本机攻击、队友攻击，
+以及怪物之间的伤害同样生效；插件本身不造成任何伤害。
+
+只处理敌对怪物（`EEntityType.Monster` / `KiBoMonster` / `KiBoBoss` 且 `ECampType.Monster` / `Monster2`），
+多管血敌人按总血量加锁。目标离开、身份变化或不再满足筛选条件时释放对应的锁；
+关闭窗口内的开关、停用插件或卸载都会立即释放全部锁。
+
+窗口提供启用、刷新间隔、三个分类开关与快捷键绑定。刷新间隔 10–5000 毫秒，默认 300，间隔越小扫描越频繁。
+三个分类开关分别是 BOSS、稀有变体（异色 / 闪光 / 闪光异色 / 星彩 / 闪光星彩）与普通奇波，默认全部开启；
+BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypeParam`（`EMonsterSpecialType`），
+字段不可用时只跳过该目标，不影响其余目标。开关、刷新间隔与分类会持久化，快捷键绑定也保存在插件配置里，
+窗口状态由宿主保存。开关状态变化时插件会发一条宿主通知，便于确认快捷键是否生效。
+
+> [!WARNING]
+> 被锁住的敌人无法被击杀，击杀类任务、掉落结算与击杀统计不会推进；需要击杀的敌人应先关闭该功能。
