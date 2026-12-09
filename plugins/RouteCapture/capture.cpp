@@ -1257,7 +1257,14 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             }
             if (changed) PersistDesired(c);
         }
-        if (c.local.has_position) c.engine.Pump(r, c.s, world,
+        // Pump only while the feature, UI, or an outstanding operation needs a
+        // game snapshot.  The previous unconditional pump kept walking every
+        // live entity list even after capture was disabled and the window was
+        // hidden (auto-enter alone was enough to keep the scan alive).
+        const bool ui_visible = NowMs() - c.drawn_at.load() < 1000;
+        const bool needs_pump = c.enabled.load() || c.running || c.task_active || c.mining_manual ||
+            c.engine.Owned() || !work.empty() || recording != 0 || ui_visible;
+        if (c.local.has_position && needs_pump) c.engine.Pump(r, c.s, world,
             {c.local.position.x, c.local.position.y, c.local.position.z}, Mode(c), RegistryBall(c, now), c.catalog);
         for (const auto& command : work) {
             try { Execute(c, m, r, command, now); }

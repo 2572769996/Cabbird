@@ -1158,10 +1158,11 @@ public:
         langValue_ = methods[static_cast<std::size_t>(Call::LangValue)];
         tableReady_ = methods[static_cast<std::size_t>(Call::TableReady)];
         std::uint32_t budget = 32;
-        while (budget && stage_ != Stage::Done) {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(2);
+        while (budget && stage_ != Stage::Done && Clock::now() < deadline) {
             if (spawnerHandle_) {
                 auto* list = runtime.Functions().il2cpp_gchandle_get_target(spawnerHandle_);
-                while (budget && spawnerIndex_ < spawnerCount_) {
+                while (budget && spawnerIndex_ < spawnerCount_ && Clock::now() < deadline) {
                     auto index = spawnerIndex_++; --budget;
                     std::int32_t spawner{};
                     void* args[]{&index};
@@ -3542,7 +3543,8 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         c.wholeMapResultValues_.clear();
     }
     std::uint32_t budget = 1500;
-    while (budget && c.wholeMapIndex_ < c.wholeMapIds_.size()) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(2);
+    while (budget && c.wholeMapIndex_ < c.wholeMapIds_.size() && Clock::now() < deadline) {
         --budget;
         const auto objectId = c.wholeMapIds_[c.wholeMapIndex_++];
         if (c.core && c.core->log && (c.wholeMapIndex_ % 25 == 0)) {
@@ -6112,7 +6114,8 @@ Walk ScanStep(const Runtime& runtime, Context& c) {
     }
     c.worldId_ = worldId;
     std::uint32_t budget = 24;
-    while (budget && c.kindIndex_ < c.kinds_.size()) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(2);
+    while (budget && c.kindIndex_ < c.kinds_.size() && Clock::now() < deadline) {
         if (!c.entityLoaded_) {
             if (!LoadKind(runtime, c, local)) {
                 // One unreadable kind must not end the walk: skip it and keep going.

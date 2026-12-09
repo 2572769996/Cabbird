@@ -244,27 +244,29 @@ CabbirdStatusV1 CABBIRD_CALL ReadDetails(void* raw, const CabbirdIl2CppApiV1* ap
         }
         if (s.mapMarkers && work.snapshot.cameraValid) {
             c.details.ScanMap(runtime);
-            auto marks = c.details.ProjectMap(runtime, work.camera, s.maximumDistance,
+            const auto& marks = c.details.ProjectMap(runtime, work.camera, s.maximumDistance,
                 s.worldKinds[0] != 0, s.worldKinds[1] != 0, s.categories[2] != 0, s.worldKinds[2] != 0);
-            for (const auto& mark : marks) {
+            for (const auto& projected : marks) {
+                if (!projected.mark) continue;
+                const auto& mark = *projected.mark;
                 Row row;
                 auto& e = row.entity;
                 e.flags = CABBIRD_UNITY_ENTITY_V1_VALID;
-                e.entity_id = static_cast<std::uint64_t>(mark.mark.id);
-                e.kind = mark.mark.group == 5 ? CABBIRD_UNITY_ENTITY_V1_KIND_MONSTER : CABBIRD_UNITY_ENTITY_V1_KIND_WORLD;
-                row.detail.kind = mark.mark.group <= 2 ? entity_overlay::DetailKind::Chest :
-                    mark.mark.group == 6 ? entity_overlay::DetailKind::Teleport : entity_overlay::DetailKind::Collectible;
-                if (mark.mark.group == 5) row.detail.kind = entity_overlay::DetailKind::Other;
-                const auto name = !mark.mark.label.empty() ? mark.mark.label :
-                    mark.mark.group <= 2 ? c.text.Text("kind.chest", "Chests and puzzles") :
-                    mark.mark.group == 6 ? c.text.Text("kind.teleport", "Teleport points") :
-                    mark.mark.group == 5 ? c.text.Text("kind.monster", "Monsters") : c.text.Text("kind.collectible", "Collectibles");
-                const auto label = Format(c.text, "label.map_id", "{0} #{1}", {name, std::to_string(mark.mark.id)});
+                e.entity_id = static_cast<std::uint64_t>(mark.id);
+                e.kind = mark.group == 5 ? CABBIRD_UNITY_ENTITY_V1_KIND_MONSTER : CABBIRD_UNITY_ENTITY_V1_KIND_WORLD;
+                row.detail.kind = mark.group <= 2 ? entity_overlay::DetailKind::Chest :
+                    mark.group == 6 ? entity_overlay::DetailKind::Teleport : entity_overlay::DetailKind::Collectible;
+                if (mark.group == 5) row.detail.kind = entity_overlay::DetailKind::Other;
+                const auto name = !mark.label.empty() ? mark.label :
+                    mark.group <= 2 ? c.text.Text("kind.chest", "Chests and puzzles") :
+                    mark.group == 6 ? c.text.Text("kind.teleport", "Teleport points") :
+                    mark.group == 5 ? c.text.Text("kind.monster", "Monsters") : c.text.Text("kind.collectible", "Collectibles");
+                const auto label = Format(c.text, "label.map_id", "{0} #{1}", {name, std::to_string(mark.id)});
                 auto bytes = std::min(label.size(), row.label.size() - 1);
                 if (bytes < label.size()) while (bytes && (static_cast<unsigned char>(label[bytes]) & 0xc0) == 0x80) --bytes;
                 std::memcpy(row.label.data(), label.data(), bytes);
                 e.label_size = static_cast<std::uint32_t>(bytes);
-                const double p[]{mark.mark.position.x, mark.mark.position.y, mark.mark.position.z};
+                const double p[]{mark.position.x, mark.position.y, mark.position.z};
                 double squared{};
                 for (int axis{}; axis < 3; ++axis) {
                     e.bounds_center[axis] = p[axis];
@@ -273,8 +275,8 @@ CabbirdStatusV1 CABBIRD_CALL ReadDetails(void* raw, const CabbirdIl2CppApiV1* ap
                 }
                 e.distance_meters = std::sqrt(squared);
                 row.point = true;
-                if (mark.screen.z > 0) {
-                    const float x = mark.screen.x, y = mark.screenHeight - mark.screen.y;
+                if (projected.screen.z > 0) {
+                    const float x = projected.screen.x, y = projected.screenHeight - projected.screen.y;
                     for (unsigned corner{}; corner < 8; ++corner) {
                         e.screen_points[corner][0] = x + ((corner & 1) ? 4 : -4);
                         e.screen_points[corner][1] = y + ((corner & 2) ? 4 : -4);
@@ -357,11 +359,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         auto& c = *static_cast<Context*>(raw);
         { std::scoped_lock lock(c.settingsMutex); c.effective = c.settings; }
         c.hotkeys.Update();
-        std::shared_ptr<const Settings> settings;
+        auto settings = c.display.load();
         {
             std::scoped_lock lock(c.settingsMutex);
-            settings = std::make_shared<Settings>(c.effective);
-            c.display.store(settings);
+            if (!settings || *settings != c.effective) {
+                settings = std::make_shared<Settings>(c.effective);
+                c.display.store(settings);
+            }
         }
         if (!settings || !c.entities)
             return;
@@ -412,8 +416,9 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         for (auto& row : next->rows) {
             // The Render snapshot owns plain text and numbers only
             row.entity.entity_data = 0;
+            if (!Allowed(*settings, *next, row)) continue;
             row.caption = Caption(c, *settings, row, false);
-            row.radarText = Caption(c, *settings, row, true);
+            if (settings->radar) row.radarText = Caption(c, *settings, row, true);
         }
         if (failure && failure != c.readFailure)
             LogFailure(c, Format(c.text, "error.snapshot", "Entity snapshot failed (status {0})", {std::to_string(failure)}));

@@ -1954,24 +1954,11 @@ void Publish(Context& c) {
     model.pickIndex = c.pickup.index;
     model.pickCount = static_cast<std::uint32_t>(c.pickup.queue.size());
     model.pickSuccess = c.pickup.success;
-    model.total = static_cast<std::uint32_t>(c.markers_.size());
     for (const auto& marker : c.markers_)
         if (marker.kind == kChestKind && !marker.daily && OpenableChest(marker.objectType) &&
             marker.hasPosition && !marker.complete &&
             Visible(settings, marker.mapId, marker.kind, marker.complete, c.worldId_))
             ++model.openableChestCount;
-    // The kinds and their counts. Only the kinds the player asked for are
-    // listed; the rest of the map stays out of the way.
-    std::map<std::int32_t, std::uint32_t> counts;
-    for (const auto& marker : c.markers_) ++counts[marker.kind];
-    counts[kEggKind] = static_cast<std::uint32_t>(c.eggs_.size());
-    for (const auto& kind : kKinds) {
-        KindState state;
-        state.count = counts.count(kind.type) ? counts[kind.type] : 0;
-        const auto found = settings.enabled.find(kind.type);
-        state.enabled = found == settings.enabled.end() ? true : found->second != 0;
-        model.kinds[kind.type] = state;
-    }
     // The kinds the player has switched off are left out, and so are the
     // kinds that were not asked for.
     std::vector<Marker> kept;
@@ -1990,6 +1977,18 @@ void Publish(Context& c) {
         kept.push_back(marker);
     }
     model.markers = std::move(kept);
+    model.total = static_cast<std::uint32_t>(model.markers.size());
+    // Counts reflect the rows left after the map, completion and kind filters.
+    std::map<std::int32_t, std::uint32_t> counts;
+    for (const auto& marker : model.markers) ++counts[marker.kind];
+    counts[kEggKind] = static_cast<std::uint32_t>(model.eggs.size());
+    for (const auto& kind : kKinds) {
+        KindState state;
+        state.count = counts[kind.type];
+        const auto found = settings.enabled.find(kind.type);
+        state.enabled = found == settings.enabled.end() ? true : found->second != 0;
+        model.kinds[kind.type] = state;
+    }
     // The markers are listed by the kind they belong to, in the order the
     // player asked for.
     std::stable_sort(model.markers.begin(), model.markers.end(),

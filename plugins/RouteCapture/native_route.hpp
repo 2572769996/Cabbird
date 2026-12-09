@@ -60,7 +60,9 @@ public:
         for (const auto& [pet, names] : aliases_) { static_cast<void>(names); if (pet > 0) localized_species_.push_back(pet); }
         aliases_ready_ = true;
     }
-    [[nodiscard]] bool Owned() const noexcept { return transactions_.Owned() || scan_ || aura_.Owned(); }
+    [[nodiscard]] bool Owned() const noexcept {
+        return transactions_.Owned() || scan_ || scan_requested_ || aura_.Owned();
+    }
     void Pump(Runtime& r, const Settings& settings, int world, Vec3 origin, int mode, int registry,
               const azur::KiboCatalog& catalog) {
         if (world_ != world) {
@@ -88,6 +90,7 @@ public:
         attempt([&] { aura_.Stop(r.Api()); });
         upkeep_.Stop(r);
         ResetScan(r); target_.reset(); point_target_.reset(); kill_.reset(); kill_queue_.clear();
+        scan_requested_ = false;
         if (drained) flights_.clear();
         if (!settings.resumeTimer) Resume();
         if (first) std::rethrow_exception(first);
@@ -105,7 +108,10 @@ public:
         dex_.clear(); empty_stops_.clear(); rows_.clear(); return true;
     }
     [[nodiscard]] bool RewardMuting(Clock::time_point now) const noexcept { return upkeep_.Muting(now); }
-    void Refresh(Runtime& r) { ResetScan(r); rows_.clear(); next_scan_ = {}; next_cards_ = {}; dex_.clear(); }
+    void Refresh(Runtime& r) {
+        ResetScan(r); rows_.clear(); next_scan_ = {}; next_cards_ = {}; dex_.clear();
+        scan_requested_ = true;
+    }
     void Enabled() noexcept { check_storage_ = true; run_caught_ = 0; upkeep_.Restart(); }
     void TaskFinished(std::chrono::duration<double> elapsed) {
         const auto duration = std::chrono::duration_cast<Clock::duration>(elapsed);
@@ -407,21 +413,22 @@ private:
         if(best)return best;
         return registry_>0&&allowed(registry_)&&CardCount(r,registry_)>0?static_cast<std::uint32_t>(registry_):0;
     }
-    void ResetScan(Runtime& r)noexcept{if(scan_)r.Api().v1.il2cpp_gchandle_free(std::exchange(scan_,nullptr));scan_index_=dex_index_=0;scan_rows_.clear();scan_points_.clear();}
+    void ResetScan(Runtime& r)noexcept{if(scan_)r.Api().v1.il2cpp_gchandle_free(std::exchange(scan_,nullptr));scan_index_=dex_index_=0;scan_sorted_=false;scan_rows_.clear();scan_points_.clear();}
     void Scan(Runtime& r,const Settings& s){
         const auto now=Clock::now();if(!scan_&&now<next_scan_)return;
         if(!scan_){
             auto* list=r.Invoke(r.Method(kEntities,"GetAllMonsters","System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>",{},true));
             cabbird::plugins::native::Require(list!=nullptr,"Live capture entities are unavailable");
-            scan_=r.Api().v1.il2cpp_gchandle_new(list,false);cabbird::plugins::native::Require(scan_!=nullptr,"Capture scan root is unavailable");scan_index_=dex_index_=0;scan_rows_.clear();scan_origin_=origin_;
+            scan_=r.Api().v1.il2cpp_gchandle_new(list,false);cabbird::plugins::native::Require(scan_!=nullptr,"Capture scan root is unavailable");scan_index_=dex_index_=0;scan_sorted_=false;scan_rows_.clear();scan_origin_=origin_;
             scan_started_=now;
         }
         auto* list=r.Api().v1.il2cpp_gchandle_get_target(scan_);cabbird::plugins::native::Require(list!=nullptr,"Capture scan root was released");
         auto* cls=r.Api().v1.il2cpp_object_get_class(list);
         const auto count=r.Value<int>(r.Invoke(r.Method(cls,"get_Count","System.Int32"),list));
         cabbird::plugins::native::Require(count>=0&&count<=100000,"Live capture entity count is invalid");
+        const auto slice_deadline = Clock::now() + std::chrono::milliseconds(2);
         unsigned heavy{};const auto batch=static_cast<unsigned>(std::clamp(s.scanBatch,1,32));
-        for(unsigned budget{};scan_index_<static_cast<std::size_t>(count)&&budget<batch*4&&heavy<batch;++budget){
+        for(unsigned budget{};scan_index_<static_cast<std::size_t>(count)&&budget<batch*4&&heavy<batch&&Clock::now()<slice_deadline;++budget){
             auto index=static_cast<int>(scan_index_++);auto* handle=r.Invoke(r.Method(cls,"get_Item",kHandle,{"System.Int32"}),list,{&index});
             auto* data=cabbird::plugins::native::CaptureData(r,handle);if(!data)continue;
             const auto p=r.Value<Vec3>(r.Invoke(r.Method(r.Api().v1.il2cpp_object_get_class(data),"GetPosition","UnityEngine.Vector3"),data),"UnityEngine.Vector3");
@@ -439,12 +446,13 @@ private:
             if(RecordOnly(row,s)){Record(row);visited_.insert(row.uuid);}scan_rows_.push_back(std::move(row));
         }
         if(scan_index_<static_cast<std::size_t>(count))return;
-        if(!dex_index_){std::stable_sort(scan_rows_.begin(),scan_rows_.end(),[](const Row& a,const Row& b){return a.distance<b.distance;});if(scan_rows_.size()>80)scan_rows_.resize(80);}
-        for(unsigned budget{};dex_index_<scan_rows_.size()&&budget<batch;++budget,++dex_index_){
+        if(!scan_sorted_){std::stable_sort(scan_rows_.begin(),scan_rows_.end(),[](const Row& a,const Row& b){return a.distance<b.distance;});if(scan_rows_.size()>80)scan_rows_.resize(80);scan_sorted_=true;}
+        for(unsigned budget{};dex_index_<scan_rows_.size()&&budget<batch&&Clock::now()<slice_deadline;++budget,++dex_index_){
             auto& row=scan_rows_[dex_index_];row.dex=LookupDex(r,row.petId,false);
         }
         if(dex_index_<scan_rows_.size())return;
         rows_=std::move(scan_rows_);live_points_=std::move(scan_points_);rows_started_=scan_started_;ResetScan(r);
+        scan_requested_ = false;
         next_scan_=now+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(std::clamp(s.scanGapSeconds,.2f,10.f)));
     }
     void BuildPoints(const Settings& s,const azur::KiboCatalog& catalog){
@@ -668,7 +676,8 @@ private:
     std::map<int,bool> rare_;std::uint32_t rare_rarity_{};std::uint64_t run_caught_{};std::string upkeep_error_;
     Clock::time_point scan_started_{},rows_started_{};
     int world_{},mode_{},registry_{},points_skip_boss_{-1};Vec3 origin_{},scan_origin_{};
-    CabbirdIl2CppGCHandleV1 scan_{};std::size_t scan_index_{},dex_index_{};
+    CabbirdIl2CppGCHandleV1 scan_{};std::size_t scan_index_{},dex_index_{};bool scan_sorted_{};
+    bool scan_requested_{};
     std::vector<Row> scan_rows_,rows_;std::vector<Point> points_,scan_points_,live_points_;
     std::optional<Row> target_;std::optional<Point> point_target_;std::optional<Kill> kill_;std::deque<Row> kill_queue_;
     std::optional<Round> round_;

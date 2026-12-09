@@ -16,6 +16,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace cabbird::azur {
 namespace {
@@ -210,6 +211,18 @@ struct PlayerMotionState {
     const il2cpp::MethodInfo *ground_method{}, *get_movement{}, *get_manager{};
     const il2cpp::MethodInfo *get_position{}, *set_position{}, *set_velocity{}, *clear_forces{}, *set_collision_flags{};
     il2cpp::FieldInfo *manager_controller{}, *controller_player{}, *check{}, *ground{};
+    il2cpp::FieldInfo *data_character{}, *data_control{}, *data_move{}, *data_version{};
+    il2cpp::FieldInfo *gravity_counter{}, *move_gravity{};
+    const il2cpp::MethodInfo *get_movement_enabled{}, *set_movement_enabled{};
+    const il2cpp::MethodInfo *get_character_gravity{}, *set_character_gravity{}, *set_control_gravity{};
+    std::size_t move_gravity_size{};
+    struct NoClipState {
+        il2cpp::Il2CppGCHandle data{}, movement{}, component{}, character{}, control{}, move{};
+        std::vector<std::byte> gravity;
+        std::int32_t object_version{}, gravity_counter{};
+        bool movement_enabled{}, character_gravity{}, active{};
+    } no_clip;
+    std::atomic_bool no_clip_active{};
     std::size_t movement_id{};
     PlayerBinding identity;
     std::uint64_t generation{}, next_id{1}, next_order{1};
@@ -295,10 +308,19 @@ struct PlayerMotionState {
         const auto& api = il2cpp::Functions();
         auto* movement = il2cpp::FindClass("Assembly-CSharp.dll",
             "Lens.Gameplay.Modules.BigWorld.CharacterMovement", "CharacterMovement");
+        auto* data = WorldClass("BaseData");
+        auto* character = WorldClass("CharacterControlProperty");
+        auto* control = WorldClass("ControlProperty");
+        auto* move_property = WorldClass("MoveProperty");
         auto* vector = il2cpp::FindClassAnyImage("UnityEngine", "Vector3");
         auto* flags = il2cpp::FindClassAnyImage("UnityEngine", "CollisionFlags");
         std::uint32_t alignment{};
-        if (!movement || !vector || !flags || !api.il2cpp_class_value_size || !api.il2cpp_object_unbox ||
+        if (!movement || !data || !character || !control || !move_property || !vector || !flags ||
+            !api.il2cpp_class_value_size || !api.il2cpp_object_unbox || !api.il2cpp_field_get_flags ||
+            !api.il2cpp_field_get_type || !api.il2cpp_field_get_parent || !api.il2cpp_field_get_name ||
+            !api.il2cpp_field_get_value || !api.il2cpp_field_set_value || !api.il2cpp_class_from_type ||
+            !api.il2cpp_class_is_valuetype || !api.il2cpp_gchandle_new || !api.il2cpp_gchandle_get_target ||
+            !api.il2cpp_gchandle_free ||
             api.il2cpp_class_value_size(vector, &alignment) != sizeof(MotionVector3) ||
             api.il2cpp_class_value_size(flags, &alignment) != sizeof(std::int32_t)) {
             reason = "native no-clip movement value types are incompatible"; return false;
@@ -308,10 +330,154 @@ struct PlayerMotionState {
         set_velocity = MotionMethod(api, movement, "set_velocity", "System.Void", {"UnityEngine.Vector3"});
         clear_forces = MotionMethod(api, movement, "ClearAccumulatedForces", "System.Void", {});
         set_collision_flags = MotionMethod(api, movement, "set_collisionFlags", "System.Void", {"UnityEngine.CollisionFlags"});
-        if (!position || !set_position || !set_velocity || !clear_forces || !set_collision_flags) {
+        data_character = il2cpp::FindField(data, "<characterControlProperty>k__BackingField");
+        data_control = il2cpp::FindField(data, "<controlProperty>k__BackingField");
+        data_move = il2cpp::FindField(data, "<moveProperty>k__BackingField");
+        data_version = il2cpp::FindField(data, "<version>k__BackingField");
+        gravity_counter = il2cpp::FindField(control, "canUseGravityCounter");
+        move_gravity = il2cpp::FindField(move_property, "<gravity>k__BackingField");
+        const auto field_matches = [&](il2cpp::FieldInfo* field, std::string_view type, std::size_t size) {
+            if (!field || (api.il2cpp_field_get_flags(field) & 0x10u) != 0 ||
+                il2cpp::TypeName(api.il2cpp_field_get_type(field)) != type) return false;
+            const auto owner = api.il2cpp_field_get_parent(field);
+            const auto* name = api.il2cpp_field_get_name(field);
+            return owner && name && il2cpp::ResolveInstanceField(owner, name, size).offset.has_value();
+        };
+        auto* gravity_type = move_gravity ? api.il2cpp_class_from_type(api.il2cpp_field_get_type(move_gravity)) : nullptr;
+        std::uint32_t gravity_alignment{};
+        const auto gravity_size = gravity_type && api.il2cpp_class_is_valuetype(gravity_type)
+            ? api.il2cpp_class_value_size(gravity_type, &gravity_alignment) : 0;
+        const bool properties_ready =
+            field_matches(data_character, "Lens.Gameplay.Modules.BigWorld.CharacterControlProperty", sizeof(void*)) &&
+            field_matches(data_control, "Lens.Gameplay.Modules.BigWorld.ControlProperty", sizeof(void*)) &&
+            field_matches(data_move, "Lens.Gameplay.Modules.BigWorld.MoveProperty", sizeof(void*)) &&
+            field_matches(data_version, "System.Int32", sizeof(std::int32_t)) &&
+            field_matches(gravity_counter, "System.Int32", sizeof(std::int32_t)) && gravity_size > 0 &&
+            field_matches(move_gravity, "Lens.Gameplay.Modules.BigWorld.MyFloat", static_cast<std::size_t>(gravity_size));
+        if (!position || !set_position || !set_velocity || !clear_forces || !set_collision_flags || !properties_ready) {
             reason = "native no-clip movement metadata shape is incompatible"; return false;
         }
+        get_movement_enabled = MotionMethod(api, character, "get_enableMovement", "System.Boolean", {});
+        set_movement_enabled = MotionMethod(api, character, "EnableMovement", "System.Void", {"System.Boolean"});
+        get_character_gravity = MotionMethod(api, character, "get_applyGravity", "System.Boolean", {});
+        set_character_gravity = MotionMethod(api, character, "EnableGravity", "System.Void", {"System.Boolean"});
+        set_control_gravity = MotionMethod(api, control, "SetCanUseGravity", "System.Void", {"System.Boolean"});
+        if (!get_movement_enabled || !set_movement_enabled || !get_character_gravity ||
+            !set_character_gravity || !set_control_gravity) {
+            reason = "native no-clip gravity metadata shape is incompatible"; return false;
+        }
+        move_gravity_size = static_cast<std::size_t>(gravity_size);
         get_position = position;
+        return true;
+    }
+    void FreeNoClipRoots(NoClipState& saved) noexcept {
+        const auto& api = il2cpp::Functions();
+        for (auto* handle : {&saved.data, &saved.movement, &saved.component, &saved.character, &saved.control, &saved.move}) {
+            if (*handle && api.il2cpp_gchandle_free) api.il2cpp_gchandle_free(*handle);
+            *handle = nullptr;
+        }
+    }
+    bool InvokeBool(const il2cpp::Api& api, const il2cpp::MethodInfo* method,
+        il2cpp::Il2CppObject* self, bool& value) {
+        il2cpp::Il2CppObject* exception{};
+        auto* boxed = api.il2cpp_runtime_invoke(method, self, nullptr, &exception);
+        if (exception || !boxed) return false;
+        const auto* unboxed = api.il2cpp_object_unbox(boxed);
+        if (!unboxed) return false;
+        std::memcpy(&value, unboxed, sizeof(value));
+        return true;
+    }
+    bool InvokeBoolSetter(const il2cpp::Api& api, const il2cpp::MethodInfo* method,
+        il2cpp::Il2CppObject* self, bool value) {
+        il2cpp::Il2CppObject* exception{};
+        void* arguments[]{&value};
+        api.il2cpp_runtime_invoke(method, self, arguments, &exception);
+        return exception == nullptr;
+    }
+    void RestoreNoClip() noexcept {
+        auto& saved = no_clip;
+        if (!saved.active) return;
+        const auto& api = il2cpp::Functions();
+        auto* data = api.il2cpp_gchandle_get_target(saved.data);
+        auto* movement = api.il2cpp_gchandle_get_target(saved.movement);
+        auto* character = api.il2cpp_gchandle_get_target(saved.character);
+        auto* control = api.il2cpp_gchandle_get_target(saved.control);
+        auto* move = api.il2cpp_gchandle_get_target(saved.move);
+        std::int32_t version{};
+        if (data && movement && character && control && move) {
+            api.il2cpp_field_get_value(data, data_version, &version);
+            if (version == saved.object_version) {
+                il2cpp::Il2CppObject* exception{};
+                bool enabled = true;
+                void* arguments[]{&enabled};
+                api.il2cpp_runtime_invoke(set_control_gravity, control, arguments, &exception);
+                api.il2cpp_field_set_value(control, gravity_counter, &saved.gravity_counter);
+                exception = nullptr;
+                arguments[0] = &saved.character_gravity;
+                api.il2cpp_runtime_invoke(set_character_gravity, character, arguments, &exception);
+                exception = nullptr;
+                arguments[0] = &saved.movement_enabled;
+                api.il2cpp_runtime_invoke(set_movement_enabled, character, arguments, &exception);
+                api.il2cpp_field_set_value(move, move_gravity, saved.gravity.data());
+            }
+        }
+        saved.active = false;
+        no_clip_active.store(false, std::memory_order_release);
+        FreeNoClipRoots(saved);
+        saved.gravity.clear();
+    }
+    bool OwnsNoClipMovement(il2cpp::Il2CppObject* movement) const noexcept {
+        const auto& api = il2cpp::Functions();
+        return no_clip.active && api.il2cpp_gchandle_get_target(no_clip.movement) == movement;
+    }
+    bool OwnsNoClipComponent(il2cpp::Il2CppObject* component) const noexcept {
+        const auto& api = il2cpp::Functions();
+        return no_clip.active && api.il2cpp_gchandle_get_target(no_clip.component) == component;
+    }
+    bool ApplyNoClip(const Intent& intent) {
+        const auto& api = il2cpp::Functions();
+        auto* current_data = reinterpret_cast<il2cpp::Il2CppObject*>(intent.player.data);
+        if (no_clip.active && api.il2cpp_gchandle_get_target(no_clip.data) == current_data &&
+            no_clip.object_version == intent.player.object_version) return true;
+        RestoreNoClip();
+
+        NoClipState saved;
+        auto* movement = reinterpret_cast<il2cpp::Il2CppObject*>(intent.movement);
+        auto* component = reinterpret_cast<il2cpp::Il2CppObject*>(intent.component);
+        il2cpp::Il2CppObject *character{}, *control{}, *move{};
+        api.il2cpp_field_get_value(current_data, data_character, &character);
+        api.il2cpp_field_get_value(current_data, data_control, &control);
+        api.il2cpp_field_get_value(current_data, data_move, &move);
+        if (!component || !character || !control || !move) return false;
+        const auto root = [&](il2cpp::Il2CppObject* object, il2cpp::Il2CppGCHandle& handle) {
+            handle = api.il2cpp_gchandle_new(object, false);
+            return handle != nullptr;
+        };
+        if (!root(current_data, saved.data) || !root(movement, saved.movement) || !root(component, saved.component) ||
+            !root(character, saved.character) || !root(control, saved.control) || !root(move, saved.move)) {
+            FreeNoClipRoots(saved); return false;
+        }
+        api.il2cpp_field_get_value(current_data, data_version, &saved.object_version);
+        api.il2cpp_field_get_value(control, gravity_counter, &saved.gravity_counter);
+        saved.gravity.resize(move_gravity_size);
+        api.il2cpp_field_get_value(move, move_gravity, saved.gravity.data());
+        if (!InvokeBool(api, get_movement_enabled, character, saved.movement_enabled) ||
+            !InvokeBool(api, get_character_gravity, character, saved.character_gravity)) {
+            FreeNoClipRoots(saved); return false;
+        }
+        saved.active = true;
+        no_clip = std::move(saved);
+        no_clip_active.store(true, std::memory_order_release);
+        auto* rooted_character = api.il2cpp_gchandle_get_target(no_clip.character);
+        auto* rooted_control = api.il2cpp_gchandle_get_target(no_clip.control);
+        auto* rooted_move = api.il2cpp_gchandle_get_target(no_clip.move);
+        const auto applied = rooted_character && rooted_control && rooted_move &&
+            InvokeBoolSetter(api, set_control_gravity, rooted_control, false) &&
+            InvokeBoolSetter(api, set_character_gravity, rooted_character, false) &&
+            InvokeBoolSetter(api, set_movement_enabled, rooted_character, false);
+        if (!applied) { RestoreNoClip(); return false; }
+        std::vector<std::byte> zero(move_gravity_size);
+        api.il2cpp_field_set_value(rooted_move, move_gravity, zero.data());
         return true;
     }
     void NoClipMove(il2cpp::Il2CppObject* self, const CabbirdUnityPlayerMotionRequestV1& request, float delta) {
@@ -354,9 +520,13 @@ struct PlayerMotionState {
         try { selected = lease && state->Select(reinterpret_cast<std::uintptr_t>(self), false, intent); }
         catch (...) { selected = false; }
         try {
+            if (lease && GetCurrentThreadId() == state->game_thread &&
+                (!selected || intent.request.mode != CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY) &&
+                state->OwnsNoClipMovement(self))
+                state->RestoreNoClip();
             if (selected && intent.request.mode == CABBIRD_UNITY_PLAYER_MOTION_V1_HOLD_POSITION) return 0;
             if (selected && intent.request.mode == CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY) {
-                state->NoClipMove(self, intent.request, delta);
+                if (!state->ApplyNoClip(intent)) return state->original_move(self, velocity, delta, method);
                 return 0;
             }
             MotionVector3 override_velocity;
@@ -380,6 +550,15 @@ struct PlayerMotionState {
         try { selected = lease && state->Select(reinterpret_cast<std::uintptr_t>(self), true, intent); }
         catch (...) { selected = false; }
         try {
+            if (lease && GetCurrentThreadId() == state->game_thread &&
+                (!selected || intent.request.mode != CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY) &&
+                state->OwnsNoClipComponent(self))
+                state->RestoreNoClip();
+            // RunState stops calling Move when native movement is disabled.
+            // Advance flight once here, independently of the character FSM.
+            if (selected && intent.request.mode == CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY &&
+                state->ApplyNoClip(intent))
+                state->NoClipMove(reinterpret_cast<il2cpp::Il2CppObject*>(intent.movement), intent.request, delta);
             if (selected && intent.request.mode != CABBIRD_UNITY_PLAYER_MOTION_V1_OVERRIDE_VELOCITY)
                 GuardRecoveryTick(il2cpp::Functions(), state->check, state->original_tick, self, delta, method);
             else state->original_tick(self, delta, method);
@@ -466,14 +645,20 @@ bool PlayerMotionCoordinator::Update(CabbirdGenerationHandleV1 handle,
     PlayerMotionState::Intent updated;
     updated.request = request;
     if (!active->Target(updated, reason)) return false;
-    std::scoped_lock lock(active->mutex);
-    const auto found = active->intents.find(handle.id);
-    if (found == active->intents.end()) return false;
-    const auto& old = found->second;
-    if (old.player.entity != updated.player.entity || old.player.object_index != updated.player.object_index ||
-        old.player.object_version != updated.player.object_version) return false;
-    updated.order = active->next_order++;
-    found->second = updated;
+    bool restore{};
+    {
+        std::scoped_lock lock(active->mutex);
+        const auto found = active->intents.find(handle.id);
+        if (found == active->intents.end()) return false;
+        const auto& old = found->second;
+        if (old.player.entity != updated.player.entity || old.player.object_index != updated.player.object_index ||
+            old.player.object_version != updated.player.object_version) return false;
+        restore = old.request.mode == CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY &&
+            updated.request.mode != CABBIRD_UNITY_PLAYER_MOTION_V1_NO_CLIP_VELOCITY;
+        updated.order = active->next_order++;
+        found->second = updated;
+    }
+    if (restore && GetCurrentThreadId() == active->game_thread) active->RestoreNoClip();
     return true;
 }
 bool PlayerMotionCoordinator::Release(CabbirdGenerationHandleV1 handle) noexcept {
@@ -484,12 +669,17 @@ bool PlayerMotionCoordinator::Release(CabbirdGenerationHandleV1 handle) noexcept
 }
 void PlayerMotionCoordinator::Invalidate() noexcept {
     const auto active = state_.load(std::memory_order_acquire);
-    if (active) { std::scoped_lock lock(active->mutex); active->intents.clear(); }
+    if (active) {
+        if (GetCurrentThreadId() == active->game_thread) active->RestoreNoClip();
+        std::scoped_lock lock(active->mutex); active->intents.clear();
+    }
 }
 bool PlayerMotionCoordinator::Stop(std::chrono::milliseconds timeout) noexcept {
     const auto state = state_.load(std::memory_order_acquire);
     if (!state) return true;
     Invalidate();
+    if (GetCurrentThreadId() == state->game_thread) state->RestoreNoClip();
+    else if (state->no_clip_active.load(std::memory_order_acquire)) return false;
     if (!state->hooks->RemoveOwner(kMotionOwner, state->generation, timeout)) return false;
     auto expected = state;
     static_cast<void>(g_motion_owner.compare_exchange_strong(expected, {}));

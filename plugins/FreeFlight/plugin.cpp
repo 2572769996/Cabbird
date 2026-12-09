@@ -196,6 +196,12 @@ std::string HotkeyName(Context& c) {
 }
 bool ReleaseMotion(Context& c) noexcept {
     if (!c.motionLease.id) return true;
+    if (c.motionEntity) {
+        CabbirdUnityPlayerMotionRequestV1 restore{sizeof(restore)};
+        restore.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_OVERRIDE_VELOCITY;
+        restore.entity_id = c.motionEntity;
+        static_cast<void>(c.motion->update(c.motion->user, c.motionLease, &restore));
+    }
     const auto status = c.motion->release(c.motion->user, c.motionLease);
     if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return false;
     c.motionLease = {};
@@ -229,6 +235,10 @@ bool BindCamera(Context& c, const Runtime& runtime) {
 }
 bool Key(const CabbirdInputSnapshotV1& input, unsigned key) {
     return (input.keys[key / 8U] & (1U << (key % 8U))) != 0;
+}
+bool HasFlightInput(const CabbirdInputSnapshotV1& input) {
+    return Key(input, 'W') || Key(input, 'A') || Key(input, 'S') || Key(input, 'D') ||
+        Key(input, VK_SPACE) || Key(input, VK_CONTROL) || Key(input, VK_LCONTROL) || Key(input, VK_RCONTROL);
 }
 void DrawHotkey(Context& c) {
     if (c.capturingHotkey) {
@@ -280,7 +290,7 @@ Vector3 Direction(const CabbirdInputSnapshotV1& input, Vector3 forward, bool foc
     if (magnitude > 1) { value.x /= magnitude; value.y /= magnitude; value.z /= magnitude; }
     return value;
 }
-struct CameraWork { Context* context; Vector3 velocity; };
+struct CameraWork { Context* context; CabbirdInputSnapshotV1 input; Vector3 velocity; };
 CabbirdStatusV1 CABBIRD_CALL ReadCamera(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
     try {
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 1) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
@@ -303,9 +313,7 @@ CabbirdStatusV1 CABBIRD_CALL ReadCamera(void* raw, const CabbirdIl2CppApiV1* api
         if (!runtime.Invoke(c.focused, nullptr, nullptr, &focus) || !focus) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto* focused = static_cast<const bool*>(api->il2cpp_object_unbox(focus));
         if (!focused) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        CabbirdInputSnapshotV1 input{sizeof(input)};
-        if (!Succeeded(c.input->snapshot(c.input->user, &input))) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        work.velocity = Direction(input, direction, *focused);
+        work.velocity = Direction(work.input, direction, *focused);
         const auto speed = c.speed.load();
         work.velocity.x *= speed; work.velocity.y *= speed; work.velocity.z *= speed;
         return Ok();
@@ -322,8 +330,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         }
         if (!EnsureSummonGuard(c)) { static_cast<void>(ReleaseMotion(c)); return; }
         if (c.motionLease.id && c.motionEntity != player.entity_id && !ReleaseMotion(c)) return;
-        CameraWork work{&c};
-        if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, ReadCamera, &work))) {
+        CabbirdInputSnapshotV1 input{sizeof(input)};
+        if (!Succeeded(c.input->snapshot(c.input->user, &input))) {
+            static_cast<void>(ReleaseMotion(c));
+            return;
+        }
+        CameraWork work{&c, input};
+        if (HasFlightInput(input) && !Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, ReadCamera, &work))) {
             static_cast<void>(ReleaseMotion(c));
             LogOnce(c, 2, "log.layout", "Free Flight: camera metadata or runtime is unavailable.");
             return;

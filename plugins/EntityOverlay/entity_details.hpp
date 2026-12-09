@@ -21,9 +21,14 @@ struct MapMark {
     bool active{}, complete{};
 };
 struct ProjectedMark {
-    MapMark mark;
+    const MapMark* mark{};
     Vec3 screen;
     float screenHeight{};
+};
+struct MapCandidate {
+    const MapMark* mark{};
+    double squared{};
+    std::size_t order{};
 };
 // Unity's documented Matrix4x4 value uses column-major storage
 struct Matrix4 { float values[16]{}; };
@@ -140,13 +145,14 @@ public:
         }
     }
 
-    std::vector<ProjectedMark> ProjectMap(const Runtime& runtime, const double origin[3], float maximumDistance,
-                                         bool chests, bool items, bool monsters, bool teleport) {
-        std::vector<ProjectedMark> projected;
-        if (marks_.empty()) return projected;
+    // Returned pointers remain valid until the next ScanMap or ResetMap call.
+    const std::vector<ProjectedMark>& ProjectMap(const Runtime& runtime, const double origin[3], float maximumDistance,
+                                                  bool chests, bool items, bool monsters, bool teleport) {
+        projected_.clear();
+        if (marks_.empty()) return projected_;
         Root camera(runtime, metadata_.Invoke(runtime, metadata_.Resolve(runtime,
             metadata_.Find(runtime, "UnityEngine.Camera"), "get_main", "UnityEngine.Camera", {}, true)));
-        if (!camera.get()) return projected;
+        if (!camera.get()) return projected_;
         const auto width = metadata_.Value<std::int32_t>(runtime, camera.get(), "get_pixelWidth", "System.Int32");
         const auto height = metadata_.Value<std::int32_t>(runtime, camera.get(), "get_pixelHeight", "System.Int32");
         const auto view = metadata_.Value<Matrix4>(runtime, camera.get(), "get_worldToCameraMatrix", "UnityEngine.Matrix4x4");
@@ -156,22 +162,33 @@ public:
             const double dx = mark.position.x - origin[0], dy = mark.position.y - origin[1], dz = mark.position.z - origin[2];
             return dx * dx + dy * dy + dz * dz;
         };
-        std::vector<const MapMark*> ordered;
-        ordered.reserve(marks_.size());
-        for (const auto& mark : marks_) ordered.push_back(&mark);
-        std::stable_sort(ordered.begin(), ordered.end(), [&](const auto* first, const auto* second) {
-            return squared(*first) < squared(*second);
-        });
-        bool projectionValidated{};
-        for (const auto* entry : ordered) {
-            const auto& mark = *entry;
+        candidates_.clear();
+        if (candidates_.capacity() < marks_.size()) candidates_.reserve(marks_.size());
+        const double maximumSquared = static_cast<double>(maximumDistance) * maximumDistance;
+        for (std::size_t index{}; index < marks_.size(); ++index) {
+            const auto& mark = marks_[index];
             if (mark.group != 6 && (!mark.active || mark.complete)) continue;
             if ((mark.group <= 2 && !chests) || ((mark.group == 3 || mark.group == 4 || mark.group == 7) && !items) ||
                 (mark.group == 5 && !monsters) || (mark.group == 6 && !teleport)) continue;
-            const auto distance = std::sqrt(squared(mark));
-            if (!std::isfinite(distance) || (maximumDistance > 0 && distance > maximumDistance)) continue;
+            const auto distanceSquared = squared(mark);
+            if (!std::isfinite(distanceSquared) || (maximumDistance > 0 && distanceSquared > maximumSquared)) continue;
+            candidates_.push_back({&mark, distanceSquared, index});
+        }
+        const auto nearer = [](const MapCandidate& first, const MapCandidate& second) {
+            return first.squared != second.squared ? first.squared < second.squared : first.order < second.order;
+        };
+        const auto count = std::min<std::size_t>(candidates_.size(), 256);
+        if (candidates_.size() > count)
+            std::partial_sort(candidates_.begin(), candidates_.begin() + count, candidates_.end(), nearer);
+        else
+            std::sort(candidates_.begin(), candidates_.end(), nearer);
+        if (projected_.capacity() < 256) projected_.reserve(256);
+        bool projectionValidated{};
+        const auto appendProjected = [&](std::size_t index) {
+            const auto& entry = candidates_[index];
+            const auto& mark = *entry.mark;
             const auto screen = ProjectPoint(mark.position, view, projection, static_cast<float>(width), static_cast<float>(height));
-            if (!std::isfinite(screen.x) || !std::isfinite(screen.y) || !std::isfinite(screen.z)) continue;
+            if (!std::isfinite(screen.x) || !std::isfinite(screen.y) || !std::isfinite(screen.z)) return;
             if (screen.z > 0 && !projectionValidated) {
                 auto point = mark.position;
                 void* args[]{&point};
@@ -182,10 +199,18 @@ public:
                     std::abs(native.z - screen.z) < 0.01f, "Map projection does not match the active camera");
                 projectionValidated = true;
             }
-            projected.push_back({mark, screen, static_cast<float>(height)});
-            if (projected.size() >= 256) break;
+            projected_.push_back({&mark, screen, static_cast<float>(height)});
+        };
+        for (std::size_t index{}; index < count; ++index) {
+            appendProjected(index);
+            if (projected_.size() >= 256) break;
         }
-        return projected;
+        if (projected_.size() < 256 && count < candidates_.size()) {
+            std::sort(candidates_.begin() + count, candidates_.end(), nearer);
+            for (std::size_t index = count; index < candidates_.size() && projected_.size() < 256; ++index)
+                appendProjected(index);
+        }
+        return projected_;
     }
     void ResetMap() {
         marks_.clear(); pending_.clear(); seen_.clear(); category_ = 0; index_ = 0;
@@ -266,5 +291,7 @@ private:
     std::uintptr_t mapIdentity_{}; // Compared for scene identity; never dereferenced
     std::size_t category_{};
     std::chrono::steady_clock::time_point nextScan_;
+    std::vector<MapCandidate> candidates_;
+    std::vector<ProjectedMark> projected_;
 };
 } // namespace entity_overlay

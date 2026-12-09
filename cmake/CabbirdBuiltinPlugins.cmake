@@ -212,13 +212,6 @@ cabbird_add_plugin(Collectibles
     PACKAGE_NAME Collectibles)
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
-cabbird_add_plugin(KiboRelease
-    SOURCES plugins/KiboRelease/plugin.cpp
-            plugins/KiboRelease/release_assist.cpp
-            plugins/KiboRelease/release_scan.cpp
-    MANIFEST plugins/KiboRelease/manifest.json
-    PACKAGE_NAME KiboRelease)
-target_link_libraries(KiboRelease PRIVATE nlohmann_json::nlohmann_json)
 cabbird_add_plugin(BetterPose
     SOURCES plugins/BetterPose/plugin.cpp plugins/BetterPose/mmd_retarget.cpp
     MANIFEST plugins/BetterPose/manifest.json
