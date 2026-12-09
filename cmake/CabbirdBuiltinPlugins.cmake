@@ -34,6 +34,21 @@ cabbird_add_plugin(HomeInventory
     PACKAGE_NAME HomeInventory)
 target_link_libraries(HomeInventory PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeInventory PRIVATE /utf-8)
+cabbird_add_plugin(HomeKiboPlanner
+    SOURCES plugins/HomeKiboPlanner/plugin.cpp
+            plugins/HomeKiboPlanner/home_plan.cpp
+            plugins/HomeKiboPlanner/home_scan.cpp
+            plugins/HomeKiboPlanner/home_dispatch.cpp
+            plugins/HomeKiboPlanner/home_mcp.cpp
+    MANIFEST plugins/HomeKiboPlanner/manifest.json
+    PACKAGE_NAME HomeKiboPlanner)
+target_link_libraries(HomeKiboPlanner PRIVATE nlohmann_json::nlohmann_json)
+get_target_property(home_kibo_compile_options HomeKiboPlanner COMPILE_OPTIONS)
+list(REMOVE_ITEM home_kibo_compile_options /EHsc)
+set_property(TARGET HomeKiboPlanner PROPERTY COMPILE_OPTIONS "${home_kibo_compile_options}")
+target_compile_options(HomeKiboPlanner PRIVATE /utf-8 /EHa)
+set_property(TARGET HomeKiboPlanner PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+
 cabbird_add_plugin(HomeAutomation
     SOURCES plugins/HomeAutomation/plugin.cpp
     MANIFEST plugins/HomeAutomation/manifest.json

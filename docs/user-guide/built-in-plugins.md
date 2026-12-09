@@ -38,6 +38,7 @@
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生仓库奇波，并导出包裹、家园与奇波数据 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
+| 家园奇波排班（Home Kibo Planner） | `cabbird.home-kibo-planner` | 帕鲁 | 扫描家园岗位、推荐并执行派驻、一键撤回在岗奇波 |
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
 | 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
@@ -114,6 +115,7 @@
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
+| 家园奇波排班 | `config-home-kibo-planner-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -129,6 +131,14 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 松开后恢复当前保存设置；操作类快捷键按下执行一次。绑定保存在各插件配置目录的 `config-feature-hotkeys.json`，
 临时按住状态不写入功能设置。
 快捷键被其他插件占用时，只跳过冲突的绑定，插件仍可正常启用，其余快捷键和窗口操作不受影响。
+
+## 家园奇波排班（Home Kibo Planner）
+
+在家园场景扫描奇波与岗位，检查推荐后选择「执行推荐派驻」。全岗位模式覆盖插件支持的岗位。精简常驻模式保留采集、投食及耕作，并可单独启用磨坊和最多三个孵化岗位。切换到精简模式后执行推荐会撤回精简方案未保留的岗位。可随时选择「一键清空在岗奇波」。
+
+生产岗可以优先效率或优先材料返还。伐木、采矿、投食与耕作保持效率优先。模式、磨坊、孵化和生产岗优先级都会保存。
+
+开发者模式下，从插件窗口打开「MCP 连接页」获取本次运行的客户端连接配置。连接凭据随插件重新加载更新。
 
 ## Special Kibo Markers
 
