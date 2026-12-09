@@ -28,7 +28,12 @@ struct Settings {
     int allowUnknown{1};
     std::uint32_t ball{0};          // 0 = automatic
     std::uint32_t allowedBalls{0};  // bit i = kCardIds[i]; 0 = every card
+    int shinyPrismatic{0};          // plain shiny kibo: prismatic card first while in stock
     float tpDelay{1.5f};
+    float tpLoadSeconds{8.f};  // teleport: longest hold above the target while its colliders load
+    int tpRetries{3};          // route stop: teleports until the player is there
+    float tpRetryGap{1.f};     // route stop: pause before teleporting again (s)
+    int smallWindow{0};        // windowed 800 x 600 while capturing, the previous mode back afterwards
     float capDelay{3.f};
     int skipAir{0};
     int skipBoss{1};
@@ -96,7 +101,12 @@ void VisitSettings(Self& settings, Visitor&& field) {
     field("allowUnknown", settings.allowUnknown);
     field("ball", settings.ball);
     field("allowedBalls", settings.allowedBalls);
+    field("shinyPrismatic", settings.shinyPrismatic);
     field("tpDelay", settings.tpDelay);
+    field("tpLoadSeconds", settings.tpLoadSeconds);
+    field("tpRetries", settings.tpRetries);
+    field("tpRetryGap", settings.tpRetryGap);
+    field("smallWindow", settings.smallWindow);
     field("capDelay", settings.capDelay);
     field("skipAir", settings.skipAir);
     field("skipBoss", settings.skipBoss);

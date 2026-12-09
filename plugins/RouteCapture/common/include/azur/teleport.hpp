@@ -62,10 +62,10 @@ public:
     // True when the last finished transfer placed the player on the sampled ground.
     bool Landed() const noexcept { return landed_; }
 
-    // Kibo GroundTeleport(). Lands immediately when the target ground is already loaded,
-    // otherwise holds above the target and finishes from Tick().
+    // Kibo GroundTeleport(). Holds above the target and lands from Tick() once the game reports the
+    // colliders of the target block as loaded; after load_seconds it lands without that report.
     void Start(const Managed& m, const Mover& mover, PositionHold& hold, Vec3 target, bool has_height,
-               float search_height);
+               float search_height, float load_seconds);
     void Tick(const Managed& m, const Mover& mover, PositionHold& hold);
     // Restores the position checks; safe to call when nothing is pending.
     void Cancel(const Managed& m, PositionHold& hold);
@@ -81,7 +81,7 @@ private:
         bool active{}, has_height{}, checks_owned{}, original_check{};
         Vec3 target{}, hold{};
         float search_height{200};
-        std::uint64_t started{};
+        std::uint64_t started{}, deadline{};
         unsigned frame{};
         std::int32_t world{};
         Object* component{};
@@ -96,10 +96,13 @@ private:
     bool Surface(const Managed& m, Vec3 target, float search, bool hint_known, float hint, Vec3& out) const;
     bool Sample(const Managed& m, Vec3 target, bool known_height, float search, bool require_collision,
                 Vec3& out) const;
+    // The game's collider streaming follows the player; true once it has seen `at` and the block there is loaded.
+    bool CollidersLoaded(const Managed& m, Vec3 at) const;
 
     bool bound_{}, landed_{}, exploration_hold_{};
-    std::int32_t collision_mask_{};
-    Field *controller_{}, *check_{};
+    std::int32_t collision_mask_{}, block_not_loaded_{};
+    Field *controller_{}, *check_{}, *collider_streaming_{}, *tracing_{};
+    const Method *scene_instance_{}, *stream_loaded_{};
     const Method *position_manager_{}, *my_component_{}, *manager_check_{}, *component_check_{};
     const Method *vertical_nav_{}, *vertical_{}, *sample_{}, *align_{}, *nearest_nav_{}, *height_{};
     Transfer transfer_;
