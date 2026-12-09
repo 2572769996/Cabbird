@@ -163,7 +163,7 @@
     "collection.waypoints": "傳送點",
     "collection.facilities": "釣魚與野外設施",
     "farm.title": "自動採集巡迴",
-    "farm.keyword": "採集名稱或 ID",
+    "farm.keyword": "採集名稱或 ID（多個用空格分隔）",
     "farm.settle": "落地後等待（秒）",
     "farm.stay": "每個目標最多停留（秒）",
     "farm.start": "開始自動採集",

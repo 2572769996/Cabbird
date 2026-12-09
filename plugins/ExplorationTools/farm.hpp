@@ -220,7 +220,7 @@ public:
                 check(keys[group], names[group], selected);
                 desired_.groups = selected ? desired_.groups | (1 << group) : desired_.groups & ~(1 << group);
             }
-            if (ui->input_text && ui->input_text(ui->user, sdk::StringView(text_->Text("farm.keyword", "Collection name or ID")), keyword_.data(), keyword_.size(), 0)) desired_.keyword = keyword_.data();
+            if (ui->input_text && ui->input_text(ui->user, sdk::StringView(text_->Text("farm.keyword", "Collection names or IDs (separate with spaces)")), keyword_.data(), keyword_.size(), 0)) desired_.keyword = keyword_.data();
             slider("farm.settle", "Settle after landing (s)", desired_.settle, 0.5f, 10);
             slider("farm.stay", "Maximum time per target (s)", desired_.stay, 1.5f, 120);
             const auto action = [&](const char* key, const char* english, Action command) {
@@ -268,6 +268,28 @@ private:
             effective_.pickRange,effective_.pickInterval,effective_.aura,effective_.auraTargets,effective_.auraHits,effective_.auraFlash,effective_.auraColorful,effective_.auraIdle,effective_.auraRadius,effective_.auraInterval};
     }
     static std::string Fold(std::string value){for(auto& ch:value)if(ch>='A'&&ch<='Z')ch=static_cast<char>(ch-'A'+'a');return value;}
+    // Splits the keyword field into several terms: ASCII space/comma/semicolon/pipe and the full-width
+    // forms people type with a CJK IME (U+3000 space, U+FF0C comma, U+3001 enumeration comma, U+FF1B semicolon).
+    static std::vector<std::string> Keywords(const std::string& value){
+        std::vector<std::string> terms;std::string term;
+        const auto flush=[&]{if(!term.empty()){terms.push_back(Fold(term));term.clear();}};
+        for(std::size_t i=0;i<value.size();){
+            const auto c=static_cast<unsigned char>(value[i]);
+            if(c==' '||c=='\t'||c==','||c==';'||c=='|'){flush();++i;continue;}
+            if(i+2<value.size()){
+                const std::string_view three(value.data()+i,3);
+                if(three=="\xE3\x80\x80"||three=="\xEF\xBC\x8C"||three=="\xE3\x80\x81"||three=="\xEF\xBC\x9B"){flush();i+=3;continue;}
+            }
+            term.push_back(value[i]);++i;
+        }
+        flush();return terms;
+    }
+    static bool MatchesAny(const std::vector<std::string>& keywords,const std::string& name,int id){
+        if(keywords.empty())return true;
+        const auto folded=Fold(name);const auto idText=std::to_string(id);
+        for(const auto& keyword:keywords)if(folded.find(keyword)!=std::string::npos||idText.find(keyword)!=std::string::npos)return true;
+        return false;
+    }
     void Traverse(exploration::Access& a,exploration::Targets& targets,const CabbirdUnityPlayerSnapshotV1& player,ULONGLONG now){
         if(phase_==Phase::Seek){
             // Give an interrupted teleport time to settle before sending a new one.
@@ -278,7 +300,7 @@ private:
                 return;
             }
             const Vec3 origin{static_cast<float>(player.position[0]),static_cast<float>(player.position[1]),static_cast<float>(player.position[2])};
-            const auto candidates=targets.FarmRows(a);const auto keyword=Fold(runKeyword_);
+            const auto candidates=targets.FarmRows(a);const auto keywords=Keywords(runKeyword_);
             const auto active=effects_.ActiveIds(scene_);
             const exploration::Target* selected{};double nearest=std::numeric_limits<double>::infinity();int remaining{};
             int skipGroup{},skipVisited{},skipComplete{},skipWorker{},skipInactive{},skipSpot{},skipKeyword{};
@@ -292,7 +314,7 @@ private:
                 if(!target.active&&distance<=1600){++skipInactive;continue;}
                 if(!target.spot&&target.id>0&&exploration::Complete(a,target.id)){++skipComplete;continue;}
                 if(!target.spot&&target.id>0&&!exploration::Active(a,target.id)&&distance<=1600){++skipInactive;continue;}
-                if(!keyword.empty()&&Fold(target.name).find(keyword)==std::string::npos&&std::to_string(target.id).find(keyword)==std::string::npos){++skipKeyword;continue;}
+                if(!MatchesAny(keywords,target.name,target.id)){++skipKeyword;continue;}
                 ++remaining;if(distance<nearest){selected=&target;nearest=distance;}
             }
             if(!selected){

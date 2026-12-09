@@ -163,7 +163,7 @@
     "collection.waypoints": "传送点",
     "collection.facilities": "钓鱼与野外设施",
     "farm.title": "自动采集巡回",
-    "farm.keyword": "采集名称或 ID",
+    "farm.keyword": "采集名称或 ID（多个用空格分隔）",
     "farm.settle": "落地后等待（秒）",
     "farm.stay": "每个目标最多停留（秒）",
     "farm.start": "开始自动采集",
