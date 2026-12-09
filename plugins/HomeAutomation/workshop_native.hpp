@@ -8,7 +8,7 @@
 //   GetDefaultGradeMaterials(recipe, quality) is the game's own set of same-quality materials.
 // - Goods: the goods page of the workbench and the studio. Outputs of the goods item type are goods; boards,
 //   ingots and flours on that page are raw materials and are left out. ReqNormalProductStart orders them.
-// Cooking and goods orders go out one at a time and count as taken once a material drops or a queue grows.
+// Cooking and goods orders go out one at a time and are confirmed against the destination's product queue.
 #include "mill_native.hpp"
 
 #include <algorithm>
@@ -178,11 +178,13 @@ public:
         const auto stakes = Find(r);
         int collected{}, sent{};
         if (collect) {
+            std::set<std::uint64_t> active;
             for (const auto& stake : stakes)
                 for (auto* entry : QueueItems(r, stake.data)) {
-                    if (!Ready(r, entry, now)) continue;
                     const auto guid = r.Read<std::uint32_t>(entry, "guid", "System.UInt32");
                     const auto key = (static_cast<std::uint64_t>(stake.guid) << 32) | guid;
+                    active.insert(key);
+                    if (!Ready(r, entry, now)) continue;
                     if (const auto it = collecting_.find(key); it != collecting_.end() && Seconds(it->second) < confirmWait) continue;
                     collecting_[key] = Clock::now();
                     auto building = stake.guid;
@@ -191,6 +193,7 @@ public:
                         module, {&building, UIntArray(r, {static_cast<int>(guid)}), nullptr});
                     ++collected;
                 }
+            std::erase_if(collecting_, [&](const auto& entry) { return !active.contains(entry.first); });
         }
         // One egg at a time, sent once the last one shows on its stake (in the egg list or the stake queue;
         // the egg list syncs first). An egg still not on the stake after confirmWait was refused.
@@ -333,13 +336,14 @@ public:
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);
-        if (collect) result.collected = Collect(r, module, buildings, now, confirmWait);
         // A confirmed or refused order returns first: the caller takes it off the targets before the next order.
         if (pending_) {
-            int queued = -1;
+            bool confirmed{};
             for (const auto& building : buildings)
-                if (building.guid == pending_->building) queued = static_cast<int>(QueueItems(r, building.data).size());
-            if (Have(r, bag, pending_->item) < pending_->before || queued > pending_->queued) {
+                if (building.guid == pending_->building)
+                    confirmed = mill::OrderAdded(pending_->queue, mill::ProductionQueue(r, building.data),
+                                                pending_->product, pending_->units);
+            if (confirmed) {
                 result.confirmedKey = pending_->key;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
@@ -356,6 +360,7 @@ public:
                 return result;
             }
         }
+        if (collect) result.collected = Collect(r, module, buildings, now, confirmWait);
         std::vector<int> queued;
         bool room{};
         for (const auto& building : buildings) {
@@ -376,9 +381,9 @@ public:
             for (std::size_t i{}; i < buildings.size(); ++i) {
                 const auto& building = buildings[i];
                 if (queued[i] >= MaxQueue(r, module, building.id) || !allowed(building.id, order.recipe)) continue;
-                const auto before = Have(r, bag, order.items.front());
+                auto before = mill::ProductionQueue(r, building.data);
                 Send(r, module, cook, building.guid, order, units);
-                pending_ = Pending{order.key, units, order.items.front(), before, building.guid, queued[i], Clock::now()};
+                pending_ = Pending{order.key, units, order.product, building.guid, std::move(before), Clock::now()};
                 result.outcome = Outcome::Sent;
                 return result;
             }
@@ -389,9 +394,9 @@ public:
 
 private:
     struct Pending {
-        int key{}, units{}, item{}, before{};
+        int key{}, units{}, product{};
         std::uint32_t building{};
-        int queued{};
+        std::vector<mill::ProductionEntry> queue;
         Clock::time_point sent;
     };
     static void Send(Runtime& r, Object* module, bool cook, std::uint32_t building, const Order& order, int units) {
@@ -483,6 +488,12 @@ inline int CookProduct(Runtime& r, int recipe, int quality) {
     for (const auto& output : Pairs(r, row, "get_productId"))
         if (output.size() >= 2 && output[0] == quality) return output[1];
     return 0;
+}
+
+inline int CookProduct(Runtime& r, std::int32_t recipe, const std::vector<int>& selected) {
+    return r.Value<std::int32_t>(r.Invoke(r.Method("Azur.Gameplay.Table.TDProductsMultiQualityTable",
+        "CalculateProductIdFromSelects", "System.Int32", {"System.Int32", "System.UInt32[]"}, true),
+        nullptr, {&recipe, UIntArray(r, selected)}));
 }
 
 // The game's same-quality materials for a recipe, with the items of overridden groups swapped for the

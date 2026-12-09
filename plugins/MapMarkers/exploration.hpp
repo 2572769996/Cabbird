@@ -48,23 +48,22 @@ bool NodeComplete(const Runtime& runtime, Object* row, std::int32_t id, bool cur
     return Value(runtime, method, nullptr, args, complete) && complete;
 }
 
-// Called once per scene during the existing incremental node scan. The row
-// lookup and playable-type lookup are shared by both map modes.
-void ReadMapDetails(const Runtime& runtime, Context& c, std::int32_t scene) {
+// Reacquire the managed list each frame and inspect at most kNodeBudget rows.
+bool ReadMapDetails(const Runtime& runtime, Context& c, std::int32_t scene) {
     ReadCityName(runtime, c, scene);
     auto* table = runtime.FindClassAnyImage("Azur.Gameplay.Table", "TDWorldmapTable");
     const auto* allData = Static(runtime, table, "GetAllData", {"System.Int32"},
         "System.Collections.Generic.List<Azur.Gameplay.Table.TDWorldmap>");
     Object* list{};
     void* args[]{&scene};
-    if (!Invoke(runtime, allData, nullptr, args, list) || !list) return;
+    if (!Invoke(runtime, allData, nullptr, args, list) || !list) return true;
     Root root(runtime, list);
     std::int32_t count{};
     if (!Value(runtime, Member(runtime, root.get(), "get_Count", {}, "System.Int32"),
-            root.get(), nullptr, count) || count <= 0) return;
+            root.get(), nullptr, count) || count <= 0) return true;
     const auto* item = Member(runtime, root.get(), "get_Item", {"System.Int32"},
         "Azur.Gameplay.Table.TDWorldmap");
-    if (!item) return;
+    if (!item) return true;
 
     std::map<std::int32_t, std::vector<std::size_t>> nodes;
     for (std::size_t i{}; i < c.markers_.size(); ++i)
@@ -73,7 +72,8 @@ void ReadMapDetails(const Runtime& runtime, Context& c, std::int32_t scene) {
     const auto* getPlay = Static(runtime, playableTable, "GetData", {"System.Int32"},
         "Azur.Gameplay.Table.TDPlayable");
     std::map<std::int32_t, bool> viewpoints;
-    for (std::int32_t i{}; i < count; ++i) {
+    auto i = c.scanDetailIndex_;
+    for (std::int32_t budget = kNodeBudget; i < count && budget > 0; ++i, --budget) {
         Object* row{};
         void* element[]{&i};
         if (!Invoke(runtime, item, root.get(), element, row) || !row) continue;
@@ -121,6 +121,8 @@ void ReadMapDetails(const Runtime& runtime, Context& c, std::int32_t scene) {
             if (complete) { marker.complete = true; marker.hasProgress = true; }
         }
     }
+    c.scanDetailIndex_ = i < count ? i : 0;
+    return i >= count;
 }
 
 void ReadFinishedPlayables(const Runtime& runtime, Context& c) {

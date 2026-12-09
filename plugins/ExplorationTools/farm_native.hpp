@@ -420,7 +420,9 @@ private:
             const auto state=State(r,map,id);
             if(state.complete){tried_[id]=now+60;it=pending_.erase(it);}
             else if(state.present&&state.step>=static_cast<std::uint32_t>(pending.steps)&&state.hp==0){
-                Interact(r,map,id,pending.tool==0?attacked_:collect_,pending.tool,pending.config,now);tried_[id]=now+12;it=pending_.erase(it);
+                // Set the default cooldown first: Interact() overwrites it with a shorter retry or a longer
+                // cooldown when the game rejects the object, and that choice has to stand.
+                tried_[id]=now+12;Interact(r,map,id,pending.tool==0?attacked_:collect_,pending.tool,pending.config,now);it=pending_.erase(it);
             }else{
                 if(now-pending.at>1.2){StateZero(r,pending.node,pending.tool,pending.config,pending.steps);pending.at=now+.6;}
                 ++it;

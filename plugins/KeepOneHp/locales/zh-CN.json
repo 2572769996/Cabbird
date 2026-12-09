@@ -31,7 +31,6 @@
     "hotkeys.super": "Win",
     "hotkeys.unbound": "未绑定",
     "hotkeys.mouse": "鼠标 {0}",
-    "hotkeys.key-code": "按键 {0}",
-    "settings.boss-note": "BOSS 单位只能额外锁血几秒钟，不知道为什么"
+    "hotkeys.key-code": "按键 {0}"
   }
 }

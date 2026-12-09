@@ -78,6 +78,7 @@ public:
     }
     void BeginFrame(){std::scoped_lock lock(mutex_);effective_=desired_;}
     bool StartRequested()const noexcept{return action_.load()==Action::Start;}
+    bool StopRequested()const noexcept{return action_.load()==Action::Stop;}
     bool Running()const noexcept{return running_;}
     bool Busy()const noexcept{return running_||hold_.id||area_.active;}
     bool Owned()const noexcept{return hold_.id||area_.active||effects_.Owned();}

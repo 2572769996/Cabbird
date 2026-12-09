@@ -67,6 +67,8 @@ struct Vector3 {
 constexpr std::int32_t kChestKind = 1002;
 constexpr std::int32_t kEggKind = 1001;
 constexpr std::int32_t kChestObjectTypes[] = {11, 18, 30, 32, 33, 34, 35, 52};
+constexpr std::int32_t kNodeBudget = 64;
+constexpr std::size_t kMarkerBudget = 32;
 
 bool OpenableChest(std::int32_t type) {
     switch (type) {
@@ -82,6 +84,10 @@ bool OpenableChest(std::int32_t type) {
 }
 
 #include "eggs_types.hpp"
+
+bool EggInWorld(const Egg& egg) {
+    return egg.id > 0 && egg.live && egg.objectId > 0 && egg.hasPosition;
+}
 
 enum class PickupPhase { Travel, Move, Result };
 
@@ -546,6 +552,7 @@ enum class Command { None, Scan, Walk };
 
 // The result of one step of the work.
 enum class Walk { InProgress, Retry, Complete, Fatal };
+enum class ScanStage { Nodes, MapDetails, Progress, Playables, Eggs, Chests, Completion, Publish };
 
 // ---------------------------------------------------------------------------
 // Context
@@ -572,6 +579,7 @@ struct Model {
     std::uint32_t total{};
     std::vector<Egg> eggs;
     std::map<std::int32_t, std::string> mapNames;
+    std::int32_t worldId{};
     bool picking{};
     bool pickingChests{};
     std::uint32_t dailyPlaces{}, dailyLive{}, dailyCandidates{};
@@ -651,6 +659,12 @@ struct Context {
     std::map<std::int32_t, std::string> mapNames_;
     std::size_t scanMapIndex_{};
     std::size_t scanKindIndex_{};
+    std::int32_t scanNodeIndex_{};
+    std::int32_t scanDetailIndex_{};
+    std::size_t scanCompleteIndex_{};
+    std::int32_t scanWorldId_{};
+    ScanStage scanStage_{ScanStage::Nodes};
+    std::set<std::tuple<std::int32_t, std::int32_t, std::int32_t>> scanSeenNodes_;
     bool scanBigMap_{};
     bool scanInitialized_{};
     // The live page of the big map, when a node of the map knows it.
@@ -680,6 +694,24 @@ struct Context {
     int rescanIn_{};
     CabbirdGenerationHandleV1 window{};
 };
+
+void ResetScan(Context& c) {
+    c.scanInitialized_ = false;
+    c.scanMapIds_.clear();
+    c.scanBucketIds_.clear();
+    c.scanMapIndex_ = c.scanKindIndex_ = c.scanCompleteIndex_ = 0;
+    c.scanNodeIndex_ = c.scanDetailIndex_ = c.scanWorldId_ = 0;
+    c.scanBigMap_ = false;
+    c.scanStage_ = ScanStage::Nodes;
+    c.scanSeenNodes_.clear();
+}
+
+void WrappedText(Context& c, std::string_view text) {
+    if (c.ui->struct_size >= offsetof(CabbirdUiServiceV1, text_wrapped) + sizeof(c.ui->text_wrapped) &&
+        c.ui->text_wrapped)
+        c.ui->text_wrapped(c.ui->user, StringView(text));
+    else c.ui->text(c.ui->user, StringView(text));
+}
 
 Object* BigMapPage(const Runtime& runtime, const Context& c) {
     return c.pageBigMap_ ? runtime.Functions().il2cpp_gchandle_get_target(c.pageBigMap_) : nullptr;
@@ -724,20 +756,20 @@ Object* MapManager(const Runtime& runtime, Context&) {
 // The manager holds the nodes of the map in one dictionary, and the key of a
 // node is the kind of node it is. That is the same division the map itself
 // shows, so the kinds here are the kinds the player sees.
-void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
+bool ReadNodes(const Runtime& runtime, Context& c, Object* manager,
     std::int32_t mapId, bool isBigMap, std::int32_t kind) {
     auto* managerClass = const_cast<Class*>(runtime.Functions().il2cpp_object_get_class(manager));
     const auto* getDic = managerClass
         ? runtime.FindMethodBySignature(managerClass, "GetMapNodeDic", {"System.Int32", "System.Boolean"}) : nullptr;
     if (!getDic) {
         c.detail_ = "the map nodes are unavailable";
-        return;
+        return true;
     }
     const auto modeKey = std::to_string(mapId) + (isBigMap ? ":big-map" : ":scene-map");
     auto id = mapId;
     void* args[]{&id, &isBigMap};
     Object* dictionary{};
-    if (!Invoke(runtime, getDic, manager, args, dictionary) || !dictionary) return;
+    if (!Invoke(runtime, getDic, manager, args, dictionary) || !dictionary) return true;
     Root dictionaryRoot(runtime, dictionary);
     const auto* getItem = Member(runtime, dictionaryRoot.get(), "get_Item",
         {"Azur.Gameplay.MapManager.mapSievingType"},
@@ -748,6 +780,7 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
     std::snprintf(c.step_, sizeof(c.step_), "indexer:%s", indexer ? (getItem ? "enum" : "int") : "none");
     Json sample = Json::array();
     std::uint32_t taken = 0;
+    bool finished = true;
     if (indexer) {
         const auto readSelectedKind = [&] {
             std::snprintf(c.step_, sizeof(c.step_), "kind %d", kind);
@@ -763,7 +796,8 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
             const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"},
                 "Lens.Gameplay.UI.MapNodeBase");
             if (!item) return;
-            for (std::int32_t index = 0; index < count; ++index) {
+            auto index = c.scanNodeIndex_;
+            for (std::int32_t budget = kNodeBudget; index < count && budget > 0; ++index, --budget) {
                 std::snprintf(c.step_, sizeof(c.step_), "node %d", kind);
                 Object* node{};
                 void* indexArgs[]{&index};
@@ -800,6 +834,7 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                 }
                 // The marker is grouped by the kind the node names.
                 marker.kind = marker.type;
+                if (!c.scanSeenNodes_.emplace(marker.kind, marker.mapId, marker.id).second) continue;
                 if (sample.size() < 6)
                     sample.push_back({{"name", marker.name}, {"icon", marker.icon},
                         {"desc", marker.desc}, {"area", marker.area}, {"markId", marker.markId}, {"nodeClass", marker.nodeClass}, {"wmId", marker.spawnMapId}, {"cityId", marker.cityId}, {"entityId", marker.entityId}, {"bossType", marker.bossType}, {"mapNodeId", marker.mapNodeId}, {"hideNode", marker.hideNode}, {"sprite", marker.sprite}, {"mapArea", marker.areaName}, {"complete", marker.complete}, {"hasProgress", marker.hasProgress},
@@ -832,6 +867,8 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                 c.markers_.push_back(std::move(marker));
                 ++taken;
             }
+            finished = index >= count;
+            c.scanNodeIndex_ = finished ? 0 : index;
         };
         readSelectedKind();
     }
@@ -839,11 +876,16 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
     auto& nodes = c.probeJson["nodes"];
     if (!nodes.is_object()) nodes = Json::object();
     if (!nodes.contains(modeKey) || !nodes[modeKey].is_object()) nodes[modeKey] = Json::object();
-    nodes[modeKey][std::to_string(kind)] = {{"count", taken}, {"sample", std::move(sample)}};
+    auto& row = nodes[modeKey][std::to_string(kind)];
+    if (!row.is_object()) row = {{"count", 0u}, {"sample", Json::array()}};
+    row["count"] = row.value("count", 0u) + taken;
+    for (auto& entry : sample)
+        if (row["sample"].size() < 6) row["sample"].push_back(std::move(entry));
     auto& nodeCounts = c.probeJson["nodeCountsByMode"];
     if (!nodeCounts.is_object()) nodeCounts = Json::object();
     const auto previousCount = nodeCounts.value(modeKey, 0u);
     nodeCounts[modeKey] = previousCount + taken;
+    return finished;
 }
 
 void FinalizeNodeDiagnostics(Context& c) {
@@ -902,13 +944,13 @@ void FinalizeNodeDiagnostics(Context& c) {
 
 // The same, under the guard that keeps a fault in the game's memory from
 // taking the game down.
-void ReadNodesGuarded(const Runtime& runtime, Context& c, Object* manager,
+bool ReadNodesGuarded(const Runtime& runtime, Context& c, Object* manager,
     std::int32_t mapId, bool isBigMap, std::int32_t kind) noexcept {
     __try {
-        ReadNodes(runtime, c, manager, mapId, isBigMap, kind);
+        return ReadNodes(runtime, c, manager, mapId, isBigMap, kind);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        c.broken_.push_back("GetMapNodeDic");
         c.faulted_ = true;
+        return true;
     }
 }
 
@@ -1905,7 +1947,8 @@ void ReadTracedTargets(const Runtime& runtime, Context& c) {
                 if (!mark) return true;
                 TracedTarget result;
                 result.source = "mark";
-                result.name = "Mark " + std::to_string(static_cast<std::uint32_t>(markKey));
+                const auto number = std::to_string(static_cast<std::uint32_t>(markKey));
+                result.name = c.text.Format("traced.mark", "Mark {0}", std::array<std::string_view, 1>{number});
                 auto* posField = runtime.FindField(api.il2cpp_object_get_class(mark), "pos");
                 if (posField) {
                     float value[3]{};
@@ -1925,6 +1968,16 @@ void ReadTracedTargets(const Runtime& runtime, Context& c) {
     }
 }
 
+std::string TracedSourceText(const Localizer& text, const char* source) {
+    if (!source) return {};
+    const std::string_view name(source);
+    if (name == "current") return text.Text("traced.source.current", "Current trace");
+    if (name == "exploreNodeTargetInfos") return text.Text("traced.source.explore", "Exploration");
+    if (name == "battleExploreTraceInfos") return text.Text("traced.source.battle", "Battle exploration");
+    if (name == "mark") return text.Text("traced.source.mark", "Map mark");
+    return {};
+}
+
 // ---------------------------------------------------------------------------
 // Model publishing
 // ---------------------------------------------------------------------------
@@ -1940,8 +1993,9 @@ void Publish(Context& c) {
     model.failure = c.detail_;
     model.traced = c.traced_;
     model.mapNames = c.mapNames_;
+    model.worldId = c.worldId_;
     for (const auto& egg : c.eggs_)
-        if (Visible(settings, egg.sceneId, kEggKind, egg.complete, c.worldId_))
+        if (EggInWorld(egg) && Visible(settings, egg.sceneId, kEggKind, egg.complete, c.worldId_))
             model.eggs.push_back(egg);
     model.picking = c.pickup.active;
     model.pickingChests = c.pickup.active && c.pickup.chests;
@@ -1968,6 +2022,8 @@ void Publish(Context& c) {
         bool wanted = false;
         for (const auto index : kWanted) if (index == marker.kind) { wanted = true; break; }
         if (!wanted) continue;
+        if (marker.kind == kChestKind &&
+            (marker.id <= 0 || !OpenableChest(marker.objectType) || !marker.hasPosition)) continue;
         // Only the map the player is in.
         if (settings.currentMapOnly && c.worldId_ && marker.mapId != c.worldId_) continue;
         // Only the goals that are not finished yet.
@@ -2103,10 +2159,12 @@ void ReadChests(const Runtime& runtime, Context& c) {
     }
 }
 
-void ReadMarkerServerCompletion(const Runtime& runtime, Context& c) {
+bool ReadMarkerServerCompletion(const Runtime& runtime, Context& c) {
     Root map(runtime, EggMapService(runtime));
-    if (!map.get()) return;
-    for (auto& marker : c.markers_) {
+    if (!map.get()) return true;
+    std::size_t budget = kMarkerBudget;
+    for (; c.scanCompleteIndex_ < c.markers_.size() && budget > 0; ++c.scanCompleteIndex_, --budget) {
+        auto& marker = c.markers_[c.scanCompleteIndex_];
         // Server object IDs belong to the loaded scene and can repeat in other scenes.
         if (marker.daily || marker.complete || marker.mapId != c.worldId_) continue;
         for (const auto id : {marker.id, marker.worldMapId}) {
@@ -2117,6 +2175,7 @@ void ReadMarkerServerCompletion(const Runtime& runtime, Context& c) {
             if (object.complete) { marker.complete = true; marker.hasProgress = true; break; }
         }
     }
+    return c.scanCompleteIndex_ == c.markers_.size();
 }
 // ---------------------------------------------------------------------------
 // The scan
@@ -2125,10 +2184,17 @@ void ReadMarkerServerCompletion(const Runtime& runtime, Context& c) {
 Walk Scan(const Runtime& runtime, Context& c) {
     c.detail_.clear();
     c.worldId_ = CurrentWorldId(runtime);
-    if (c.worldId_ <= 0) return Walk::Retry;
+    if (c.worldId_ <= 0) {
+        ResetScan(c);
+        return Walk::Retry;
+    }
 
     Object* manager = MapManager(runtime, c);
-    if (!manager) return Walk::Retry;
+    if (!manager) {
+        ResetScan(c);
+        return Walk::Retry;
+    }
+    if (c.scanInitialized_ && c.scanWorldId_ != c.worldId_) ResetScan(c);
 
     if (!c.scanInitialized_) {
         SetBigMapPage(runtime, c, nullptr);
@@ -2136,6 +2202,11 @@ Walk Scan(const Runtime& runtime, Context& c) {
         if (c.scanMapIds_.empty()) return Walk::Retry;
         c.scanMapIndex_ = 0;
         c.scanKindIndex_ = 0;
+        c.scanNodeIndex_ = c.scanDetailIndex_ = 0;
+        c.scanCompleteIndex_ = 0;
+        c.scanWorldId_ = c.worldId_;
+        c.scanStage_ = ScanStage::Nodes;
+        c.scanSeenNodes_.clear();
         c.scanBigMap_ = false;
         c.scanInitialized_ = true;
         c.markers_.clear();
@@ -2146,11 +2217,68 @@ Walk Scan(const Runtime& runtime, Context& c) {
         c.probeJson["mapIds"] = std::move(ids);
         c.probeJson["nodes"] = Json::object();
         c.probeJson["nodeCountsByMode"] = Json::object();
+        return Walk::InProgress;
+    }
+
+    if (c.scanStage_ == ScanStage::MapDetails) {
+        if (!ReadMapDetails(runtime, c, c.scanMapIds_[c.scanMapIndex_])) return Walk::InProgress;
+        c.scanBigMap_ = false;
+        ++c.scanMapIndex_;
+        c.scanStage_ = c.scanMapIndex_ < c.scanMapIds_.size() ? ScanStage::Nodes : ScanStage::Progress;
+        return Walk::InProgress;
+    }
+    if (c.scanStage_ == ScanStage::Progress) {
+        AssignAreas(c);
+        ReadProgress(runtime, c);
+        c.scanStage_ = ScanStage::Playables;
+        return Walk::InProgress;
+    }
+    if (c.scanStage_ == ScanStage::Playables) {
+        ReadFinishedPlayables(runtime, c);
+        c.scanStage_ = ScanStage::Eggs;
+        return Walk::InProgress;
+    }
+    if (c.scanStage_ == ScanStage::Eggs) {
+        ReadEggs(runtime, c);
+        c.scanStage_ = ScanStage::Chests;
+        return Walk::InProgress;
+    }
+    if (c.scanStage_ == ScanStage::Chests) {
+        ReadChests(runtime, c);
+        c.scanStage_ = ScanStage::Completion;
+        return Walk::InProgress;
+    }
+    if (c.scanStage_ == ScanStage::Completion) {
+        if (ReadMarkerServerCompletion(runtime, c)) c.scanStage_ = ScanStage::Publish;
+        return Walk::InProgress;
+    }
+    if (c.scanStage_ == ScanStage::Publish) {
+        // Only unmanaged snapshots are walked during final diagnostics.
+        std::set<std::tuple<std::int32_t, std::int32_t, std::int32_t>> seen;
+        std::vector<Marker> unique;
+        unique.reserve(c.markers_.size());
+        for (auto& marker : c.markers_) {
+            if (seen.emplace(marker.kind, marker.mapId, marker.id).second)
+                unique.push_back(std::move(marker));
+        }
+        c.markers_ = std::move(unique);
+        FinalizeNodeDiagnostics(c);
+        QueueDump(c);
+        if (c.core && c.core->log) {
+            std::string detail = "MapMarkers: read " + std::to_string(c.markers_.size()) + " markers";
+            if (!c.broken_.empty()) {
+                detail += "; not ready: ";
+                for (const auto* name : c.broken_) detail += std::string(name) + " ";
+            }
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        }
+        return Walk::Complete;
     }
 
     c.faulted_ = false;
+    bool finished = true;
     try {
-        if (!c.scanKindIndex_) {
+        if (!c.scanKindIndex_ && !c.scanNodeIndex_) {
             c.scanBucketIds_.clear();
             Object* dictionary{};
             void* args[]{&c.scanMapIds_[c.scanMapIndex_], &c.scanBigMap_};
@@ -2164,58 +2292,28 @@ Walk Scan(const Runtime& runtime, Context& c) {
             }
         }
         if (c.scanKindIndex_ < c.scanBucketIds_.size())
-            ReadNodesGuarded(runtime, c, manager, c.scanMapIds_[c.scanMapIndex_], c.scanBigMap_,
+            finished = ReadNodesGuarded(runtime, c, manager, c.scanMapIds_[c.scanMapIndex_], c.scanBigMap_,
                 c.scanBucketIds_[c.scanKindIndex_]);
     } catch (...) {
         // The game threw: the nodes are not ready.
         c.broken_.push_back("GetMapNodeDic");
     }
-    if (c.faulted_) c.probeJson["fault"] = c.step_;
+    if (c.faulted_) {
+        c.probeJson["fault"] = c.step_;
+        c.broken_.push_back("GetMapNodeDic");
+    }
+    if (!finished) return Walk::InProgress;
+    c.scanNodeIndex_ = 0;
 
     if (++c.scanKindIndex_ >= c.scanBucketIds_.size()) {
         c.scanKindIndex_ = 0;
         if (c.scanBigMap_) {
-            ReadMapDetails(runtime, c, c.scanMapIds_[c.scanMapIndex_]);
-            c.scanBigMap_ = false;
-            ++c.scanMapIndex_;
+            c.scanStage_ = ScanStage::MapDetails;
         } else {
             c.scanBigMap_ = true;
         }
     }
-    if (c.scanMapIndex_ < c.scanMapIds_.size()) return Walk::InProgress;
-
-    // The same node can be returned by both map modes, so the
-    // markers are kept once, by their own id.
-    std::set<std::tuple<std::int32_t, std::int32_t, std::int32_t>> seen;
-    {
-        std::vector<Marker> unique;
-        unique.reserve(c.markers_.size());
-        for (auto& marker : c.markers_) {
-            if (!seen.emplace(marker.kind, marker.mapId, marker.id).second) continue;
-            unique.push_back(std::move(marker));
-            ++c.kinds_[marker.kind].count;
-        }
-        c.markers_ = std::move(unique);
-    }
-    FinalizeNodeDiagnostics(c);
-    // The areas the markers stand in.
-    AssignAreas(c);
-    // The progress of the account.
-    ReadProgress(runtime, c);
-    ReadFinishedPlayables(runtime, c);
-    ReadEggs(runtime, c);
-    ReadChests(runtime, c);
-    ReadMarkerServerCompletion(runtime, c);
-    QueueDump(c);
-    if (c.core && c.core->log) {
-        std::string detail = "MapMarkers: read " + std::to_string(c.markers_.size()) + " markers";
-        if (!c.broken_.empty()) {
-            detail += "; not ready: ";
-            for (const auto* name : c.broken_) detail += std::string(name) + " ";
-        }
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-    }
-    return Walk::Complete;
+    return Walk::InProgress;
 }
 
 // ---------------------------------------------------------------------------
@@ -2236,14 +2334,23 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) {
             CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID).get();
         c->scheduler = Host(host).Query<CabbirdSchedulerServiceV1>(CABBIRD_SCHEDULER_SERVICE_V1_ID).get();
         const auto state = Host(host).Query<CabbirdPluginStateServiceV1>(CABBIRD_PLUGIN_STATE_SERVICE_V1_ID);
-        if (!c->ui || !c->ui->text || !c->ui->checkbox || !c->ui->button_enabled || !c->ui->same_line || !c->ui->begin_table ||
+        if (!c->ui || c->ui->struct_size < offsetof(CabbirdUiServiceV1, same_line) + sizeof(c->ui->same_line) ||
+            !c->ui->text || !c->ui->checkbox || !c->ui->button_enabled || !c->ui->same_line || !c->ui->begin_table ||
             !c->ui->table_next_row || !c->ui->table_next_column || !c->ui->end_table ||
-            !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
+            !c->windows || c->windows->struct_size < offsetof(CabbirdWindowServiceV1, end) + sizeof(c->windows->end) ||
+            !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
             !c->windows->begin || !c->windows->end ||
-            !c->config || !c->config->register_schema || !c->config->read || !c->config->write_atomic ||
-            !c->scheduler || !c->scheduler->schedule || !state || !state->directory ||
-            !c->il2cpp || !c->il2cpp->with_runtime_v2 || !c->il2cpp->release_handles ||
-            !c->player || !c->player->snapshot || !c->teleport || !c->teleport->teleport || !c->teleport->state)
+            !c->config || c->config->struct_size < offsetof(CabbirdConfigServiceV1, write_atomic) + sizeof(c->config->write_atomic) ||
+            !c->config->register_schema || !c->config->read || !c->config->write_atomic ||
+            !c->scheduler || c->scheduler->struct_size < offsetof(CabbirdSchedulerServiceV1, schedule) + sizeof(c->scheduler->schedule) ||
+            !c->scheduler->schedule || !state ||
+            state->struct_size < offsetof(CabbirdPluginStateServiceV1, directory) + sizeof(state->directory) || !state->directory ||
+            !c->il2cpp || c->il2cpp->struct_size < sizeof(CabbirdIl2CppServiceV2) ||
+            !c->il2cpp->with_runtime_v2 || !c->il2cpp->release_handles ||
+            !c->player || c->player->struct_size < offsetof(CabbirdUnityPlayerServiceV1, snapshot) + sizeof(c->player->snapshot) ||
+            !c->player->snapshot || !c->teleport ||
+            c->teleport->struct_size < offsetof(CabbirdUnityPlayerTeleportServiceV1, state) + sizeof(c->teleport->state) ||
+            !c->teleport->teleport || !c->teleport->state)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
 
         std::size_t directorySize{};
@@ -2314,6 +2421,8 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.command.store(static_cast<std::int32_t>(Command::None));
         if (!c.pickupReply.Release(c.il2cpp)) return Status(CABBIRD_STATUS_V1_FAILED);
         c.pickup = {};
+        c.pickupReplyObjectId = 0;
+        ResetScan(c);
         c.scanRetryAt = 0;
         c.bagNextPoll = 0;
         c.bagLast = {};
@@ -2358,7 +2467,12 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV2* ap
         const Runtime& runtime = native.View();
         const auto previousPickup = std::tuple{c.pickup.active, c.pickup.index, c.pickup.success};
         bool publish{};
-        if (c.phase_ == Phase::Ready) TickBagWatch(native, c);
+        if (c.phase_ == Phase::Ready) {
+            const auto world = CurrentWorldId(runtime);
+            publish = world != c.worldId_;
+            c.worldId_ = world;
+            TickBagWatch(native, c);
+        }
         if ((c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning) && c.elapsed >= c.scanRetryAt) {
             const auto previousPhase = c.phase_;
             const auto walk = Scan(runtime, c);
@@ -2510,8 +2624,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (model && model->phase == Phase::Unavailable) {
             c.ui->text(c.ui->user, StringView(c.text.Text("state.unavailable", "Map data unavailable")));
             if (!model->failure.empty()) {
-                if (c.ui->text_wrapped) c.ui->text_wrapped(c.ui->user, StringView(model->failure));
-                else c.ui->text(c.ui->user, StringView(model->failure));
+                WrappedText(c, model->failure);
             }
         }
 
@@ -2574,8 +2687,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (model && !model->traced.empty()) {
             const auto cell = [&](std::string_view text) {
                 c.ui->table_next_column(c.ui->user);
-                if (c.ui->text_wrapped) c.ui->text_wrapped(c.ui->user, StringView(text));
-                else c.ui->text(c.ui->user, StringView(text));
+                WrappedText(c, text);
             };
             if (c.ui->begin_table(c.ui->user, StringView("map-markers-traced"), 4,
                     CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
@@ -2588,7 +2700,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     const auto& target = model->traced[index];
                     c.ui->table_next_row(c.ui->user);
                     cell(target.name.empty() ? std::string("-") : target.name);
-                    cell(target.source);
+                    cell(TracedSourceText(c.text, target.source));
                     cell(std::to_string(target.position[0]) + ", " +
                         std::to_string(target.position[1]) + ", " +
                         std::to_string(target.position[2]));
@@ -2637,8 +2749,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             std::int32_t previousMap = -1;
             const auto cell = [&](std::string_view text) {
                 c.ui->table_next_column(c.ui->user);
-                if (c.ui->text_wrapped) c.ui->text_wrapped(c.ui->user, StringView(text));
-                else c.ui->text(c.ui->user, StringView(text));
+                WrappedText(c, text);
             };
             if (c.ui->begin_table(c.ui->user, StringView("map-markers-results"), 3,
                     CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
@@ -2730,11 +2841,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             c.manualMove = {};
             c.phase_ = Phase::Binding;
             c.scanRetryAt = 0;
-            c.scanInitialized_ = false;
-            c.scanMapIds_.clear();
-            c.scanMapIndex_ = 0;
-            c.scanKindIndex_ = 0;
-            c.scanBigMap_ = false;
+            ResetScan(c);
             c.markers_.clear();
             c.probeJson = Json::object();
             Publish(c);
@@ -2743,11 +2850,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         // begins on the first frame that runs, not on the start.
         if (c.phase_ == Phase::Stopped) {
             c.phase_ = Phase::Binding;
-            c.scanInitialized_ = false;
-            c.scanMapIds_.clear();
-            c.scanMapIndex_ = 0;
-            c.scanKindIndex_ = 0;
-            c.scanBigMap_ = false;
+            ResetScan(c);
             c.markers_.clear();
             c.probeJson = Json::object();
             if (c.core && c.core->log) {
@@ -2790,7 +2893,7 @@ const CabbirdPluginDescriptorV1 kDescriptor = {
     cabbird::sdk::StringView("carolbicsi.map-markers"),
     cabbird::sdk::StringView("Map Markers"),
     cabbird::sdk::StringView("CarolBicsi"),
-    cabbird::sdk::StringView("1.3.1"),
+    cabbird::sdk::StringView("1.4.1"),
     Load,
     Start,
     Stop,

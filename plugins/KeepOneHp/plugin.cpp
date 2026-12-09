@@ -15,6 +15,7 @@
 #include "cabbird/sdk/config_save_queue.hpp"
 #include "cabbird/sdk/cpp.hpp"
 #include "cabbird/sdk/localization.hpp"
+#include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/il2cpp.h"
 #include "cabbird/sdk/services/platform.h"
 
@@ -112,6 +113,7 @@ const CabbirdUiServiceV1* g_ui{};
 const CabbirdIl2CppServiceV2* g_il2cpp{};
 const CabbirdConfigServiceV1* g_config{};
 const CabbirdJsonServiceV1* g_json{};
+const CabbirdGameLifecycleServiceV1* g_lifecycle{};
 const CabbirdNotificationsServiceV1* g_notify{};
 cabbird::sdk::Localizer g_text;
 cabbird::sdk::ConfigSaveQueue g_save;
@@ -125,6 +127,7 @@ std::atomic<std::uint32_t> g_locked{};
 std::atomic_bool g_failed{};
 bool g_applied{};
 bool g_reported_enabled{};
+CabbirdGenerationHandleV1 g_cleanup{};
 Clock::time_point g_next_pass{};
 std::mutex g_status_mutex;
 std::string g_status;
@@ -240,6 +243,7 @@ void Unlock(Runtime& r, const Held& held) noexcept {
         auto* handle = r.Invoke(r.Method(kManager, "GetEntity", kHandle, {kInt}, true), nullptr, {&id});
         auto* data = DataOf(r, handle);
         if (!data) return;
+        if (Get<std::int32_t>(r, data, "version", kInt) != held.version) return;
         auto* property = Property(r, data, "aliveProperty", kAliveProperty);
         if (!property) return;
         auto lock = held.lock;
@@ -314,20 +318,28 @@ CabbirdStatusV1 CABBIRD_CALL LockPass(void* raw, const CabbirdIl2CppApiV2* api) 
         }
 
         // A target that left the monster list may still be alive -- an engaged boss
-        // is the common case -- so its lock is carried over instead of released.
+        // is the common case -- so its lock is carried over. The carry-over still
+        // re-checks the category switches: turning a category off must release the
+        // targets it already locked, including ones the manager stopped listing.
         std::vector<Held> stale;
         for (const auto& [entity, held] : state.held) {
             if (live.find(entity) != live.end()) continue;
-            bool alive = false;
+            bool keep = false;
             try {
                 auto id = entity;
                 auto* handle = r.Invoke(r.Method(kManager, "GetEntity", kHandle, {kInt}, true), nullptr, {&id});
                 auto* data = DataOf(r, handle);
-                alive = data != nullptr && EntityAlive(r, data, state.alive) && !EntityDead(r, entity);
+                if (data != nullptr && EntityAlive(r, data, state.alive) && !EntityDead(r, entity) &&
+                    Get<std::int32_t>(r, data, "version", kInt) == held.version &&
+                    state.camps.count(Get<std::int32_t>(r, data, "campType", kCampType)) != 0) {
+                    const auto kind = Get<std::int32_t>(r, data, "entityType", kEntityType);
+                    const auto special = Get<std::int32_t>(r, data, "SpecialTypeParam", kSpecialType);
+                    keep = state.kinds.count(kind) != 0 && Wanted(state, kind, special, settings);
+                }
             } catch (...) {
-                alive = false;
+                keep = false;
             }
-            if (alive) {
+            if (keep) {
                 live.emplace(entity, held);
                 continue;
             }
@@ -336,6 +348,7 @@ CabbirdStatusV1 CABBIRD_CALL LockPass(void* raw, const CabbirdIl2CppApiV2* api) 
         for (const auto& held : stale) Unlock(r, held);
         state.held = std::move(live);
         g_locked.store(static_cast<std::uint32_t>(state.held.size()), std::memory_order_relaxed);
+        g_failed.store(false, std::memory_order_relaxed);
         return Success();
     } catch (const std::exception& error) {
         g_failed.store(true, std::memory_order_relaxed);
@@ -356,6 +369,7 @@ CabbirdStatusV1 CABBIRD_CALL ReleaseAll(void* raw, const CabbirdIl2CppApiV2* api
         for (const auto& item : state.held) Unlock(r, item.second);
         state.held.clear();
         g_locked.store(0, std::memory_order_relaxed);
+        g_failed.store(false, std::memory_order_relaxed);
         return Success();
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
@@ -462,6 +476,17 @@ CabbirdStatusV1 BindHotkeys(const CabbirdHostApiV1* host) {
         {toggle("enable", "hotkeys.toggle", "Toggle the 1 HP lock", &Settings::enabled)});
 }
 
+// Runs on Game under a lifecycle lease before Stop/Unload. Only game state is
+// restored here: the service contract forbids filesystem work in a cleanup.
+CabbirdStatusV1 CABBIRD_CALL StopCleanup(void* raw) {
+    auto& state = *static_cast<State*>(raw);
+    try {
+        bool ok = g_hotkeys.ReleaseHolds();
+        if (!Succeeded(g_il2cpp->with_runtime_v2(g_il2cpp->user, ReleaseAll, &state))) ok = false;
+        return ok ? Success() : Status(CABBIRD_STATUS_V1_FAILED);
+    } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
+}
+
 CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) {
     if (!host || !context) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *context = nullptr;
@@ -472,6 +497,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         g_config = services.Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
         g_json = services.Query<CabbirdJsonServiceV1>(CABBIRD_JSON_SERVICE_V1_ID).get();
         g_notify = services.Query<CabbirdNotificationsServiceV1>(CABBIRD_NOTIFICATIONS_SERVICE_V1_ID).get();
+        g_lifecycle = services.Query<CabbirdGameLifecycleServiceV1>(CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
         const auto il2cpp = Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
         g_il2cpp = il2cpp && il2cpp->struct_size >= sizeof(CabbirdIl2CppServiceV2) ? il2cpp.get() : nullptr;
         if (!g_core || g_core->struct_size < sizeof(*g_core) || !g_core->log ||
@@ -481,6 +507,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
             !g_config->read || !g_config->write_atomic ||
             !g_json || g_json->struct_size < sizeof(*g_json) || !g_json->parse || !g_json->release ||
             !g_json->object_find || !g_json->boolean_value || !g_json->number_value ||
+            !g_lifecycle || g_lifecycle->struct_size < sizeof(*g_lifecycle) ||
+            !g_lifecycle->register_stop_cleanup || !g_lifecycle->unregister_stop_cleanup ||
             !g_il2cpp || g_il2cpp->struct_size < sizeof(*g_il2cpp) || !g_il2cpp->with_runtime_v2)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         g_text = cabbird::sdk::Localizer(host);
@@ -507,6 +535,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         }
         status = BindHotkeys(host);
         if (status.code != CABBIRD_STATUS_V1_OK) return status;
+        status = g_lifecycle->register_stop_cleanup(g_lifecycle->user, StopCleanup, &g_state, &g_cleanup);
+        if (!Succeeded(status)) return status;
         *context = &g_state;
         return Success();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -527,21 +557,27 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void*, std::uint32_t) {
             g_effective = g_settings;
         }
         g_applied = false;
-        // Locks are game state: release them before the plugin leaves the process.
-        static_cast<void>(g_il2cpp->with_runtime_v2(g_il2cpp->user, ReleaseAll, &g_state));
-        g_hotkeys.Stop();
-        const bool saved = g_save.Flush();
-        g_state.held.clear();
-        return saved ? Success() : Status(CABBIRD_STATUS_V1_FAILED);
+        // Game state was already restored by StopCleanup on Game; on_stop runs on the
+        // lifecycle thread and cannot reach the runtime. Everything below is a check
+        // that the cleanup really happened.
+        bool ok = true;
+        if (g_lifecycle != nullptr && g_cleanup.id) {
+            const auto status = g_lifecycle->unregister_stop_cleanup(g_lifecycle->user, g_cleanup);
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) g_cleanup = {};
+            else ok = false;
+        }
+        if (!g_hotkeys.Stop()) ok = false;
+        if (!g_save.Flush()) ok = false;
+        if (!g_state.held.empty()) ok = false;
+        return ok ? Success() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 
 void CABBIRD_CALL Unload(void*) {
     try {
         g_save.Reset();
-        static_cast<void>(g_hotkeys.ReleaseHolds());
         g_core = nullptr; g_ui = nullptr; g_il2cpp = nullptr; g_config = nullptr; g_json = nullptr;
-        g_notify = nullptr;
+        g_notify = nullptr; g_lifecycle = nullptr; g_cleanup = {};
         g_text = {};
         g_status.clear();
         g_state = {};
@@ -612,20 +648,19 @@ void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
             g_text.Text("settings.interval", "Refresh interval (ms)") + "###keep-one-hp-interval";
         if (ui->input_uint32(ui->user, StringView(interval_label), &interval, 10, 100))
             edited.interval = ClampInterval(interval);
-        const std::string_view interval_values[]{std::to_string(edited.interval)};
+        const std::string interval_text = std::to_string(edited.interval);
+        const std::string_view interval_values[]{interval_text};
         const auto interval_hint = g_text.Format("settings.interval-hint", "Range 10-5000 ms, current {0} ms",
             interval_values);
         ui->text(ui->user, StringView(interval_hint));
 
         toggle("settings.boss", "Keep bosses at about 5% HP", edited.boss, "keep-one-hp-boss");
-        const auto boss_note = g_text.Text("settings.boss-note",
-            "Boss units only stay locked for a few seconds; the reason is unknown");
-        ui->text(ui->user, StringView(boss_note));
         toggle("settings.rare", "Keep rare / flash / color / starry Kibo at 1 HP", edited.rare,
             "keep-one-hp-rare");
         toggle("settings.normal", "Keep ordinary Kibo at 1 HP", edited.normal, "keep-one-hp-normal");
 
-        const std::string_view locked_values[]{std::to_string(g_locked.load())};
+        const std::string locked_text = std::to_string(g_locked.load());
+        const std::string_view locked_values[]{locked_text};
         const auto locked = g_text.Format("status.locked", "Locked monsters: {0}", locked_values);
         ui->text(ui->user, StringView(locked));
         if (g_failed.load()) {

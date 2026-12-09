@@ -263,7 +263,9 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
         const auto intent=c.intent.exchange(nullptr);
         auto* map = PlayerValid(player) ? access.Map() : nullptr;
         if (!map || !access.Boolean(access.Get(map, "IsScenePrepared"))) {
-            const bool stop = intent && intent->command == Command::Stop;
+            // Either stop control counts here: the explorer intent, or the collection panel's Stop, which
+            // Farm::Tick never sees while the scene is unavailable.
+            const bool stop = (intent && intent->command == Command::Stop) || c.farm.StopRequested();
             if (stop) c.sceneUnavailable.store(false);
             else if (intent != nullptr || c.farm.StartRequested() || automaticWork) c.sceneUnavailable.store(true);
             if (intent && (intent->command == Command::Start || intent->command == Command::Waypoints)) c.automaticFailed.store(true);

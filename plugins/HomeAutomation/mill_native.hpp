@@ -8,6 +8,7 @@
 // ReqCook(building, recipe, units, {crop}, {per unit}); finished output is ReqProductFinish.
 #include "cabbird/plugin_support/native_runtime.hpp"
 #include "names.hpp"
+#include "production_order.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -131,6 +132,17 @@ struct Queue {
 inline std::vector<Object*> QueueItems(Runtime& r, Object* build) {
     return r.Items(r.Read<Object*>(build, "products",
         "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeBuildProductData>"), 256);
+}
+
+inline std::vector<ProductionEntry> ProductionQueue(Runtime& r, Object* build) {
+    std::vector<ProductionEntry> result;
+    for (auto* entry : QueueItems(r, build)) {
+        result.push_back({r.Read<std::uint32_t>(entry, "guid", "System.UInt32"),
+                          r.Read<std::uint32_t>(entry, "productId", "System.UInt32"),
+                          static_cast<std::uint64_t>(r.Read<std::uint32_t>(entry, "totalCount", "System.UInt32")) +
+                              r.Read<std::uint32_t>(entry, "finishCount", "System.UInt32")});
+    }
+    return result;
 }
 
 // Only the running order carries times (startTime..finishTime for the current unit, totalFinishTime for
@@ -260,16 +272,18 @@ public:
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);
-        if (collect) result.collected = Collect(r, module, mills, now);
         if (pending_) {
-            // A smaller stock or a longer queue both mean the server took the order (a harvest may add crops).
-            int queued = -1;
+            bool confirmed{};
             for (const auto& mill : mills)
-                if (mill.guid == pending_->guid) queued = static_cast<int>(QueueItems(r, mill.data).size());
-            if (Have(r, bag, pending_->crop) < pending_->before || queued > pending_->queued) {
+                if (mill.guid == pending_->guid)
+                    confirmed = OrderAdded(pending_->queue, ProductionQueue(r, mill.data), pending_->product, pending_->units);
+            if (confirmed) {
                 result.confirmedCrop = pending_->crop;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
+                // The panel must deduct the confirmed units before rebuilding jobs.
+                result.outcome = Outcome::Wait;
+                return result;
             } else if (std::chrono::duration<double>(Clock::now() - pending_->sent).count() < confirmWait) {
                 result.outcome = Outcome::Wait;
                 return result;
@@ -277,8 +291,11 @@ public:
                 result.refusedCrop = pending_->crop;
                 failed_.insert(pending_->crop);
                 pending_.reset();
+                result.outcome = Outcome::Wait;
+                return result;
             }
         }
+        if (collect) result.collected = Collect(r, module, mills, now);
         const Building* target{};
         for (const auto& mill : mills)
             if (static_cast<int>(QueueItems(r, mill.data).size()) < MaxQueue(r, module, mill.id)) { target = &mill; break; }
@@ -297,10 +314,10 @@ public:
             units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
             if (job.units > 0) units = std::min(units, job.units);
             if (units <= 0) continue;
-            const auto queued = static_cast<int>(QueueItems(r, target->data).size());
+            auto queued = ProductionQueue(r, target->data);
             Cook(r, module, target->guid, static_cast<std::uint32_t>(entry->second.recipe), static_cast<std::uint32_t>(units),
                 static_cast<std::uint32_t>(job.crop), static_cast<std::uint32_t>(entry->second.per));
-            pending_ = Pending{job.crop, units, stock, target->guid, queued, Clock::now()};
+            pending_ = Pending{job.crop, units, product, target->guid, std::move(queued), Clock::now()};
             result.outcome = Outcome::Sent;
             result.sentCrop = job.crop;
             result.sentUnits = units;
@@ -314,9 +331,9 @@ public:
 private:
     struct Entry { int recipe{}, per{}, product{}; bool locked{}; };
     struct Pending {
-        int crop{}, units{}, before{};
+        int crop{}, units{}, product{};
         std::uint32_t guid{};
-        int queued{};
+        std::vector<ProductionEntry> queue;
         Clock::time_point sent;
     };
     static int MaxQueue(Runtime& r, Object* module, std::int32_t building) {

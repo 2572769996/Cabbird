@@ -338,13 +338,13 @@ private:
             if (left == local_.cookLeft.end()) continue;
             const auto recipe = std::find_if(local_.recipes.begin(), local_.recipes.end(), [&](const CookRecipe& e) { return e.id == job.recipe; });
             if (recipe == local_.recipes.end() || recipe->locked) continue;
-            const auto product = CookProduct(r, job.recipe, job.quality);
-            if (!product) continue;
-            Order order{job.recipe, job.recipe, product, {}, {}};
+            Order order{job.recipe, job.recipe, 0, {}, {}};
             for (const auto& material : CookMaterials(r, *recipe, job.quality, Overrides(job))) {
                 order.items.push_back(material.item);
                 order.per.push_back(material.per);
             }
+            order.product = CookProduct(r, job.recipe, order.items);
+            if (!order.product) continue;
             orders.emplace_back(std::move(order), left->second);
         }
         const auto result = cook_.Tick(r, CookBuildings(r, layout_), orders,

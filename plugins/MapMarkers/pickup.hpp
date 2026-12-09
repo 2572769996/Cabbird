@@ -210,8 +210,8 @@ void StartPickup(Context& c, std::int32_t requested) {
     std::set<std::pair<std::int32_t, std::int32_t>> objects;
     std::scoped_lock lock(c.settingsMutex);
     for (const auto& egg : c.eggs_) {
-        if ((requested < 0 || egg.id == requested) && egg.id > 0 && egg.objectId > 0 && egg.live &&
-            egg.hasPosition && !egg.complete &&
+        if ((requested < 0 || egg.id == requested) && EggInWorld(egg) && !egg.complete &&
+            c.worldId_ > 0 && egg.sceneId == c.worldId_ &&
             Visible(c.settings, egg.sceneId, kEggKind, egg.complete, c.worldId_) &&
             objects.emplace(egg.sceneId, egg.objectId).second)
             next.queue.push_back(egg);
@@ -436,7 +436,8 @@ void TickPickup(const Runtime& runtime, NativeRuntime& native, Context& c) {
     auto& egg = pickup.queue[pickup.index];
     // A previous world's reply or an interrupted map transfer cannot confirm
     // this target, nor may the position hold pull the new player back.
-    if (pickup.phase != PickupPhase::Travel && CurrentWorldId(runtime) != egg.sceneId) {
+    if ((pickup.phase != PickupPhase::Travel || !pickup.chests) &&
+        CurrentWorldId(runtime) != egg.sceneId) {
         ClearEggInteraction(native, c);
         PickupLog(c, "object " + std::to_string(egg.objectId) + ": map changed while collecting");
         AdvancePickup(c, false);
@@ -596,7 +597,8 @@ void TickPickup(const Runtime& runtime, NativeRuntime& native, Context& c) {
         if (c.elapsed - pickup.interacted < (pickup.chests ? 3.0 : 2.5)) return;
 
         PickupReply reply;
-        const bool answered = ReadPickupReply(native, c, reply);
+        const bool answered = !pickup.chests && c.pickupReplyObjectId == egg.objectId &&
+            ReadPickupReply(native, c, reply);
         const auto outcome = answered ? ClassifyReply(reply, pickup.chests) : ReplyOutcome::Pending;
         if (answered && !pickup.replyReported) {
             PickupLog(c, "object " + std::to_string(egg.objectId) + ": server code=" +
