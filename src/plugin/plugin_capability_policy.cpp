@@ -105,6 +105,7 @@ constexpr auto kServiceCapabilities = std::to_array<ServiceCapabilityMapping>({
     {"cabbird.notifications", "notifications"},
     {"cabbird.interop.signature", "interop-signature"},
     {"cabbird.interop.hook", "interop-hook"},
+    {"cabbird.unity.method-hook", "interop-hook"},
     {"cabbird.interop.patch", "interop-patch"},
     {"cabbird.ui", "ui"},
     {"cabbird.localization", "ui"},

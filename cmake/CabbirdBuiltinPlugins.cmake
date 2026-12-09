@@ -16,7 +16,7 @@ target_include_directories(RouteCapture PRIVATE
 target_link_libraries(RouteCapture PRIVATE nlohmann_json::nlohmann_json advapi32)
 target_compile_options(RouteCapture PRIVATE /utf-8)
 
-# Embed the very same source assets shipped in the package. A clone builds without
+# Embed the same catalog data shipped in the package. A clone builds without
 # an external dump, data checkout, Python installation or another CMake project.
 foreach(route_source IN ITEMS lua data)
     if(route_source STREQUAL "lua")
@@ -46,21 +46,48 @@ cabbird_add_plugin(HomeInventory
     PACKAGE_NAME HomeInventory)
 target_link_libraries(HomeInventory PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeInventory PRIVATE /utf-8)
-# Derive the embedded scripts from the same Lua sources shipped in the package.
-set(home_inventory_scripts "#pragma once\nnamespace cabbird::plugins::homeinventory::scripts {\n")
-foreach(script IN ITEMS export pet_init pet_batch pet_finish release_scan release_do release_check)
-    set(script_path "${CMAKE_CURRENT_SOURCE_DIR}/plugins/HomeInventory/assets/lua/${script}.lua")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${script_path}")
-    file(READ "${script_path}" script_content)
-    # MSVC limits each literal; adjacent per-line literals form one script.
-    string(REPLACE "\n" "\n)home_lua\"\nR\"home_lua(" script_content "${script_content}")
-    string(APPEND home_inventory_scripts "inline constexpr char k${script}[] = R\"home_lua(${script_content})home_lua\";\n")
-endforeach()
-string(APPEND home_inventory_scripts "}\n")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
-file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/HomeInventoryLuaScripts.hpp"
-    CONTENT "${home_inventory_scripts}" @ONLY)
-target_include_directories(HomeInventory PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+cabbird_add_plugin(HomeAutomation
+    SOURCES plugins/HomeAutomation/plugin.cpp
+    MANIFEST plugins/HomeAutomation/manifest.json
+    PACKAGE_NAME HomeAutomation)
+target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(HomeAutomation PRIVATE /utf-8)
+cabbird_add_plugin(WorldTools
+    SOURCES plugins/WorldTools/plugin.cpp
+    MANIFEST plugins/WorldTools/manifest.json
+    PACKAGE_NAME WorldTools)
+target_link_libraries(WorldTools PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(WorldTools PRIVATE /utf-8)
+
+cabbird_add_plugin(CombatTools
+    SOURCES plugins/CombatTools/plugin.cpp
+    MANIFEST plugins/CombatTools/manifest.json
+    PACKAGE_NAME CombatTools)
+target_link_libraries(CombatTools PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(CombatTools PRIVATE /utf-8)
+
+cabbird_add_plugin(AppearanceTools
+    SOURCES plugins/AppearanceTools/plugin.cpp plugins/AppearanceTools/runtime.cpp
+        plugins/AppearanceTools/world.cpp plugins/AppearanceTools/world_dorm.cpp
+        plugins/AppearanceTools/world_wardrobe.cpp
+    MANIFEST plugins/AppearanceTools/manifest.json
+    PACKAGE_NAME AppearanceTools)
+target_link_libraries(AppearanceTools PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(AppearanceTools PRIVATE /utf-8)
+
+cabbird_add_plugin(ExplorationTools
+    SOURCES plugins/ExplorationTools/plugin.cpp
+    MANIFEST plugins/ExplorationTools/manifest.json
+    PACKAGE_NAME ExplorationTools)
+target_link_libraries(ExplorationTools PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(ExplorationTools PRIVATE /utf-8)
+
+cabbird_add_plugin(LuaConsole
+    SOURCES plugins/LuaConsole/plugin.cpp
+    MANIFEST plugins/LuaConsole/manifest.json
+    PACKAGE_NAME LuaConsole)
+target_link_libraries(LuaConsole PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(LuaConsole PRIVATE /utf-8)
 
 cabbird_add_plugin(TrialKibo
     SOURCES plugins/TrialKibo/plugin.cpp
@@ -109,21 +136,27 @@ cabbird_add_plugin(PlayerTeleport
     MANIFEST plugins/PlayerTeleport/manifest.json
     PACKAGE_NAME PlayerTeleport)
 target_link_libraries(PlayerTeleport PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(PlayerTeleport PRIVATE shell32)
 
 cabbird_add_plugin(DamageReplay
     SOURCES plugins/DamageReplay/plugin.cpp
     MANIFEST plugins/DamageReplay/manifest.json
     PACKAGE_NAME DamageReplay)
 
+target_link_libraries(DamageReplay PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(MoveSpeed
     SOURCES plugins/MoveSpeed/plugin.cpp
     MANIFEST plugins/MoveSpeed/manifest.json
     PACKAGE_NAME MoveSpeed)
 
+target_link_libraries(MoveSpeed PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(StoryTools
     SOURCES plugins/StoryTools/plugin.cpp
     MANIFEST plugins/StoryTools/manifest.json
     PACKAGE_NAME StoryTools)
+target_link_libraries(StoryTools PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(EntityTeleport
     SOURCES plugins/EntityTeleport/plugin.cpp
@@ -142,6 +175,8 @@ cabbird_add_plugin(GodMode
     MANIFEST plugins/GodMode/manifest.json
     PACKAGE_NAME GodMode)
 
+target_link_libraries(GodMode PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(BuffTools
     SOURCES plugins/BuffTools/plugin.cpp
     MANIFEST plugins/BuffTools/manifest.json
@@ -152,6 +187,8 @@ cabbird_add_plugin(NoCameraFade
     SOURCES plugins/NoCameraFade/plugin.cpp
     MANIFEST plugins/NoCameraFade/manifest.json
     PACKAGE_NAME NoCameraFade)
+
+target_link_libraries(NoCameraFade PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(NoCameraFade PRIVATE /utf-8)
 
 cabbird_add_plugin(SpecialKiboMarkers
@@ -202,6 +239,8 @@ cabbird_add_plugin(NoSkillCD
     MANIFEST plugins/NoSkillCD/manifest.json
     PACKAGE_NAME NoSkillCD)
 
+target_link_libraries(NoSkillCD PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(AutoPuzzle
     SOURCES plugins/AutoPuzzle/plugin.cpp
     MANIFEST plugins/AutoPuzzle/manifest.json
@@ -232,19 +271,19 @@ cabbird_add_plugin(AlwaysCrit
     PACKAGE_NAME AlwaysCrit)
 target_link_libraries(AlwaysCrit PRIVATE nlohmann_json::nlohmann_json)
 
-cabbird_add_plugin(CharacterScale
-    SOURCES plugins/CharacterScale/plugin.cpp
-    MANIFEST plugins/CharacterScale/manifest.json
-    PACKAGE_NAME CharacterScale)
-target_link_libraries(CharacterScale PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(CharacterScale PRIVATE /utf-8)
-
 cabbird_add_plugin(BackgroundMute
     SOURCES plugins/BackgroundMute/plugin.cpp
     MANIFEST plugins/BackgroundMute/manifest.json
     PACKAGE_NAME BackgroundMute)
 target_link_libraries(BackgroundMute PRIVATE ole32)
 target_compile_options(BackgroundMute PRIVATE /utf-8)
+
+cabbird_add_plugin(CharacterScale
+    SOURCES plugins/CharacterScale/plugin.cpp
+    MANIFEST plugins/CharacterScale/manifest.json
+    PACKAGE_NAME CharacterScale)
+target_link_libraries(CharacterScale PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(CharacterScale PRIVATE /utf-8)
 
 # SS_Capture (SS_自动捕捉): the RouteCapture source built without the route define.
 cabbird_add_plugin(Capture
@@ -283,7 +322,6 @@ foreach(capture_source IN ITEMS lua data)
 endforeach()
 
 # SS_AutoMill (SS_自动石磨): turns crops into stone mill flours by targets or a black/white list.
-# It shares the Lua bridge and the IL2CPP helpers of RouteCapture and embeds its own assets.
 cabbird_add_plugin(AutoMill
     SOURCES plugins/AutoMill/plugin.cpp
         plugins/RouteCapture/common/src/lua_bridge.cpp
@@ -296,7 +334,6 @@ target_include_directories(AutoMill PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/generated/AutoMill")
 target_link_libraries(AutoMill PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(AutoMill PRIVATE /utf-8)
-
 foreach(mill_source IN ITEMS lua data)
     if(mill_source STREQUAL "lua")
         set(mill_pattern "*.lua")

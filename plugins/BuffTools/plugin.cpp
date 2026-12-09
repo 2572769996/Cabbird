@@ -1,3 +1,5 @@
+// Plugin origin: CarolBicsi.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/8f31e29
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/sdk/il2cpp.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -118,7 +120,8 @@ struct Context {
     std::vector<std::size_t> matches;
     const CabbirdCoreServiceV1* core{};
     const CabbirdUnityPlayerServiceV1* player{};
-    const CabbirdIl2CppServiceV1* il2cpp{};
+    const CabbirdIl2CppServiceV2* il2cpp{};
+    bool recordSizesValid{};
     const CabbirdUnityMetadataServiceV1* metadata{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
     const CabbirdWindowServiceV1* windows{};
@@ -244,8 +247,25 @@ bool FieldShape(Context& c, const char* type, const char* field, const char* val
     }
     return true;
 }
+bool RecordSizes(Context& c, const Runtime& runtime, const CabbirdIl2CppApiV2& api) {
+    if (c.recordSizesValid) return true;
+    auto* addClass = runtime.FindClassAnyImage(kNamespace, "AddElementStruct");
+    auto* verifyClass = runtime.FindClassAnyImage("", "CustomBattleVerifyInfo");
+    std::uint32_t alignment{};
+    if (!api.il2cpp_class_value_size || !api.il2cpp_class_is_valuetype || !addClass || !verifyClass ||
+        !api.il2cpp_class_is_valuetype(addClass) || !api.il2cpp_class_is_valuetype(verifyClass) ||
+        api.il2cpp_class_value_size(addClass, &alignment) != c.addSize ||
+        api.il2cpp_class_value_size(verifyClass, &alignment) != c.verifySize) {
+        c.bindStatus = CABBIRD_STATUS_V1_CONFLICT;
+        return false;
+    }
+    c.recordSizesValid = true;
+    return true;
+}
 bool BindBase(Context& c, const Runtime& runtime) {
     if (c.bound) return true;
+    if (!c.recordSizesValid) return false;
+    const auto& api = runtime.Functions();
     struct Field { const char *type, *name, *valueType, *key; std::uint32_t size; };
     const Field fields[]{
         {kData, "<entityId>k__BackingField", "System.Int32", "dataId", 4},
@@ -305,7 +325,6 @@ bool BindBase(Context& c, const Runtime& runtime) {
     c.heroClass = runtime.FindClassAnyImage(kNamespace, "HeroData");
     c.buffClass = runtime.FindClassAnyImage(kNamespace, "BuffElement");
     c.nullVerify = runtime.FindField(runtime.FindClassAnyImage("", "CustomBattleVerifyInfo"), "s_null");
-    const auto& api = runtime.Functions();
     const bool verify = c.nullVerify && (api.il2cpp_field_get_flags(c.nullVerify) & 0x10U) &&
         runtime.TypeName(api.il2cpp_field_get_type(c.nullVerify)) == "CustomBattleVerifyInfo";
     if (!verify || !c.heroClass || !c.buffClass) c.bindStatus = CABBIRD_STATUS_V1_NOT_FOUND;
@@ -901,12 +920,12 @@ void Report(Context& c, Result result) {
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
     }
 }
-CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (!api || api->struct_size < sizeof(*api) || api->api_version != 1) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        Runtime runtime(*api);
-        if (!Bind(c, runtime)) {
+        if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        Runtime runtime(api->v1);
+        if (!RecordSizes(c, runtime, *api) || !Bind(c, runtime)) {
             Report(c, Result::Unavailable);
             c.reading.ready = false;
             c.snapshot.store(std::make_shared<const Reading>(c.reading));
@@ -1013,11 +1032,12 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV1* api) 
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
 }
-CabbirdStatusV1 CABBIRD_CALL CatalogWork(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+CabbirdStatusV1 CABBIRD_CALL CatalogWork(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
-    if (!api || api->struct_size < sizeof(*api) || api->api_version != 1) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-    Runtime runtime(*api);
+    if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+    Runtime runtime(api->v1);
     try {
+        if (!RecordSizes(c, runtime, *api)) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         if (!CatalogStep(c, runtime)) {
             EndCatalog(c, runtime); c.building.clear(); c.catalogFailed.store(true);
             LogCatalogFailure(c);
@@ -1045,14 +1065,14 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (!requested && !catalogRequested && !detailsRequested && !c.visible.load() && c.owned.empty() &&
             (!desired || desired->empty()) && !c.scanning.load() && c.detailTasks.empty()) return;
         if (!requested && (c.scanning.load() || detailsRequested || !c.detailTasks.empty()) && now < c.nextRead) {
-            static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, CatalogWork, &c));
+            static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user, CatalogWork, &c));
             return;
         }
         if (!requested && !c.scanning.load() && now < c.nextRead) return;
         if (!c.extraBound && now < c.nextBind) return;
         c.nextBind = now + std::chrono::seconds(1);
         c.nextRead = now + std::chrono::milliseconds(250);
-        static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, GameWork, &c));
+        static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user, GameWork, &c));
     } catch (...) { LogOnce(c, 16, "log.update", "Buff Tools: game update failed."); }
 }
 CabbirdStatusV1 CABBIRD_CALL RestoreWork(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
@@ -1414,13 +1434,14 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
-        c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
+        const auto invocation = Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
+        c->il2cpp = invocation && invocation.get()->struct_size >= sizeof(CabbirdIl2CppServiceV2) ? invocation.get() : nullptr;
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         const auto* ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
         if (!c->core || !c->core->read_memory || !c->core->module_base || !c->core->log ||
-            !c->player || !c->player->snapshot || !c->il2cpp || !c->il2cpp->with_runtime ||
+            !c->player || !c->player->snapshot || !c->il2cpp || !c->il2cpp->with_runtime || !c->il2cpp->with_runtime_v2 ||
             !c->metadata || !c->metadata->resolve_method || !c->metadata->resolve_instance_field ||
             !c->lifecycle || !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup ||
             !c->windows || !c->windows->register_window || !c->windows->release_window ||
@@ -1428,7 +1449,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             !ui->text || !ui->text_wrapped || !ui->input_text || !ui->input_uint32 || !ui->same_line ||
             !ui->button_enabled || !ui->button_selected || !ui->checkbox || !ui->begin_child || !ui->end_child || !ui->separator)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        auto profile = LoadProfile(Host(host), "compatibility.profile.json", {"ap", "GameAssembly.dll", "il2cpp", "cabbird.buff-tools.v1"});
+        auto profile = LoadProfile(Host(host), "compatibility.profile.json", {"ap", "GameAssembly.dll", "il2cpp", "carolbicsi.buff-tools.v1"});
         if (!profile) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         c->profile = std::move(profile).value();
         c->idOffset = c->profile.Value("dataId", 4096, 4);
@@ -1482,7 +1503,8 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.running.store(false);
-        if (c.infos || !c.detailTasks.empty() || !c.owned.empty() || !c.config.Stop()) return Status(CABBIRD_STATUS_V1_FAILED);
+        const bool saved = c.config.Stop();
+        if (c.infos || !c.detailTasks.empty() || !c.owned.empty() || !saved) return Status(CABBIRD_STATUS_V1_FAILED);
         if (c.cleanup.id) {
             const auto status = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
@@ -1503,7 +1525,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("cabbird.buff-tools"), StringView("Buff Tools"), StringView("Cabbird"), StringView("1.0.0"),
+        StringView("carolbicsi.buff-tools"), StringView("Buff Tools"), StringView("CarolBicsi"), StringView("1.0.0"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

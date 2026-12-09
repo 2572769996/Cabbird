@@ -99,7 +99,6 @@ struct Context {
     std::atomic_bool scanOnEnter{true};
     std::atomic_bool configuredAlwaysOn{};
     std::atomic_bool scanRequested{};
-    std::atomic_uint pendingToggles{};
     const CabbirdUiServiceV1* ui{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdInputServiceV1* input{};
@@ -210,7 +209,8 @@ void CABBIRD_CALL ToggleAlwaysHotkey(void* raw, CabbirdGenerationHandleV1 hotkey
         std::scoped_lock lock(c.settingsMutex);
         if (!c.running.load() || c.capturingScanHotkey || c.capturingAlwaysHotkey ||
             hotkey.id != c.alwaysHotkey.id) return;
-        c.pendingToggles.fetch_add(1);
+        c.settings.alwaysOn = c.settings.alwaysOn ? 0 : 1;
+        SaveSettings(c);
     } catch (...) { LogOnce(c, 8, "log.hotkey", "Special Kibo Markers: a hotkey callback failed."); }
 }
 CabbirdStatusV1 BindHotkey(Context& c, bool scan, std::uint32_t key, std::uint32_t modifiers) {
@@ -400,9 +400,8 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* user, const CabbirdIl2CppApiV1* api)
         bool expanded{};
         if (c.running.load()) {
             const bool configured = c.configuredAlwaysOn.load();
-            const bool toggle = (c.pendingToggles.exchange(0) & 1U) != 0;
             expanded = c.rangePolicy.Tick(std::chrono::steady_clock::now(), manager != nullptr,
-                c.scanRequested.exchange(false), toggle, c.scanOnEnter.load(),
+                c.scanRequested.exchange(false), false, c.scanOnEnter.load(),
                 c.scanSeconds.load(), configured);
             expanded = expanded || (c.scan && c.scan->InProgress());
         } else {

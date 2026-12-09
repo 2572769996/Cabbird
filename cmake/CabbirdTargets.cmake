@@ -156,6 +156,7 @@ set(CABBIRD_PORTED_SOURCES
       src/game/unity/dispatch_tick_hook.cpp
       src/game/unity/unity_build_profile.cpp
       src/game/unity/unity_metadata.cpp
+      src/game/unity/unity_method_hook.cpp
     src/plugin/semver.cpp
     src/plugin/plugin_package.cpp
     src/repository/artifact_crypto.cpp

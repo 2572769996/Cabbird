@@ -5,7 +5,11 @@
   "section": "il2cpp",
   "contract": "azur.route-capture.v1",
   "layout": {
-    "collisionMask": 2101249
+    "collisionMask": 2101249,
+    "elementId": 705283724,
+    "formulaId": 104,
+    "blockedPetId": 500602,
+    "blockedConfigId": 310670
   },
   "symbols": []
 }

@@ -1,3 +1,5 @@
+// Plugin origin: W//Z; fork integration by CarolBicsi.
+// Source: https://github.com/CarolBcsi/Cabbird/tree/8664560
 // Local trial kibo. Species, feature and genes come from the live process.
 // Classes, fields and methods use runtime metadata; dictionary layouts use the package profile.
 #include "cabbird/sdk/il2cpp.hpp"
@@ -6,9 +8,14 @@
 #include "cabbird/sdk/profile.hpp"
 #include "cabbird/sdk/config_save_queue.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
+#include "cabbird/sdk/services/unity_method_hook.h"
+#include "cabbird/plugin_support/feature_hotkeys.hpp"
+#include "cabbird/plugin_support/xlua_values.hpp"
 #include <nlohmann/json.hpp>
 #include <array>
+#include <charconv>
 #include "runtime_files.hpp"
+#include "runtime_access.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -37,11 +44,20 @@ using cabbird::sdk::StringView;
 using cabbird::sdk::Succeeded;
 
 CabbirdStatusV1 Fail(uint32_t code) noexcept { return {code, 0, {nullptr, 0}}; }
-using cabbird::sdk::il2cpp::Context;
+using Context = trial_kibo::Runtime;
 using cabbird::sdk::il2cpp::Il2CppClass;
 using cabbird::sdk::il2cpp::Il2CppObject;
 using cabbird::sdk::il2cpp::MethodInfo;
 using Object = CabbirdIl2CppObjectV1;
+
+bool RuntimeAvailable(const CabbirdIl2CppApiV2* api) {
+    return api && api->struct_size >= sizeof(*api) && api->api_version == 2 &&
+        api->v1.struct_size >= sizeof(api->v1) && api->v1.api_version == 1 &&
+        api->il2cpp_object_new && api->il2cpp_field_set_value && api->il2cpp_class_is_valuetype &&
+        api->il2cpp_class_is_enum && api->il2cpp_class_value_size && api->il2cpp_class_instance_size &&
+        api->il2cpp_class_from_type && api->il2cpp_field_get_offset && api->il2cpp_type_is_byref &&
+        api->il2cpp_class_get_element_class;
+}
 
 cabbird::sdk::Localizer g_text;
 std::string Tr(const char* key, const char* fallback) { return g_text.Text(key, fallback); }
@@ -49,9 +65,7 @@ std::string LocalizedStatus(const char* key, const char* fallback, std::initiali
     return g_text.Format(key, fallback, {arguments.begin(), arguments.size()});
 }
 
-struct DictionaryLayout {
-    uint32_t wide_size{}, narrow_size{}, hash{}, next{}, key{}, wide_value{}, narrow_value{};
-};
+using DictionaryLayout = trial_kibo::DictionaryLayout;
 DictionaryLayout g_layout;
 
 bool LoadLayout(const cabbird::sdk::Host& services, std::string& error) {
@@ -77,7 +91,6 @@ std::string g_plugin_dir;
 std::string g_out_dir;
 std::string g_cfg_path;
 trial_kibo::RuntimeFiles g_files;
-std::vector<std::string> g_lua_paths;
 
 std::string Utf8ToAcp(const std::string& utf8) {
     if (utf8.empty()) return {};
@@ -282,7 +295,7 @@ struct NameTable {
 struct Plugin {
     const CabbirdUiServiceV1* ui{};
     const CabbirdWindowServiceV1* windows{};
-    const CabbirdIl2CppServiceV1* il2cpp{};
+    const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
     CabbirdGenerationHandleV1 cleanup{};
     CabbirdGenerationHandleV1 window{};
@@ -320,7 +333,7 @@ struct Plugin {
     float mount_rescue_rot[4]{0.f, 0.f, 0.f, 1.f};
     bool mount_rescue_valid{};
     double local_sp_timer{};
-    bool hk_prev[3]{};
+    cabbird::plugins::FeatureHotkeys hotkeys;
 };
 
 bool Has(const CabbirdUiServiceV1* ui, size_t offset, size_t width) {
@@ -821,33 +834,31 @@ bool ParseGenes(const char* text, const NameTable& dna_names, std::vector<Gene>&
         if (token.empty()) continue;
 
         std::string name_or_id = token;
-        unsigned long level = 0;
-        unsigned long pos = index + 1;
+        uint32_t level = 0;
+        uint32_t pos = index + 1;
         const auto colon1 = token.find(':');
         if (colon1 != std::string::npos) {
             name_or_id = Trim(token.substr(0, colon1));
             const auto rest = token.substr(colon1 + 1);
             const auto colon2 = rest.find(':');
-            char* parse_end = nullptr;
-            if (colon2 == std::string::npos) {
-                level = std::strtoul(rest.c_str(), &parse_end, 10);
-                if (parse_end == rest.c_str()) {
-                    error = Tr("trial.text-052", "Gene \"") + token + Tr("trial.text-053", "\" has an invalid level. Use name:level:position");
-                    return false;
-                }
-            } else {
-                level = std::strtoul(rest.substr(0, colon2).c_str(), &parse_end, 10);
-                if (parse_end == rest.c_str()) {
-                    error = Tr("trial.text-052", "Gene \"") + token + Tr("trial.text-054", "\" has an invalid level");
-                    return false;
-                }
-                const auto pos_text = rest.substr(colon2 + 1);
-                pos = std::strtoul(pos_text.c_str(), &parse_end, 10);
-                if (parse_end == pos_text.c_str()) {
-                    error = Tr("trial.text-052", "Gene \"") + token + Tr("trial.text-055", "\" has an invalid position");
+            const auto level_text = Trim(rest.substr(0, colon2));
+            const auto parsed_level = std::from_chars(level_text.data(), level_text.data() + level_text.size(), level);
+            if (parsed_level.ec != std::errc{} || parsed_level.ptr != level_text.data() + level_text.size() || level > 10) {
+                error = LocalizedStatus("error.gene-level", "Gene \"{0}\" has an invalid level (0-10)", {token});
+                return false;
+            }
+            if (colon2 != std::string::npos) {
+                const auto pos_text = Trim(rest.substr(colon2 + 1));
+                const auto parsed_pos = std::from_chars(pos_text.data(), pos_text.data() + pos_text.size(), pos);
+                if (parsed_pos.ec != std::errc{} || parsed_pos.ptr != pos_text.data() + pos_text.size() || pos == 0 || pos > 12) {
+                    error = LocalizedStatus("error.gene-position", "Gene \"{0}\" has an invalid position (1-12)", {token});
                     return false;
                 }
             }
+        }
+        if (index == 12) {
+            error = Tr("error.gene-limit", "Select up to 12 genes");
+            return false;
         }
 
         int32_t id = 0;
@@ -884,6 +895,9 @@ bool InvokeDone(Context& runtime, const MethodInfo* method, Il2CppObject* instan
 bool InvokeI32(Context& runtime, const MethodInfo* method, Il2CppObject* instance, void** args, int32_t& value) {
     Object* boxed = nullptr;
     if (!runtime.Invoke(method, instance, args, &boxed) || boxed == nullptr) return false;
+    const auto storage = runtime.Describe(runtime.Functions().il2cpp_class_get_type(
+        runtime.Functions().il2cpp_object_get_class(boxed)));
+    if (storage.kind != trial_kibo::StorageKind::Integer || storage.size != sizeof(value)) return false;
     const auto* raw = static_cast<const int32_t*>(runtime.Functions().il2cpp_object_unbox(boxed));
     if (raw == nullptr) return false;
     value = *raw;
@@ -898,39 +912,22 @@ bool InvokeU32(Context& runtime, const MethodInfo* method, Il2CppObject* instanc
 }
 
 bool ReadI32(Context& runtime, Il2CppObject* object, const char* name, int32_t& value) {
-    auto* field = runtime.FindField(runtime.Functions().il2cpp_object_get_class(object), name);
-    if (field == nullptr) return false;
-    runtime.Functions().il2cpp_field_get_value(object, field, &value);
-    return true;
+    return runtime.ReadScalar(object, name, value);
 }
-
 bool ReadU32(Context& runtime, Il2CppObject* object, const char* name, uint32_t& value) {
-    int32_t raw = 0;
-    if (!ReadI32(runtime, object, name, raw)) return false;
-    value = static_cast<uint32_t>(raw);
-    return true;
+    return runtime.ReadScalar(object, name, value);
 }
-
 bool ReadU64(Context& runtime, Il2CppObject* object, const char* name, uint64_t& value) {
-    auto* field = runtime.FindField(runtime.Functions().il2cpp_object_get_class(object), name);
-    if (field == nullptr) return false;
-    runtime.Functions().il2cpp_field_get_value(object, field, &value);
-    return true;
+    return runtime.ReadScalar(object, name, value);
 }
-
 bool ReadObject(Context& runtime, Il2CppObject* object, const char* name, Object*& value) {
-    auto* field = runtime.FindField(runtime.Functions().il2cpp_object_get_class(object), name);
-    if (field == nullptr) return false;
-    value = nullptr;
-    runtime.Functions().il2cpp_field_get_value(object, field, &value);
-    return true;
+    return runtime.ReadReference(object, name, value);
 }
-
 Object* StaticObject(Context& runtime, Il2CppClass* klass, const char* name) {
+    if (!klass || !name) return nullptr;
     auto* field = runtime.FindField(klass, name);
-    if (field == nullptr) return nullptr;
-    if ((runtime.Functions().il2cpp_field_get_flags(field) & kFieldStatic) == 0) return nullptr;
-    Object* value = nullptr;
+    if (runtime.Field(nullptr, field, true).kind != trial_kibo::StorageKind::Reference) return nullptr;
+    Object* value{};
     runtime.Functions().il2cpp_field_static_get_value(field, &value);
     return value;
 }
@@ -952,8 +949,8 @@ bool NameHas(const std::string& name, const char* needle) {
     return needle != nullptr && name.find(needle) != std::string::npos;
 }
 
-bool ReadPointer(std::uintptr_t address, Object** out) {
-    if (out == nullptr) return false;
+bool ReadPointer(Context& runtime, std::uintptr_t address, Object** out) {
+    if (out == nullptr || !runtime.AllowsRead(address, sizeof(*out), trial_kibo::StorageKind::Reference)) return false;
     __try {
         std::memcpy(out, reinterpret_cast<const void*>(address), sizeof(*out));
         return true;
@@ -963,8 +960,8 @@ bool ReadPointer(std::uintptr_t address, Object** out) {
     }
 }
 
-bool ReadI32Raw(std::uintptr_t address, int32_t* out) {
-    if (out == nullptr) return false;
+bool ReadI32Raw(Context& runtime, std::uintptr_t address, int32_t* out) {
+    if (out == nullptr || !runtime.AllowsRead(address, sizeof(*out), trial_kibo::StorageKind::Integer)) return false;
     __try {
         std::memcpy(out, reinterpret_cast<const void*>(address), sizeof(*out));
         return true;
@@ -974,8 +971,8 @@ bool ReadI32Raw(std::uintptr_t address, int32_t* out) {
     }
 }
 
-bool ReadF32Raw(std::uintptr_t address, float* out) {
-    if (out == nullptr) return false;
+bool ReadF32Raw(Context& runtime, std::uintptr_t address, float* out) {
+    if (out == nullptr || !runtime.AllowsRead(address, sizeof(*out), trial_kibo::StorageKind::Floating)) return false;
     __try {
         std::memcpy(out, reinterpret_cast<const void*>(address), sizeof(*out));
         return true;
@@ -985,40 +982,13 @@ bool ReadF32Raw(std::uintptr_t address, float* out) {
     }
 }
 
-bool ReadU64Raw(std::uintptr_t address, uint64_t* out) {
-    if (out == nullptr) return false;
+bool ReadU64Raw(Context& runtime, std::uintptr_t address, uint64_t* out) {
+    if (out == nullptr || !runtime.AllowsRead(address, sizeof(*out), trial_kibo::StorageKind::Integer)) return false;
     __try {
         std::memcpy(out, reinterpret_cast<const void*>(address), sizeof(*out));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *out = 0;
-        return false;
-    }
-}
-
-bool WriteI32Raw(std::uintptr_t address, int32_t value) {
-    __try {
-        std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool WriteU64Raw(std::uintptr_t address, uint64_t value) {
-    __try {
-        std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool WritePointerRaw(std::uintptr_t address, Object* value) {
-    __try {
-        std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
@@ -1040,16 +1010,16 @@ Object* DictionaryValueByClass(Context& runtime, Object* dictionary, const char*
     if (header == 0) return nullptr;
     // Same entry layout the loaded player-teleport profile uses for this client:
     // 24-byte dictionary entries, reference value at byte 16.
-    const uint32_t stride = g_layout.wide_size;
+    const auto stride = runtime.EntryStride(entries, g_layout.wide_size);
     const uint32_t value_offset = g_layout.wide_value;
     const auto length = runtime.Functions().il2cpp_array_length(entries);
     if (length < static_cast<uint32_t>(count)) return nullptr;
     for (int32_t row = 0; row < count; ++row) {
         const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * stride;
         int32_t hash = 0;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash == -1) continue;
+        if (!ReadI32Raw(runtime, entry + g_layout.hash, &hash) || hash == -1) continue;
         Object* value = nullptr;
-        if (!ReadPointer(entry + value_offset, &value) || !PlausibleObject(value)) continue;
+        if (!ReadPointer(runtime, entry + value_offset, &value) || !PlausibleObject(value)) continue;
         const auto name = ClassName(runtime, runtime.Functions().il2cpp_object_get_class(value));
         if (name == needle || (name.size() > std::strlen(needle) && name.ends_with(needle) && name[name.size() - std::strlen(needle) - 1] == '.'))
             return value;
@@ -1079,6 +1049,9 @@ bool ForEachPair(Context& runtime, Object* dictionary, bool (*visit)(Context&, O
         return false;
     }
     auto* enumerator_class = runtime.Functions().il2cpp_object_get_class(enumerator);
+    auto* receiver = runtime.Extended().il2cpp_class_is_valuetype(enumerator_class)
+        ? reinterpret_cast<Object*>(runtime.Functions().il2cpp_object_unbox(enumerator)) : enumerator;
+    if (!receiver) return false;
     const auto* move_next = runtime.FindMethod(enumerator_class, "MoveNext", 0);
     const auto* get_current = runtime.FindMethod(enumerator_class, "get_Current", 0);
     if (move_next == nullptr || get_current == nullptr) {
@@ -1087,14 +1060,17 @@ bool ForEachPair(Context& runtime, Object* dictionary, bool (*visit)(Context&, O
     }
     for (int step = 0; step < 20000; ++step) {
         Object* boxed = nullptr;
-        if (!runtime.Invoke(move_next, enumerator, nullptr, &boxed) || boxed == nullptr) {
+        if (!runtime.Invoke(move_next, receiver, nullptr, &boxed) || boxed == nullptr) {
             error = Tr("trial.text-062", "MoveNext failed");
             return false;
         }
         const auto* flag = static_cast<const uint8_t*>(runtime.Functions().il2cpp_object_unbox(boxed));
+        const auto flag_type = runtime.Describe(runtime.Functions().il2cpp_class_get_type(
+            runtime.Functions().il2cpp_object_get_class(boxed)));
+        if (flag_type.kind != trial_kibo::StorageKind::Boolean || flag_type.size != sizeof(bool)) return false;
         if (flag == nullptr || *flag == 0) return true;
         Object* pair = nullptr;
-        if (!runtime.Invoke(get_current, enumerator, nullptr, &pair) || pair == nullptr) {
+        if (!runtime.Invoke(get_current, receiver, nullptr, &pair) || pair == nullptr) {
             error = Tr("trial.text-063", "Current failed");
             return false;
         }
@@ -1120,7 +1096,7 @@ bool ReadGenes(Context& runtime, Object* pet, std::vector<Gene>& genes, std::str
     for (int32_t index = 0; index < count; ++index) {
         Object* gene = nullptr;
         const auto address = reinterpret_cast<std::uintptr_t>(items) + header + static_cast<std::size_t>(index) * sizeof(void*);
-        if (!ReadPointer(address, &gene) || !PlausibleObject(gene)) continue;
+        if (!ReadPointer(runtime, address, &gene) || !PlausibleObject(gene)) continue;
         Gene item{};
         ReadU32(runtime, gene, "geneId", item.id);
         ReadU32(runtime, gene, "geneLv", item.level);
@@ -1188,13 +1164,14 @@ bool AppendPets(Context& runtime, Object* dictionary, std::vector<Owned>& pets, 
         error = Tr("trial.text-066", "Invalid kibo dictionary entries");
         return false;
     }
+    const auto entry_stride_1145 = runtime.EntryStride(entries, g_layout.wide_size);
     for (int32_t row = 0; row < count && static_cast<int>(pets.size()) < kMaxPets; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
+        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_1145;
         int32_t hash = 0;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash == -1) continue;
+        if (!ReadI32Raw(runtime, entry + g_layout.hash, &hash) || hash == -1) continue;
         Owned owned{};
         Object* pet = nullptr;
-        if (!ReadU64Raw(entry + g_layout.key, &owned.guid) || !ReadPointer(entry + g_layout.wide_value, &pet) || !PlausibleObject(pet)) continue;
+        if (!ReadU64Raw(runtime, entry + g_layout.key, &owned.guid) || !ReadPointer(runtime, entry + g_layout.wide_value, &pet) || !PlausibleObject(pet)) continue;
         if (std::any_of(pets.begin(), pets.end(), [&](const Owned& existing) { return existing.guid == owned.guid; })) continue;
         ReadI32(runtime, pet, "configId", owned.config_id);
         ReadI32(runtime, pet, "lv", owned.level);
@@ -1297,7 +1274,7 @@ std::vector<std::string> SchemeNames(Context& runtime, Object* reader) {
     for (uint32_t index = 0; index < count; ++index) {
         Object* item = nullptr;
         const auto address = reinterpret_cast<std::uintptr_t>(array) + header + static_cast<std::size_t>(index) * sizeof(void*);
-        if (!ReadPointer(address, &item) || !PlausibleObject(item)) {
+        if (!ReadPointer(runtime, address, &item) || !PlausibleObject(item)) {
             names.emplace_back();
             continue;
         }
@@ -1319,7 +1296,7 @@ std::vector<int32_t> FieldTypes(Context& runtime, Object* reader) {
     if (header == 0 || count > 256) return types;
     for (uint32_t index = 0; index < count; ++index) {
         int32_t value = 0;
-        if (!ReadI32Raw(reinterpret_cast<std::uintptr_t>(array) + header + static_cast<std::size_t>(index) * 4, &value)) break;
+        if (!ReadI32Raw(runtime, reinterpret_cast<std::uintptr_t>(array) + header + static_cast<std::size_t>(index) * 4, &value)) break;
         types.push_back(value);
     }
     return types;
@@ -1334,7 +1311,7 @@ Object* ColumnObject(Context& runtime, Object* reader, const char* column) {
     for (uint32_t index = 0; index < count; ++index) {
         Object* item = nullptr;
         const auto address = reinterpret_cast<std::uintptr_t>(array) + header + static_cast<std::size_t>(index) * sizeof(void*);
-        if (!ReadPointer(address, &item) || !PlausibleObject(item)) continue;
+        if (!ReadPointer(runtime, address, &item) || !PlausibleObject(item)) continue;
         if (runtime.ReadString(item).value_or("") == column) return item;
     }
     return nullptr;
@@ -1380,9 +1357,7 @@ std::string LangText(Context& runtime, Object* lang) {
 
 bool ClassLooksLikeValueType(Context& runtime, Object* boxed) {
     if (!PlausibleObject(boxed)) return false;
-    const auto name = ClassName(runtime, runtime.Functions().il2cpp_object_get_class(boxed));
-    return name.find("TDPet") != std::string::npos || name.find("VString") != std::string::npos ||
-           name.find("ValueType") != std::string::npos;
+    return runtime.Extended().il2cpp_class_is_valuetype(runtime.Functions().il2cpp_object_get_class(boxed));
 }
 
 Object* ValueThis(Context& runtime, Object* boxed) {
@@ -1394,6 +1369,7 @@ Object* ValueThis(Context& runtime, Object* boxed) {
 
 std::string ReadBoxedString(Context& runtime, Object* boxed) {
     if (!PlausibleObject(boxed)) return {};
+    if (ClassName(runtime, runtime.Functions().il2cpp_object_get_class(boxed)) != "System.String") return {};
     return runtime.ReadString(boxed).value_or("");
 }
 
@@ -1469,8 +1445,7 @@ std::string ResolveRowName(Context& runtime, Object* row, Object* table, Object*
             Object* exception = nullptr;
             if (runtime.Invoke(read_lang, reader, lang_args, &lang, &exception) && PlausibleObject(lang)) {
                 long long lang_key = 0;
-                if (auto* field = runtime.FindField(runtime.Functions().il2cpp_object_get_class(lang), "langKey"))
-                    runtime.Functions().il2cpp_field_get_value(lang, field, &lang_key);
+                runtime.ReadScalar(lang, "langKey", lang_key);
                 auto name = LangText(runtime, lang);
                 if (!UsableDisplayName(name)) name = LookupLang(runtime, get_lang_value, group_object, lang_key);
                 if (UsableDisplayName(name)) return name;
@@ -1510,8 +1485,7 @@ std::string ResolveRowName(Context& runtime, Object* row, Object* table, Object*
             long long lang_key = 0;
             Object* group = nullptr;
             ReadObject(runtime, lang, "group", group);
-            if (auto* field = runtime.FindField(runtime.Functions().il2cpp_object_get_class(lang), "langKey"))
-                runtime.Functions().il2cpp_field_get_value(lang, field, &lang_key);
+            runtime.ReadScalar(lang, "langKey", lang_key);
             auto name = LangText(runtime, lang);
             if (!UsableDisplayName(name)) {
                 Object* use_group = PlausibleObject(group) ? group : group_object;
@@ -1535,9 +1509,6 @@ std::string ResolveRowName(Context& runtime, Object* row, Object* table, Object*
         if (sample.empty()) sample = exception != nullptr ? ManagedText(runtime, exception) : "GetVString fail";
         return {};
     }
-    int32_t vs_key = 0;
-    if (void* raw = runtime.Functions().il2cpp_object_unbox(vstring))
-        vs_key = *static_cast<const int32_t*>(raw);
     const auto* get_value = MethodOf(runtime, vstring, "get_value", 0);
     Object* key_text_object = nullptr;
     std::string key_text;
@@ -1552,7 +1523,7 @@ std::string ResolveRowName(Context& runtime, Object* row, Object* table, Object*
         if (!UsableDisplayName(name) && UsableDisplayName(key_text)) name = key_text;
     }
     if (!UsableDisplayName(name) && sample.empty())
-        sample = "vsKey=" + std::to_string(vs_key) + " keyText=[" + key_text + "]";
+        sample = "keyText=[" + key_text + "]";
     return UsableDisplayName(name) ? name : std::string{};
 }
 
@@ -1629,11 +1600,12 @@ bool DumpTable(Context& runtime, const char* table_name, const char* file_name, 
             if (ReadI32(runtime, offsets, "_count", count) && ReadObject(runtime, offsets, "_entries", entries) &&
                 PlausibleObject(entries) && count > 0 && count <= 20000) {
                 const auto header = runtime.ArrayElementBase();
+                const auto entry_stride_1586 = runtime.EntryStride(entries, g_layout.narrow_size);
                 for (int32_t row = 0; row < count && header != 0; ++row) {
-                    const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.narrow_size;
+                    const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_1586;
                     int32_t hash = 0;
                     int32_t key = 0;
-                    if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash == -1 || !ReadI32Raw(entry + g_layout.key, &key)) continue;
+                    if (!ReadI32Raw(runtime, entry + g_layout.hash, &hash) || hash == -1 || !ReadI32Raw(runtime, entry + g_layout.key, &key)) continue;
                     keys.push_back(key);
                 }
             }
@@ -1869,15 +1841,7 @@ Object* NewObject(Context& runtime, Il2CppClass* klass, std::string& error) {
         try_note("Activator：", exception);
     }
 
-    // 5) il2cpp_object_new is not on the Cabbird API. Resolve it from the loaded
-    // GameAssembly export table and run the instance constructor afterwards.
-    static ObjectNewFn object_new = nullptr;
-    static bool object_new_tried = false;
-    if (!object_new_tried) {
-        object_new_tried = true;
-        if (const auto module = GetModuleHandleA("GameAssembly.dll"))
-            object_new = reinterpret_cast<ObjectNewFn>(GetProcAddress(module, "il2cpp_object_new"));
-    }
+    const auto object_new = runtime.Extended().il2cpp_object_new;
     if (object_new != nullptr) {
         Object* allocated = CallObjectNew(object_new, klass);
         if (PlausibleObject(allocated)) {
@@ -1909,38 +1873,12 @@ Object* CloneObject(Context& runtime, Object* source) {
 
 void SpawnNote(const std::string& text);
 
-using FieldSetFn = void (*)(Object*, void*, void*);
-
-FieldSetFn FieldSet() {
-    static FieldSetFn function = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        if (const auto module = GetModuleHandleA("GameAssembly.dll"))
-            function = reinterpret_cast<FieldSetFn>(GetProcAddress(module, "il2cpp_field_set_value"));
-    }
-    return function;
+template<class T>
+bool WriteFieldRaw(Context& runtime, Object* object, const char* name, const T* value) {
+    return runtime.WriteScalar(object, name, value);
 }
-
-bool CallFieldSet(FieldSetFn function, Object* object, void* field, void* value) {
-    if (function == nullptr || object == nullptr || field == nullptr || value == nullptr) return false;
-    __try {
-        function(object, field, value);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool WriteFieldRaw(Context& runtime, Object* object, const char* name, void* value) {
-    if (!PlausibleObject(object) || name == nullptr) return false;
-    auto* field = runtime.FindField(runtime.Functions().il2cpp_object_get_class(object), name);
-    return CallFieldSet(FieldSet(), object, field, value);
-}
-
-// For reference-type fields, il2cpp_field_set_value stores `value` directly as the managed pointer (NOT &value).
-bool WriteObjectField(Context& runtime, Object* object, const char* name, Object* ref_value) {
-    return WriteFieldRaw(runtime, object, name, ref_value);
+bool WriteObjectField(Context& runtime, Object* object, const char* name, Object* value) {
+    return runtime.WriteReference(object, name, value);
 }
 
 const MethodInfo* FindMethodParam(Context& runtime, Il2CppClass* klass, const char* name, const char* param_needle) {
@@ -1972,139 +1910,62 @@ void DetachListField(Context& runtime, Object* clone, const char* name) {
     WriteObjectField(runtime, clone, name, copy);
 }
 
+const MethodInfo* ReferenceAdd(Context& runtime, Il2CppClass* klass, Object* item, bool dictionary) {
+    const MethodInfo* found{};
+    for (auto* owner = klass; owner; owner = runtime.Functions().il2cpp_class_get_parent(owner)) {
+        void* iterator{};
+        while (const auto* method = runtime.Functions().il2cpp_class_get_methods(owner, &iterator)) {
+            const auto* name = runtime.Functions().il2cpp_method_get_name(method);
+            if (!name || std::strcmp(name, "Add") != 0 ||
+                runtime.Functions().il2cpp_method_get_param_count(method) != (dictionary ? 2u : 1u) ||
+                runtime.TypeName(runtime.Functions().il2cpp_method_get_return_type(method)) != "System.Void") continue;
+            std::uint32_t implementation{};
+            if (runtime.Functions().il2cpp_method_get_flags(method, &implementation) & kFieldStatic) continue;
+            if (dictionary && runtime.TypeName(runtime.Functions().il2cpp_method_get_param(method, 0)) != "System.UInt64") continue;
+            const auto value = runtime.Describe(runtime.Functions().il2cpp_method_get_param(method, dictionary ? 1 : 0));
+            if (value.kind != trial_kibo::StorageKind::Reference ||
+                (item && !runtime.Functions().il2cpp_class_is_assignable_from(value.klass,
+                    runtime.Functions().il2cpp_object_get_class(item)))) continue;
+            if (found) return nullptr;
+            found = method;
+        }
+        if (found) return found;
+    }
+    return nullptr;
+}
+
 bool ListAppend(Context& runtime, Object* list, Object* item) {
     if (!PlausibleObject(list) || !PlausibleObject(item)) return false;
-    auto* list_class = runtime.Functions().il2cpp_object_get_class(list);
-    const auto* add = runtime.FindMethod(list_class, "Add", 1);
-    Object* exception = nullptr;
-    void* add_args[]{item};
-    if (add != nullptr && InvokeDone(runtime, add, list, add_args, &exception)) return true;
-    int32_t size = 0;
-    Object* items = nullptr;
-    if (!ReadI32(runtime, list, "_size", size) || size < 0 || !ReadObject(runtime, list, "_items", items) ||
-        !PlausibleObject(items))
-        return false;
-    if (static_cast<uint32_t>(size) >= runtime.Functions().il2cpp_array_length(items)) return false;
-    const auto header = runtime.ArrayElementBase();
-    if (header == 0) return false;
-    const auto slot = reinterpret_cast<std::uintptr_t>(items) + header + static_cast<std::size_t>(size) * sizeof(void*);
-    if (!WritePointerRaw(slot, item)) return false;
-    int32_t next = size + 1;
-    return WriteFieldRaw(runtime, list, "_size", &next);
+    const auto* add = ReferenceAdd(runtime, runtime.Functions().il2cpp_object_get_class(list), item, false);
+    Object* exception{};
+    void* args[]{item};
+    return add && InvokeDone(runtime, add, list, args, &exception);
 }
 
 bool DictionaryContains(Context& runtime, Object* dictionary, uint64_t key) {
-    int32_t count = 0;
-    Object* entries = nullptr;
-    if (!ReadI32(runtime, dictionary, "_count", count) || !ReadObject(runtime, dictionary, "_entries", entries) ||
-        !PlausibleObject(entries) || count <= 0)
-        return false;
-    const auto header = runtime.ArrayElementBase();
-    if (header == 0) return false;
-    const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
-    for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
-        int32_t hash = 0;
-        uint64_t existing = 0;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadU64Raw(entry + g_layout.key, &existing)) continue;
-        if (existing == key) return true;
-    }
-    return false;
-}
-
-int DictionaryBucketBase(Context& runtime, Object* entries, Object* buckets, std::size_t header, int32_t count) {
-    const auto entry_limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
-    const auto bucket_length = static_cast<int32_t>(runtime.Functions().il2cpp_array_length(buckets));
-    if (entry_limit <= 0 || bucket_length <= 0) return -1;
-    for (int32_t row = 0; row < entry_limit && row < 32; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
-        int32_t hash = 0;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0) continue;
-        const auto bucket = reinterpret_cast<std::uintptr_t>(buckets) + header +
-                            static_cast<std::size_t>(hash % bucket_length) * sizeof(int32_t);
-        int32_t stored = 0;
-        if (!ReadI32Raw(bucket, &stored)) continue;
-        if (stored == row + 1) return 1;
-        if (stored == row) return 0;
-    }
-    return -1;
+    if (!PlausibleObject(dictionary)) return false;
+    const auto* contains = runtime.FindMethodBySignature(runtime.Functions().il2cpp_object_get_class(dictionary),
+        "ContainsKey", {"System.UInt64"});
+    if (!contains || runtime.TypeName(runtime.Functions().il2cpp_method_get_return_type(contains)) != "System.Boolean") return false;
+    void* args[]{&key};
+    Object* result{};
+    if (!runtime.Invoke(contains, dictionary, args, &result) || !result) return false;
+    const auto type = runtime.Describe(runtime.Functions().il2cpp_class_get_type(runtime.Functions().il2cpp_object_get_class(result)));
+    const auto* value = static_cast<const bool*>(runtime.Functions().il2cpp_object_unbox(result));
+    return type.kind == trial_kibo::StorageKind::Boolean && type.size == sizeof(bool) && value && *value;
 }
 
 bool DictionaryAppend(Context& runtime, Object* dictionary, uint64_t key, Object* value) {
-    int32_t count = 0;
-    int32_t free_count = 0;
-    int32_t free_list = -1;
-    Object* entries = nullptr;
-    Object* buckets = nullptr;
-    if (!ReadI32(runtime, dictionary, "_count", count) || count < 0 ||
-        !ReadObject(runtime, dictionary, "_entries", entries) || !PlausibleObject(entries))
-        return false;
-    ReadI32(runtime, dictionary, "_freeCount", free_count);
-    ReadI32(runtime, dictionary, "_freeList", free_list);
-    ReadObject(runtime, dictionary, "_buckets", buckets);
-    const auto header = runtime.ArrayElementBase();
-    const auto entry_length = static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries));
-    if (header == 0 || entry_length <= 0) return false;
-
-    int32_t index = count;
-    int32_t chained_next = -1;
-    if (free_count > 0 && free_list >= 0 && free_list < entry_length) {
-        index = free_list;
-        const auto free_entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(index) * g_layout.wide_size;
-        if (!ReadI32Raw(free_entry + g_layout.next, &chained_next)) return false;
-    } else if (count >= entry_length) {
-        return false;
-    }
-
-    int32_t hash = static_cast<int32_t>((key ^ (key >> 32)) & 0x7FFFFFFF);
-    if (hash == 0) hash = 1;
-    const auto slot = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(index) * g_layout.wide_size;
-    int32_t next = -1;
-    if (PlausibleObject(buckets)) {
-        const int base = DictionaryBucketBase(runtime, entries, buckets, header, count);
-        const auto bucket_length = static_cast<int32_t>(runtime.Functions().il2cpp_array_length(buckets));
-        if (base >= 0 && bucket_length > 0) {
-            const auto bucket = reinterpret_cast<std::uintptr_t>(buckets) + header +
-                                static_cast<std::size_t>(hash % bucket_length) * sizeof(int32_t);
-            int32_t stored = 0;
-            if (!ReadI32Raw(bucket, &stored)) return false;
-            next = base == 1 ? stored - 1 : stored;
-            const int32_t replacement = base == 1 ? index + 1 : index;
-            if (!WriteI32Raw(bucket, replacement)) return false;
-            SpawnNote("dict-bucket-base=" + std::to_string(base));
-        } else {
-            SpawnNote("dict-bucket-base=unknown");
-        }
-    }
-    if (!WriteI32Raw(slot + g_layout.hash, hash) || !WriteI32Raw(slot + g_layout.next, next) || !WriteU64Raw(slot + g_layout.key, key) ||
-        !WritePointerRaw(slot + g_layout.wide_value, value))
-        return false;
-    if (free_count > 0 && index == free_list) {
-        int32_t left = free_count - 1;
-        if (!WriteFieldRaw(runtime, dictionary, "_freeList", &chained_next) ||
-            !WriteFieldRaw(runtime, dictionary, "_freeCount", &left))
-            return false;
-    } else {
-        int32_t next_count = count + 1;
-        if (!WriteFieldRaw(runtime, dictionary, "_count", &next_count)) return false;
-    }
-    int32_t version = 0;
-    if (ReadI32(runtime, dictionary, "_version", version)) {
-        int32_t next_version = version + 1;
-        WriteFieldRaw(runtime, dictionary, "_version", &next_version);
-    }
-    return true;
+    if (!PlausibleObject(dictionary) || !PlausibleObject(value)) return false;
+    const auto* add = ReferenceAdd(runtime, runtime.Functions().il2cpp_object_get_class(dictionary), value, true);
+    Object* exception{};
+    void* args[]{&key, value};
+    // The managed implementation owns hashing, resizing, free lists and GC write barriers.
+    return add && InvokeDone(runtime, add, dictionary, args, &exception);
 }
 
-ObjectNewFn ObjectAllocator() {
-    static ObjectNewFn function = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        if (const auto module = GetModuleHandleA("GameAssembly.dll"))
-            function = reinterpret_cast<ObjectNewFn>(GetProcAddress(module, "il2cpp_object_new"));
-    }
-    return function;
+ObjectNewFn ObjectAllocator(Context& runtime) {
+    return runtime.Extended().il2cpp_object_new;
 }
 
 Object* NewPetData(Context& runtime, uint64_t guid, std::string& error) {
@@ -2113,7 +1974,7 @@ Object* NewPetData(Context& runtime, uint64_t guid, std::string& error) {
         error = Tr("trial.text-079", "PetData not found");
         return nullptr;
     }
-    Object* pet = CallObjectNew(ObjectAllocator(), klass);
+    Object* pet = CallObjectNew(ObjectAllocator(runtime), klass);
     if (!PlausibleObject(pet)) {
         error = Tr("trial.text-080", "PetData allocation failed");
         return nullptr;
@@ -2171,11 +2032,12 @@ bool DictionaryHasU32(Context& runtime, Object* dictionary, uint32_t key) {
     const auto header = runtime.ArrayElementBase();
     if (header == 0) return false;
     const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
+    const auto entry_stride_2017 = runtime.EntryStride(entries, g_layout.wide_size);
     for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
+        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_2017;
         int32_t hash = 0;
         int32_t existing = 0;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(entry + g_layout.key, &existing)) continue;
+        if (!ReadI32Raw(runtime, entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(runtime, entry + g_layout.key, &existing)) continue;
         if (static_cast<uint32_t>(existing) == key) return true;
     }
     return false;
@@ -2190,13 +2052,14 @@ bool DictionaryFirstObject(Context& runtime, Object* dictionary, uint32_t& key, 
     const auto header = runtime.ArrayElementBase();
     if (header == 0) return false;
     const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
+    const auto entry_stride_2036 = runtime.EntryStride(entries, g_layout.wide_size);
     for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
+        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_2036;
         int32_t hash = 0;
         int32_t existing = 0;
         Object* found = nullptr;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(entry + g_layout.key, &existing) ||
-            !ReadPointer(entry + g_layout.wide_value, &found) || !PlausibleObject(found))
+        if (!ReadI32Raw(runtime, entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(runtime, entry + g_layout.key, &existing) ||
+            !ReadPointer(runtime, entry + g_layout.wide_value, &found) || !PlausibleObject(found))
             continue;
         key = static_cast<uint32_t>(existing);
         value = found;
@@ -2214,14 +2077,15 @@ bool DictionaryFindObject(Context& runtime, Object* dictionary, uint32_t key, Ob
     const auto header = runtime.ArrayElementBase();
     if (header == 0) return false;
     const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
+    const auto entry_stride_2060 = runtime.EntryStride(entries, g_layout.wide_size);
     for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
+        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_2060;
         int32_t hash = 0;
         int32_t existing = 0;
         Object* found = nullptr;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(entry + g_layout.key, &existing) ||
+        if (!ReadI32Raw(runtime, entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(runtime, entry + g_layout.key, &existing) ||
             static_cast<uint32_t>(existing) != key ||
-            !ReadPointer(entry + g_layout.wide_value, &found) || !PlausibleObject(found))
+            !ReadPointer(runtime, entry + g_layout.wide_value, &found) || !PlausibleObject(found))
             continue;
         value = found;
         return true;
@@ -2236,385 +2100,6 @@ Object* DictionaryValue(Context& runtime, Object* container) {
     Object* value = nullptr;
     if (ReadObject(runtime, container, "_value", value) && PlausibleObject(value)) return value;
     return nullptr;
-}
-
-uint64_t AllocateFreeGuid(Context& runtime, Object* owned, Object* all, uint64_t seed_guid, uint32_t config_id) {
-    const uint64_t base = TrialGuid(seed_guid, config_id);
-    for (uint32_t salt = 0; salt < 128; ++salt) {
-        const uint64_t guid = base ^ static_cast<uint64_t>(salt);
-        const bool in_owned = PlausibleObject(owned) && DictionaryContains(runtime, owned, guid);
-        const bool in_all = PlausibleObject(all) && all != owned && DictionaryContains(runtime, all, guid);
-        if (!in_owned && !in_all) return guid;
-    }
-    return 0;
-}
-
-bool DictionarySetU32U64(Context& runtime, Object* dictionary, uint32_t key, uint64_t value, std::string& error) {
-    auto* dict_class = runtime.Functions().il2cpp_object_get_class(dictionary);
-    const auto* set_item = runtime.FindMethod(dict_class, "set_Item", 2);
-    Object* exception = nullptr;
-    void* args[]{&key, &value};
-    if (set_item == nullptr || !InvokeDone(runtime, set_item, dictionary, args, &exception)) {
-        error = exception != nullptr ? ManagedText(runtime, exception) : Tr("trial.text-083", "Box slot replacement failed");
-        return false;
-    }
-    return true;
-}
-
-bool SlotGuid(Context& runtime, Object* slots, uint32_t key, uint64_t& guid) {
-    int32_t count = 0;
-    Object* entries = nullptr;
-    if (!ReadI32(runtime, slots, "_count", count) || !ReadObject(runtime, slots, "_entries", entries) ||
-        !PlausibleObject(entries) || count <= 0)
-        return false;
-    const auto header = runtime.ArrayElementBase();
-    if (header == 0) return false;
-    const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
-    for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
-        int32_t hash = 0;
-        int32_t existing = 0;
-        uint64_t value = 0;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(entry + g_layout.key, &existing) ||
-            static_cast<uint32_t>(existing) != key || !ReadU64Raw(entry + g_layout.wide_value, &value))
-            continue;
-        guid = value;
-        return true;
-    }
-    return false;
-}
-
-bool DictionaryAddU32U64(Context& runtime, Object* dictionary, uint32_t key, uint64_t value, std::string& error) {
-    auto* dict_class = runtime.Functions().il2cpp_object_get_class(dictionary);
-    const auto* add = runtime.FindMethod(dict_class, "Add", 2);
-    Object* exception = nullptr;
-    void* args[]{&key, &value};
-    if (add == nullptr || !InvokeDone(runtime, add, dictionary, args, &exception)) {
-        error = exception != nullptr ? ManagedText(runtime, exception) : Tr("trial.text-084", "Box slot write failed");
-        return false;
-    }
-    return true;
-}
-
-bool DictionaryAddU64U32(Context& runtime, Object* dictionary, uint64_t key, uint32_t value, std::string& error) {
-    auto* dict_class = runtime.Functions().il2cpp_object_get_class(dictionary);
-    const auto* add = runtime.FindMethod(dict_class, "Add", 2);
-    Object* exception = nullptr;
-    void* args[]{&key, &value};
-    if (add == nullptr || !InvokeDone(runtime, add, dictionary, args, &exception)) {
-        error = exception != nullptr ? ManagedText(runtime, exception) : Tr("trial.text-085", "Box index write failed");
-        return false;
-    }
-    return true;
-}
-
-bool DictionaryRemoveU32(Context& runtime, Object* dictionary, uint32_t key) {
-    if (!PlausibleObject(dictionary)) return false;
-    auto* dict_class = runtime.Functions().il2cpp_object_get_class(dictionary);
-    const auto* remove = runtime.FindMethod(dict_class, "Remove", 1);
-    Object* exception = nullptr;
-    void* args[]{&key};
-    return remove != nullptr && InvokeDone(runtime, remove, dictionary, args, &exception);
-}
-
-void RemoveGuidFromSlots(Context& runtime, Object* slots, uint64_t guid) {
-    int32_t count = 0;
-    Object* entries = nullptr;
-    if (!ReadI32(runtime, slots, "_count", count) || !ReadObject(runtime, slots, "_entries", entries) ||
-        !PlausibleObject(entries) || count <= 0)
-        return;
-    const auto header = runtime.ArrayElementBase();
-    if (header == 0) return;
-    const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
-    std::vector<uint32_t> keys;
-    for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
-        int32_t hash = 0;
-        int32_t key = 0;
-        uint64_t value = 0;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(entry + g_layout.key, &key) || !ReadU64Raw(entry + g_layout.wide_value, &value))
-            continue;
-        if (value == guid) keys.push_back(static_cast<uint32_t>(key));
-    }
-    for (const uint32_t key : keys) DictionaryRemoveU32(runtime, slots, key);
-}
-
-uint64_t ReadLoggedGuid() {
-    trial_kibo::FileInput in(g_files, std::string(kOutDir) + "\\spawn_status.txt");
-    if (!in) return 0;
-    uint64_t guid = 0;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("guid=", 0) == 0) guid = std::strtoull(line.c_str() + 5, nullptr, 10);
-    }
-    return guid;
-}
-
-void RefreshCottage(Context& runtime, uint64_t guid, uint32_t box_id);
-
-bool PlaceInBox(Context& runtime, Object* store, Object* seed_pet, Object* pet, uint64_t guid,
-                uint32_t& out_box_zero, uint32_t& out_slot_zero) {
-    (void)seed_pet;
-    out_box_zero = 0;
-    out_slot_zero = 0;
-    Object* boxes = nullptr;
-    ReadObject(runtime, store, "petBoxDict", boxes);
-    Object* box_map = DictionaryValue(runtime, boxes);
-    if (!PlausibleObject(box_map)) {
-        SpawnNote("box-map-missing");
-        return false;
-    }
-    int32_t count = 0;
-    Object* entries = nullptr;
-    if (!ReadI32(runtime, box_map, "_count", count) || !ReadObject(runtime, box_map, "_entries", entries) ||
-        !PlausibleObject(entries) || count <= 0) {
-        SpawnNote("box-empty");
-        return false;
-    }
-    const auto header = runtime.ArrayElementBase();
-    if (header == 0) return false;
-    const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
-    std::vector<std::pair<uint32_t, Object*>> boxes_found;
-    for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
-        int32_t hash = 0;
-        int32_t key = 0;
-        Object* inner = nullptr;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(entry + g_layout.key, &key) ||
-            !ReadPointer(entry + g_layout.wide_value, &inner) || !PlausibleObject(inner))
-            continue;
-        boxes_found.push_back({static_cast<uint32_t>(key), inner});
-    }
-    for (const auto& found : boxes_found) {
-        Object* slots = DictionaryValue(runtime, found.second);
-        if (PlausibleObject(slots)) RemoveGuidFromSlots(runtime, slots, guid);
-    }
-    if (boxes_found.empty()) {
-        SpawnNote("box-empty");
-        return false;
-    }
-    Object* owned = nullptr;
-    ReadObject(runtime, store, "ownPetDic", owned);
-    uint32_t chosen_box = 0;
-    uint32_t chosen_slot = 0;
-    Object* chosen_inner = nullptr;
-    Object* chosen_slots = nullptr;
-    bool have_slot = false;
-    for (const auto& found : boxes_found) {
-        Object* slots = DictionaryValue(runtime, found.second);
-        if (!PlausibleObject(slots)) continue;
-        for (uint32_t slot = 0; slot < 30; ++slot) {
-            uint64_t existing = 0;
-            const bool occupied = SlotGuid(runtime, slots, slot, existing) && existing != 0 && existing != guid &&
-                                  PlausibleObject(owned) && DictionaryContains(runtime, owned, existing);
-            if (occupied) continue;
-            if (!have_slot || found.first < chosen_box) {
-                chosen_box = found.first;
-                chosen_slot = slot;
-                chosen_inner = found.second;
-                chosen_slots = slots;
-                have_slot = true;
-            }
-            break;
-        }
-    }
-    if (!have_slot) {
-        SpawnNote("bag-full");
-        return false;
-    }
-    std::string box_error;
-    if (!DictionarySetU32U64(runtime, chosen_slots, chosen_slot, guid, box_error)) {
-        SpawnNote("FAIL box-slot: " + box_error);
-        return false;
-    }
-    Object* names = nullptr;
-    ReadObject(runtime, store, "petBoxNameDict", names);
-    Object* named = nullptr;
-    if (DictionaryFindObject(runtime, names, chosen_box, named)) {
-        if (const auto text = runtime.ReadString(named)) SpawnNote("box-name=" + *text);
-    }
-    const uint32_t encoded_box_id = (chosen_box + 1U) * 100U + (chosen_slot + 1U);
-    uint32_t index_value = chosen_box;
-    Object* index = nullptr;
-    ReadObject(runtime, store, "m_petGuid2BoxId", index);
-    Object* index_map = DictionaryValue(runtime, index);
-    if (PlausibleObject(index_map)) {
-        // Auto-detect whether m_petGuid2BoxId stores 0-based box index (e.g. 15) or encoded boxId (e.g. 1621).
-        int32_t icount = 0;
-        Object* ientries = nullptr;
-        const auto iheader = runtime.ArrayElementBase();
-        if (iheader != 0 && ReadI32(runtime, index_map, "_count", icount) && icount > 0 &&
-            ReadObject(runtime, index_map, "_entries", ientries) && PlausibleObject(ientries)) {
-            const auto ilimit = std::min(icount, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(ientries)));
-            for (int32_t row = 0; row < ilimit; ++row) {
-                const auto entry = reinterpret_cast<std::uintptr_t>(ientries) + iheader + static_cast<std::size_t>(row) * g_layout.wide_size;
-                int32_t hash = 0;
-                int32_t val = 0;
-                if (ReadI32Raw(entry + g_layout.hash, &hash) && hash >= 0 && ReadI32Raw(entry + g_layout.wide_value, &val) && val > 0) {
-                    if (val >= 100) index_value = encoded_box_id;
-                    SpawnNote("guid2box-sample=" + std::to_string(val) + " write=" + std::to_string(index_value));
-                    break;
-                }
-            }
-        }
-        if (DictionaryContains(runtime, index_map, guid)) {
-            auto* dict_class = runtime.Functions().il2cpp_object_get_class(index_map);
-            const auto* set_item = runtime.FindMethod(dict_class, "set_Item", 2);
-            Object* exception = nullptr;
-            uint64_t key = guid;
-            uint32_t value = index_value;
-            void* args[]{&key, &value};
-            if (set_item == nullptr || !InvokeDone(runtime, set_item, index_map, args, &exception))
-                SpawnNote("box-index-fail");
-        } else {
-            std::string index_error;
-            if (!DictionaryAddU64U32(runtime, index_map, guid, index_value, index_error))
-                SpawnNote("box-index-fail " + index_error);
-        }
-    }
-    uint32_t box_id_field = encoded_box_id;
-    WriteFieldRaw(runtime, pet, "boxId", &box_id_field);
-    SpawnNote("bag box=" + std::to_string(chosen_box) + " slot=" + std::to_string(chosen_slot) +
-              " boxId=" + std::to_string(encoded_box_id));
-    if (!DictionarySetU32U64(runtime, chosen_inner, chosen_slot, guid, box_error))
-        SpawnNote("observable-set " + box_error);
-    else
-        SpawnNote("observable-set=ok");
-    out_box_zero = chosen_box;
-    out_slot_zero = chosen_slot;
-    return true;
-}
-
-std::string PageLabel(Context& runtime, Object* page) {
-    const auto cls = ClassName(runtime, runtime.Functions().il2cpp_object_get_class(page));
-    const auto* get_name = runtime.FindMethod(runtime.Functions().il2cpp_object_get_class(page), "get_name", 0);
-    Object* text = nullptr;
-    if (get_name != nullptr) runtime.Invoke(get_name, page, nullptr, &text);
-    const auto name = PlausibleObject(text) ? runtime.ReadString(text).value_or("") : std::string{};
-    return name.empty() ? cls : cls + "/" + name;
-}
-
-// Page and CellPetBox are not UnityEngine.Object, so FindObjectsOfTypeAll cannot see them.
-// Open pages live in UIManager.m_groupMode -> UIGroupBase.dataList -> ScriptablePageMode.page.
-Object* FindCottagePage(Context& runtime) {
-    auto* manager = runtime.FindClassAnyImage("Azur.Gameplay.UI", "UIManager");
-    if (manager == nullptr) {
-        SpawnNote("ui-manager=missing");
-        return nullptr;
-    }
-    Object* map = DictionaryValue(runtime, StaticObject(runtime, manager, "m_groupMode"));
-    int32_t count = 0;
-    Object* entries = nullptr;
-    if (!PlausibleObject(map) || !ReadI32(runtime, map, "_count", count) || count <= 0 || count > 16 ||
-        !ReadObject(runtime, map, "_entries", entries) || !PlausibleObject(entries)) {
-        SpawnNote("ui-groups=missing");
-        return nullptr;
-    }
-    const auto header = runtime.ArrayElementBase();
-    if (header == 0) return nullptr;
-    const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
-    SpawnNote("ui-groups=" + std::to_string(limit));
-    Object* found = nullptr;
-    int pages = 0;
-    std::string seen;
-    for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
-        int32_t hash = 0;
-        Object* group = nullptr;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadPointer(entry + g_layout.wide_value, &group) || !PlausibleObject(group))
-            continue;
-        Object* data = nullptr;
-        int32_t size = 0;
-        Object* items = nullptr;
-        if (!ReadObject(runtime, group, "dataList", data) || !PlausibleObject(data) ||
-            !ReadI32(runtime, data, "_size", size) || size <= 0 || size > 32 ||
-            !ReadObject(runtime, data, "_items", items) || !PlausibleObject(items)) {
-            SpawnNote("group=" + ClassName(runtime, runtime.Functions().il2cpp_object_get_class(group)) + " list=0");
-            continue;
-        }
-        SpawnNote("group=" + ClassName(runtime, runtime.Functions().il2cpp_object_get_class(group)) +
-                  " list=" + std::to_string(size));
-        const auto item_header = runtime.ArrayElementBase();
-        if (item_header == 0) continue;
-        const auto item_limit = std::min(size, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(items)));
-        for (int32_t index = 0; index < item_limit; ++index) {
-            Object* mode = nullptr;
-            if (!ReadPointer(reinterpret_cast<std::uintptr_t>(items) + item_header +
-                                 static_cast<std::size_t>(index) * sizeof(void*),
-                             &mode) ||
-                !PlausibleObject(mode))
-                continue;
-            const auto* get_page = runtime.FindMethod(runtime.Functions().il2cpp_object_get_class(mode), "get_page", 0);
-            Object* page = nullptr;
-            Object* exception = nullptr;
-            if (get_page == nullptr || !runtime.Invoke(get_page, mode, nullptr, &page, &exception) ||
-                !PlausibleObject(page))
-                continue;
-            ++pages;
-            const auto label = PageLabel(runtime, page);
-            if (seen.size() < 220) {
-                if (!seen.empty()) seen += ',';
-                seen += label;
-            }
-            const auto cls = ClassName(runtime, runtime.Functions().il2cpp_object_get_class(page));
-            if (label.find("pagePetBox") != std::string::npos) {
-                found = page;
-            } else if (found == nullptr && cls.find("PageShowPetManage") != std::string::npos) {
-                found = page;
-            }
-        }
-    }
-    if (!seen.empty()) SpawnNote("open-pages=" + seen);
-    SpawnNote("open-count=" + std::to_string(pages));
-    return found;
-}
-
-void RefreshCottage(Context& runtime, uint64_t guid, uint32_t box_id) {
-    (void)guid;
-    (void)box_id;
-    Object* page = FindCottagePage(runtime);
-    if (!PlausibleObject(page)) {
-        SpawnNote("cottage-page=missing");
-        return;
-    }
-    const auto label = PageLabel(runtime, page);
-    SpawnNote("cottage-page=ok " + label);
-    auto* page_class = runtime.Functions().il2cpp_object_get_class(page);
-    const auto cls = ClassName(runtime, page_class);
-    if (cls.find("LuaPage") != std::string::npos) {
-        Object* fn_view = nullptr;
-        Object* fn_panel = nullptr;
-        Object* fn_show = nullptr;
-        ReadObject(runtime, page, "luaRefreshPageView", fn_view);
-        ReadObject(runtime, page, "luaRefreshPagePanel", fn_panel);
-        ReadObject(runtime, page, "luaShow", fn_show);
-        SpawnNote(std::string("lua-funcs view=") + (PlausibleObject(fn_view) ? "y" : "n") +
-                  " panel=" + (PlausibleObject(fn_panel) ? "y" : "n") +
-                  " show=" + (PlausibleObject(fn_show) ? "y" : "n"));
-        // LuaPage.RefreshPagePanel has unique RVA 0x48A9390 (calls luaRefreshPageView / luaRefreshPagePanel).
-        const auto* refresh_panel = runtime.FindMethod(page_class, "RefreshPagePanel", 0);
-        if (refresh_panel == nullptr) {
-            SpawnNote("page-RefreshPagePanel=none");
-        } else {
-            Object* exc = nullptr;
-            const bool ok = InvokeDone(runtime, refresh_panel, page, nullptr, &exc);
-            SpawnNote(std::string("page-RefreshPagePanel=") + (ok ? "y" : "n") +
-                      (exc != nullptr ? " " + ManagedText(runtime, exc) : ""));
-        }
-        return;
-    }
-    // PageShowPetManage fallback: RefreshData is shared stub 0x112EC30, skip it.
-    for (const char* name : {"RefreshBox", "RefreshPetBox", "RefreshPetBoxPart", "RefreshUI"}) {
-        const auto* method = runtime.FindMethod(page_class, name, 0);
-        if (method == nullptr) {
-            SpawnNote(std::string("page-") + name + "=none");
-            continue;
-        }
-        Object* exc = nullptr;
-        const bool ok = InvokeDone(runtime, method, page, nullptr, &exc);
-        SpawnNote(std::string("page-") + name + "=" + (ok ? "y" : "n"));
-    }
 }
 
 bool PublishPet(Context& runtime, Object* dictionary, uint64_t guid, Object* pet, std::string& error) {
@@ -2643,7 +2128,7 @@ Object* FindOwnedPetObject(Context& runtime, uint64_t guid);
 Object* NewLike(Context& runtime, Object* sample) {
     if (!PlausibleObject(sample)) return nullptr;
     auto* klass = runtime.Functions().il2cpp_object_get_class(sample);
-    Object* created = CallObjectNew(ObjectAllocator(), klass);
+    Object* created = CallObjectNew(ObjectAllocator(runtime), klass);
     if (!PlausibleObject(created)) return nullptr;
     if (const auto* ctor = runtime.FindMethod(klass, ".ctor", 0)) {
         Object* exception = nullptr;
@@ -2687,12 +2172,13 @@ int CopyIntFloatAttrs(Context& runtime, Object* source, Object* target) {
     if (add == nullptr) return 0;
     const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
     int copied = 0;
+    const auto entry_stride_2533 = runtime.EntryStride(entries, g_layout.narrow_size);
     for (int32_t row = 0; row < limit; ++row) {
-        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.narrow_size;
+        const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_2533;
         int32_t hash = 0;
         int32_t id = 0;
         float base = 0;
-        if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(entry + g_layout.key, &id) || !ReadF32Raw(entry + g_layout.narrow_value, &base))
+        if (!ReadI32Raw(runtime, entry + g_layout.hash, &hash) || hash < 0 || !ReadI32Raw(runtime, entry + g_layout.key, &id) || !ReadF32Raw(runtime, entry + g_layout.narrow_value, &base))
             continue;
         struct AttrPack {
             int32_t id;
@@ -2726,7 +2212,7 @@ int CopySkillGroups(Context& runtime, Object* groups, Object* skill_list, Object
     const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(items)));
     for (int32_t index = 0; index < limit; ++index) {
         Object* inner = nullptr;
-        if (!ReadPointer(reinterpret_cast<std::uintptr_t>(items) + header + static_cast<std::size_t>(index) * sizeof(void*),
+        if (!ReadPointer(runtime, reinterpret_cast<std::uintptr_t>(items) + header + static_cast<std::size_t>(index) * sizeof(void*),
                          &inner) ||
             !PlausibleObject(inner))
             continue;
@@ -2739,7 +2225,7 @@ int CopySkillGroups(Context& runtime, Object* groups, Object* skill_list, Object
         if (number_header == 0) continue;
         auto read_at = [&](int32_t slot) {
             int32_t value = 0;
-            ReadI32Raw(reinterpret_cast<std::uintptr_t>(numbers) + number_header + static_cast<std::size_t>(slot) * 4, &value);
+            ReadI32Raw(runtime, reinterpret_cast<std::uintptr_t>(numbers) + number_header + static_cast<std::size_t>(slot) * 4, &value);
             return value;
         };
         int32_t raw[8]{};
@@ -2800,7 +2286,7 @@ int CopySkillGroups(Context& runtime, Object* groups, Object* skill_list, Object
             }
         }
         if (PlausibleObject(skill_dict) && add_skill != nullptr && skill_class != nullptr) {
-            Object* skill = CallObjectNew(ObjectAllocator(), skill_class);
+            Object* skill = CallObjectNew(ObjectAllocator(runtime), skill_class);
             if (PlausibleObject(skill)) {
                 if (const auto* ctor = runtime.FindMethod(skill_class, ".ctor", 0)) {
                     Object* exception = nullptr;
@@ -2833,31 +2319,30 @@ int CollectPairs(Context& runtime, Object* source, std::unordered_map<int32_t, f
     if (get_enum == nullptr || !runtime.Invoke(get_enum, source, nullptr, &enumerator) || !PlausibleObject(enumerator))
         return 0;
     auto* enum_class = runtime.Functions().il2cpp_object_get_class(enumerator);
+    auto* receiver = ValueThis(runtime, enumerator);
     const auto* move = runtime.FindMethod(enum_class, "MoveNext", 0);
     const auto* current = runtime.FindMethod(enum_class, "get_Current", 0);
     if (move == nullptr || current == nullptr) return 0;
     int copied = 0;
     for (int32_t guard = 0; guard < declared; ++guard) {
         Object* boxed = nullptr;
-        if (!runtime.Invoke(move, enumerator, nullptr, &boxed) || boxed == nullptr) break;
+        if (!runtime.Invoke(move, receiver, nullptr, &boxed) || boxed == nullptr) break;
         const auto* flag = static_cast<const uint8_t*>(runtime.Functions().il2cpp_object_unbox(boxed));
         if (flag == nullptr || *flag == 0) break;
         Object* pair = nullptr;
-        if (!runtime.Invoke(current, enumerator, nullptr, &pair) || !PlausibleObject(pair)) break;
-        void* raw = runtime.Functions().il2cpp_object_unbox(pair);
-        if (raw == nullptr) continue;
+        if (!runtime.Invoke(current, receiver, nullptr, &pair) || !PlausibleObject(pair)) break;
         int32_t key = 0;
-        std::memcpy(&key, raw, sizeof(key));
+        if (!ReadI32(runtime, pair, "key", key)) continue;
         if (key <= 0 || key > 100000) continue;
         if (floats != nullptr) {
             float value = 0;
-            std::memcpy(&value, static_cast<const char*>(raw) + sizeof(key), sizeof(value));
+            if (!runtime.ReadScalar(pair, "value", value)) continue;
             if (value < 0.f || value > 1000000.f) continue;
             (*floats)[key] = value;
         }
         if (ints != nullptr) {
             int32_t value = 0;
-            std::memcpy(&value, static_cast<const char*>(raw) + sizeof(key), sizeof(value));
+            if (!runtime.ReadScalar(pair, "value", value)) continue;
             (*ints)[key] = value;
         }
         ++copied;
@@ -2930,7 +2415,7 @@ int CopyIntIntSkills(Context& runtime, const std::unordered_map<int32_t, int32_t
             }
         }
         if (PlausibleObject(skill_dict) && skill_class != nullptr) {
-            Object* skill = CallObjectNew(ObjectAllocator(), skill_class);
+            Object* skill = CallObjectNew(ObjectAllocator(runtime), skill_class);
             if (PlausibleObject(skill)) {
                 if (const auto* ctor = runtime.FindMethod(skill_class, ".ctor", 0)) {
                     Object* exception = nullptr;
@@ -3102,281 +2587,10 @@ bool FillSpeciesCombat(Context& runtime, Object* seed_pet, Object* pet, int32_t 
     return attrs > 0 && skills > 0 && skills <= 64;
 }
 
-bool PlaceInBox(Context& runtime, Object* store, Object* seed_pet, Object* pet, uint64_t guid,
-                uint32_t& out_box_zero, uint32_t& out_slot_zero);
+#include "native_store.hpp"
+#include "native_objects.hpp"
 
-std::string LuaEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (char c : s) {
-        if (c == '\\' || c == '"') out.push_back('\\');
-        if (c != '\r' && c != '\n') out.push_back(c);
-    }
-    return out;
-}
-
-// Lua shares diagnostic text through AppDomain data; no disk access in Game.
-std::string LuaLogPreamble(const std::string& path) {
-    if (std::find(g_lua_paths.begin(), g_lua_paths.end(), path) == g_lua_paths.end()) g_lua_paths.push_back(path);
-    const auto key = LuaEscape("cabbird.trial-kibo:" + AcpToUtf8(path));
-    return "local __lp=\"" + key + "\"\n"
-        "local function __append(s) local d=CS.System.AppDomain.CurrentDomain; d:SetData(__lp, (d:GetData(__lp) or \"\")..tostring(s)) end\n"
-        "local f={write=function(_,s) __append(s) end,flush=function() end,close=function() end}\n"
-        "local function note(s) __append(tostring(s)..\"\\n\") end\n";
-}
-
-void CaptureLuaLog(Context& runtime, const std::string& path, Object* result) {
-    // Diagnostic scripts can produce more than the SDK's default name limit.
-    const auto text = runtime.ReadString(result, static_cast<size_t>(INT32_MAX));
-    if (!text) throw std::runtime_error("invalid Lua diagnostic string");
-    g_files.Append(path, text->data(), text->size());
-}
-
-void CollectLuaLogs(Context& runtime) {
-    if (g_lua_paths.empty()) return;
-    auto* klass = runtime.FindClassAnyImage("System", "AppDomain");
-    const auto* current = klass ? runtime.FindMethod(klass, "get_CurrentDomain", 0) : nullptr;
-    const auto* get = klass ? runtime.FindMethodBySignature(klass, "GetData", {"System.String"}) : nullptr;
-    const auto* set = klass ? runtime.FindMethodBySignature(klass, "SetData", {"System.String", "System.Object"}) : nullptr;
-    Object* domain{};
-    if (!current || !get || !set || !runtime.Invoke(current, nullptr, nullptr, &domain) || !domain)
-        throw std::runtime_error("AppDomain diagnostic bridge unavailable");
-    for (const auto& path : g_lua_paths) {
-        const auto key_text = "cabbird.trial-kibo:" + AcpToUtf8(path);
-        Object* key = runtime.Functions().il2cpp_string_new(key_text.c_str());
-        void* args[]{key};
-        Object* result{};
-        if (!runtime.Invoke(get, domain, args, &result)) throw std::runtime_error("AppDomain.GetData failed");
-        if (result) {
-            CaptureLuaLog(runtime, path, result);
-            void* clear_args[]{key, nullptr};
-            Object* ignored{};
-            if (!runtime.Invoke(set, domain, clear_args, &ignored)) throw std::runtime_error("AppDomain.SetData failed");
-        }
-    }
-    g_lua_paths.clear();
-}
-
-bool RunLuaString(Context& runtime, const std::string& code, std::string& error) {
-    auto* lua_mgr = runtime.FindClassAnyImage("Lens.Framework.Managers", "LuaManager");
-    const auto* do_string = lua_mgr != nullptr ? runtime.FindMethodBySignature(lua_mgr, "DoString", {"System.String"}) : nullptr;
-    if (do_string == nullptr) {
-        error = "LuaManager.DoString not found";
-        return false;
-    }
-    Object* script_str = runtime.Functions().il2cpp_string_new(code.c_str());
-    if (!PlausibleObject(script_str)) {
-        error = "il2cpp_string_new failed";
-        return false;
-    }
-    void* args[]{script_str};
-    Object* exc = nullptr;
-    const bool invoked = InvokeDone(runtime, do_string, nullptr, args, &exc);
-    CollectLuaLogs(runtime);
-    if (!invoked) {
-        error = exc != nullptr ? ManagedText(runtime, exc) : "DoString invoke failed";
-        return false;
-    }
-    return true;
-}
-
-void SyncToLuaPetStore(Context& runtime, uint64_t guid, uint64_t seed_guid, uint32_t config_id,
-                       const std::string& display_name, uint32_t level, uint32_t rank, uint32_t feature,
-                       uint32_t special, uint32_t box_zero, uint32_t slot_zero, const std::vector<Gene>& genes) {
-    const uint32_t box1 = box_zero + 1U;
-    const uint32_t slot1 = slot_zero + 1U;
-    const uint32_t box_id = box1 * 100U + slot1;
-
-    std::ostringstream gbuf;
-    gbuf << "{";
-    for (size_t i = 0; i < genes.size(); ++i) {
-        if (i != 0) gbuf << ",";
-        const uint32_t pos = genes[i].pos > 0 ? genes[i].pos : static_cast<uint32_t>(i + 1);
-        gbuf << "{gene_id=" << genes[i].id << ",gene_lv=" << genes[i].level << ",pos=" << pos << "}";
-    }
-    gbuf << "}";
-
-    std::ostringstream lua;
-    lua << LuaLogPreamble(OutDir() + "\\spawn_status.txt")
-        << "local ok,err=pcall(function()\n"
-        << "  if not L_PetStore or not L_PetStore.data then note(\"lua-store=missing\") return end\n"
-        << "  local guid=" << guid << "\n"
-        << "  local seedGuid=" << seed_guid << "\n"
-        << "  local box1=" << box1 << " local slot1=" << slot1 << " local boxId=" << box_id << "\n"
-        << "  local genes=" << gbuf.str() << "\n"
-        << "  local comp={\n"
-        << "    {attr_id=1,cur_exp=0,feed_fruit=false,init_level=6,level=6,value=130},\n"
-        << "    {attr_id=5,cur_exp=0,feed_fruit=false,init_level=6,level=6,value=130},\n"
-        << "    {attr_id=3,cur_exp=0,feed_fruit=false,init_level=6,level=6,value=130},\n"
-        << "    {attr_id=7,cur_exp=0,feed_fruit=false,init_level=6,level=6,value=220},\n"
-        << "    {attr_id=230,cur_exp=0,feed_fruit=false,init_level=6,level=6,value=130},\n"
-        << "    {attr_id=229,cur_exp=0,feed_fruit=false,init_level=6,level=6,value=130}\n"
-        << "  }\n"
-        << "  local sdata={\n"
-        << "    guid=guid, id=" << config_id << ", petId=" << config_id << ", config_id=" << config_id
-        << ", lv=" << level << ", base_lv=" << level
-        << ", rank=" << rank << ", feature=" << feature << ", special=" << special
-        << ", box_id=boxId, pet_name=\"" << LuaEscape(display_name) << "\""
-        << ", hero_id=0, exp=0, is_lock=false, canNotRelease=false"
-        << ", satiety=100, satiety_val=100, favor_lv=1, favor_val=0, daily_favor_count=0"
-        << ", catch_item=1000008, catch_level=" << level << ", catchLevel=" << level
-        << ", color=0, color_mat_id=0, colorMatId=0, wear_skin_id=0"
-        << ", grade=" << (5000U + level * 50U) << ", gene_state=0, gene_value=0, ur_pos=0, speed=0"
-        << ", canteen_id=0, capacity_id=0, roulette_pos=0, show_build_guid=0"
-        << ", work_status=0, work_build=0, work_start_time=0, work_pause=false, work_hungry=false"
-        << ", auto_work_state=0, station_time=0, tour_state=0, card_index=0, enemy_type=0, enemyType=0"
-        << ", type=0, stage=1, node=1, mutation_times=0, mutation_info={gene_id=0, pos=0}"
-        << ", gene_infos=genes, comprehension=comp, kibo_comprehension=comp"
-        << ", skills={}, talent_ids={}, labor_info_list={}, daily_favor_info_list={}\n"
-        << "  }\n"
-        << "  local built=false\n"
-        << "  if L_PetStore.rsp_syncPet then\n"
-        << "    local rok,rerr=pcall(function() L_PetStore:rsp_syncPet({pets={sdata}, is_init=false}) end)\n"
-        << "    built=(L_PetStore.data.petList[guid] ~= nil)\n"
-        << "    note(\"lua-rsp_syncPet=\"..(rok and \"ok\" or tostring(rerr))..\" built=\"..(built and \"y\" or \"n\"))\n"
-        << "  end\n"
-        << "  if not built then\n"
-        << "    local seed=L_PetStore.data.petList[seedGuid]\n"
-        << "    if not seed then for _,v in pairs(L_PetStore.data.petList) do seed=v break end end\n"
-        << "    if seed then\n"
-        << "      local item={}\n"
-        << "      for k,v in pairs(seed) do item[k]=v end\n"
-        << "      setmetatable(item, getmetatable(seed))\n"
-        << "      item.guid=guid; item.id=" << config_id << "; item.petId=" << config_id
-        << "; item.lv=" << level << "; item.base_lv=" << level << "; item.rank=" << rank
-        << "; item.feature=" << feature << "; item.special=" << special
-        << "; item.box_id=boxId; item.pet_name=\"" << LuaEscape(display_name) << "\""
-        << "; item.hero_id=0; item.is_lock=false; item.gene_infos=genes; item.comprehension=comp"
-        << "; item.grade=" << (5000U + level * 50U) << "\n"
-        << "      L_PetStore.data.petList[guid]=item\n"
-        << "      built=true\n"
-        << "      note(\"lua-clone-seed=ok\")\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if built then\n"
-        << "    local p=L_PetStore.data.petList[guid]\n"
-        << "    if p then p.box_id=boxId end\n"
-        << "    if L_PetStore.data.petBoxList and L_PetStore.data.petBoxList[box1] then\n"
-        << "      L_PetStore.data.petBoxList[box1][slot1]=guid\n"
-        << "    end\n"
-        << "    if L_PetStore.data.petBoxIndex then\n"
-        << "      L_PetStore.data.petBoxIndex[guid]={index=box1, slot=slot1}\n"
-        << "    end\n"
-        << "    local total=0 for _ in pairs(L_PetStore.data.petList) do total=total+1 end\n"
-        << "    note(\"lua-box=\"..box1..\"/\"..slot1..\" totalPets=\"..total)\n"
-        << "    if L_PetStore.call and L_PetStore.event then\n"
-        << "      pcall(function() L_PetStore:call(L_PetStore.event.refreshPet, guid) end)\n"
-        << "      pcall(function() L_PetStore:call(L_PetStore.event.refreshPetBox) end)\n"
-        << "      pcall(function() L_PetStore:call(L_PetStore.event.refreshSinglePetBox, box1) end)\n"
-        << "      pcall(function() L_PetStore:call(L_PetStore.event.refreshPetDatas) end)\n"
-        << "      note(\"lua-events=sent\")\n"
-        << "    end\n"
-        << "    if L_UI and L_UI.getPage then\n"
-        << "      local pg=L_UI:getPage(\"pagePetBox\")\n"
-        << "      if type(pg)==\"table\" then\n"
-        << "        local rfn={}\n"
-        << "        local mt=getmetatable(pg)\n"
-        << "        local idx=type(mt)==\"table\" and mt.__index or nil\n"
-        << "        if type(idx)==\"table\" then\n"
-        << "          for k,v in pairs(idx) do\n"
-        << "            if type(v)==\"function\" and (tostring(k):lower():find(\"refresh\") or tostring(k):lower():find(\"box\")) then\n"
-        << "              table.insert(rfn, tostring(k))\n"
-        << "            end\n"
-        << "          end\n"
-        << "        end\n"
-        << "        table.sort(rfn)\n"
-        << "        note(\"pagePetBox-fns=\"..table.concat(rfn, \",\"))\n"
-        << "      end\n"
-        << "    end\n"
-        << "  end\n"
-        << "end)\n"
-        << "if not ok then note(\"lua-err=\"..tostring(err)) end\n"
-        << "if f then f:close() end\n";
-
-    std::string lua_err;
-    if (!RunLuaString(runtime, lua.str(), lua_err)) {
-        SpawnNote("lua-dostring-fail=" + lua_err);
-    }
-}
-
-bool RemoveFromLuaPetStore(Context& runtime, const std::vector<uint64_t>& guids, bool uninstall_guard = false) {
-    if (guids.empty() && !uninstall_guard) return true;
-    const auto log_path = OutDir() + "\\clear_status.txt";
-    g_files.Reset(log_path);
-    std::ostringstream lua;
-    lua << LuaLogPreamble(log_path)
-        << "local ok,err=pcall(function()\n"
-        << "  if not L_PetStore or not L_PetStore.data then return end\n"
-        << "  local guids={";
-    for (size_t i = 0; i < guids.size(); ++i) {
-        if (i != 0) lua << ",";
-        lua << guids[i];
-    }
-    lua << "}\n"
-        << "  for _,g in ipairs(guids) do\n"
-        << "    local idx=L_PetStore.data.petBoxIndex and L_PetStore.data.petBoxIndex[g]\n"
-        << "    if idx and L_PetStore.data.petBoxList and L_PetStore.data.petBoxList[idx.index] then\n"
-        << "      if L_PetStore.data.petBoxList[idx.index][idx.slot]==g then\n"
-        << "        L_PetStore.data.petBoxList[idx.index][idx.slot]=0\n"
-        << "      end\n"
-        << "    end\n"
-        << "    if L_PetStore.data.petBoxIndex then L_PetStore.data.petBoxIndex[g]=nil end\n"
-        << "    if L_PetStore.data.petList then L_PetStore.data.petList[g]=nil end\n"
-        << "    local tg = rawget(_G, \"__trialKiboGuids\")\n"
-        << "    if type(tg)==\"table\" then tg[g]=nil end\n"
-        << "  end\n"
-        << "  local csWorld=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-        << "  local csPm=csWorld and csWorld.playerMgr or nil\n"
-        << "  local csFm=csWorld and csWorld.formationMgr or nil\n"
-        << "  if csFm then\n"
-        << "    local ftOk, fType = pcall(function() return csFm:GetCurFormationType() end)\n"
-        << "    local fOk, form = pcall(function() return csFm:GetFormation(ftOk and fType or 1) end)\n"
-        << "    if fOk and form and form.petData then\n"
-        << "      for i=0,form.petData.Count-1 do\n"
-        << "        for _,g in ipairs(guids) do\n"
-        << "          if form.petData[i]==g then pcall(function() form.petData[i]=0 end) end\n"
-        << "        end\n"
-        << "      end\n"
-        << "    end\n"
-        << "  end\n"
-        << "  local bakTbl = rawget(_G, \"__trialKiboBackup\")\n"
-        << "  if type(bakTbl)==\"table\" then\n"
-        << "    for hGuid,bak in pairs(bakTbl) do\n"
-        << "      if csPm and csPm.myPlayerData and csPm.myPlayerData.heroData then\n"
-        << "        local h=csPm.myPlayerData.heroData:GetHero(hGuid)\n"
-        << "        if h then h.petId=bak.petId end\n"
-        << "      end\n"
-        << "      if L_HeroStore and L_HeroStore.getHero then\n"
-        << "        local lok, lh = pcall(function() return L_HeroStore:getHero(hGuid) end)\n"
-        << "        if lok and lh ~= nil then\n"
-        << "          pcall(function() lh.pet_id=bak.petId end)\n"
-        << "          pcall(function() lh.petId=bak.petId end)\n"
-        << "        end\n"
-        << "      end\n"
-        << "    end\n"
-        << "    rawset(_G, \"__trialKiboBackup\", nil)\n"
-        << "  end\n"
-        << "  if L_PetStore.call and L_PetStore.event then\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPetBox) end)\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPet) end)\n"
-        << "  end\n";
-    if (uninstall_guard) {
-        lua << "  local guard=rawget(_G, \"__trialKiboGuardV1\")\n"
-            << "  if type(guard)==\"table\" then\n"
-            << "    for _,r in ipairs(guard) do\n"
-            << "      if r.target[r.key]==r.wrapper then r.target[r.key]=r.original end\n"
-            << "    end\n"
-            << "    rawset(_G, \"__trialKiboGuardV1\", nil)\n"
-            << "    rawset(_G, \"__trialKiboGuids\", nil)\n"
-            << "  end\n";
-    }
-    lua << "  note(\"CLEARED\")\n"
-        << "end)\n"
-        << "if not ok then note(\"clear-err=\"..tostring(err)) end\n";
-    std::string error;
-    return RunLuaString(runtime, lua.str(), error) &&
-        g_files.Read(log_path).second.find("CLEARED\n") != std::string::npos;
-}
+bool RemoveFromPetStore(Context& runtime, const std::vector<uint64_t>& guids, bool uninstall_guard = false);
 
 bool DictionaryRemoveU64(Context& runtime, Object* dictionary, uint64_t key) {
     if (!PlausibleObject(dictionary)) return false;
@@ -3385,152 +2599,6 @@ bool DictionaryRemoveU64(Context& runtime, Object* dictionary, uint64_t key) {
     Object* exception = nullptr;
     void* args[]{&key};
     return remove != nullptr && InvokeDone(runtime, remove, dictionary, args, &exception);
-}
-
-bool PutTrialPetData(Context& runtime, Object* store, Object* seed_pet, uint64_t seed_guid, uint32_t config_id,
-                     const std::string& display_name, uint32_t level, uint32_t feature, uint32_t rank, uint32_t special,
-                     uint32_t attr_value, const std::vector<Gene>& genes, uint64_t& out_guid, std::string& error) {
-    Object* owned_dict = nullptr;
-    Object* all_dict = nullptr;
-    ReadObject(runtime, store, "ownPetDic", owned_dict);
-    ReadObject(runtime, store, "petDic", all_dict);
-    const uint64_t free_guid = AllocateFreeGuid(runtime, owned_dict, all_dict, seed_guid, config_id);
-    if (free_guid == 0) {
-        error = Tr("trial.text-088", "No free GUID found");
-        SpawnNote("FAIL guid");
-        return false;
-    }
-    uint64_t guid = free_guid;
-    out_guid = guid;
-    SpawnNote("guid=" + std::to_string(guid));
-
-    Object* pet = NewPetData(runtime, guid, error);
-    if (!PlausibleObject(pet)) return false;
-    SpawnNote("petdata-new=ok");
-
-    // The constructor allocates this object's own lists. Do not clone the seed's.
-    int32_t config_value = static_cast<int32_t>(config_id);
-    int32_t level_value = static_cast<int32_t>(level);
-    uint32_t base_lv_value = level;
-    int32_t special_value = static_cast<int32_t>(special);
-    uint64_t hero = 0;
-    uint32_t box_id = 0;
-    uint32_t type_value = 0;
-    uint32_t grade_value = 5000U + level * 50U;
-    uint8_t has_server_attr = 1;
-    const bool fields_ok = WriteFieldRaw(runtime, pet, "guid", &guid) &&
-                           WriteFieldRaw(runtime, pet, "configId", &config_value) &&
-                           WriteFieldRaw(runtime, pet, "lv", &level_value) &&
-                           WriteFieldRaw(runtime, pet, "feature", &feature) &&
-                           WriteFieldRaw(runtime, pet, "rank", &rank) &&
-                           WriteFieldRaw(runtime, pet, "special", &special_value) &&
-                           WriteFieldRaw(runtime, pet, "heroId", &hero) &&
-                           WriteFieldRaw(runtime, pet, "boxId", &box_id);
-    WriteFieldRaw(runtime, pet, "baseLv", &base_lv_value);
-    WriteFieldRaw(runtime, pet, "type", &type_value);
-    WriteFieldRaw(runtime, pet, "grade", &grade_value);
-    WriteFieldRaw(runtime, pet, "hasServerAttr", &has_server_attr);
-    if (!display_name.empty()) {
-        Object* name_str = runtime.Functions().il2cpp_string_new(display_name.c_str());
-        if (PlausibleObject(name_str)) WriteObjectField(runtime, pet, "petName", name_str);
-    }
-    SpawnNote(std::string("fields=") + (fields_ok ? "ok" : "incomplete"));
-    if (!WriteFieldRaw(runtime, pet, "guid", &guid) || !WriteFieldRaw(runtime, pet, "configId", &config_value)) {
-        error = Tr("trial.text-089", "PetData GUID/species write failed");
-        return false;
-    }
-
-    Object* seed_genes = nullptr;
-    if (PlausibleObject(seed_pet)) ReadObject(runtime, seed_pet, "geneInfos", seed_genes);
-    Object* gene_list = nullptr;
-    ReadObject(runtime, pet, "geneInfos", gene_list);
-    if (!PlausibleObject(gene_list) || gene_list == seed_genes) {
-        SpawnNote("genes-skipped=" + std::to_string(genes.size()));
-    } else {
-        int copied = 0;
-        for (const auto& gene : genes) {
-            if (AddOwnedGene(runtime, gene_list, gene)) ++copied;
-        }
-        SpawnNote("genes-copied=" + std::to_string(copied) + "/" + std::to_string(genes.size()));
-    }
-
-    if (!FillSpeciesCombat(runtime, seed_pet, pet, static_cast<int32_t>(config_id), level, attr_value)) {
-        error = Tr("trial.text-090", "Kibo attributes and skills could not be read; no kibo added");
-        return false;
-    }
-
-    if (!PlausibleObject(owned_dict) && !PlausibleObject(all_dict)) {
-        error = Tr("trial.text-091", "Inventory dictionary not found");
-        SpawnNote("FAIL dict-missing");
-        return false;
-    }
-    if (PlausibleObject(owned_dict) && !PublishPet(runtime, owned_dict, guid, pet, error)) return false;
-    SpawnNote(PlausibleObject(owned_dict) ? "dict-own=ok" : "dict-own=missing");
-    if (PlausibleObject(all_dict) && all_dict != owned_dict && !PublishPet(runtime, all_dict, guid, pet, error)) return false;
-    if (PlausibleObject(all_dict) && all_dict != owned_dict) SpawnNote("dict-all=ok");
-    uint32_t placed_box = 0;
-    uint32_t placed_slot = 0;
-    if (PlaceInBox(runtime, store, seed_pet, pet, guid, placed_box, placed_slot)) {
-        SyncToLuaPetStore(runtime, guid, seed_guid, config_id, display_name, level, rank, feature, special,
-                          placed_box, placed_slot, genes);
-        RefreshCottage(runtime, guid, placed_box);
-    }
-    SpawnNote("published");
-    return true;
-}
-
-std::vector<std::string> CleanupTrialPets(Context& runtime, std::vector<uint64_t>& guids) {
-    std::string error;
-    auto* store = PetStore(runtime, error);
-    if (store == nullptr) return {error};
-    if (guids.empty()) {
-        if (const uint64_t logged = ReadLoggedGuid(); logged != 0) guids.push_back(logged);
-    }
-    if (guids.empty()) return {Tr("trial.text-092", "No trial kibo to clear")};
-    Object* owned_dict = nullptr;
-    Object* all_dict = nullptr;
-    Object* index = nullptr;
-    Object* boxes = nullptr;
-    ReadObject(runtime, store, "ownPetDic", owned_dict);
-    ReadObject(runtime, store, "petDic", all_dict);
-    ReadObject(runtime, store, "m_petGuid2BoxId", index);
-    ReadObject(runtime, store, "petBoxDict", boxes);
-    Object* index_map = DictionaryValue(runtime, index);
-    Object* box_map = DictionaryValue(runtime, boxes);
-
-    int removed = 0;
-    for (const uint64_t guid : guids) {
-        bool hit = false;
-        if (PlausibleObject(owned_dict) && DictionaryContains(runtime, owned_dict, guid))
-            hit = DictionaryRemoveU64(runtime, owned_dict, guid) || hit;
-        if (PlausibleObject(all_dict) && all_dict != owned_dict && DictionaryContains(runtime, all_dict, guid))
-            hit = DictionaryRemoveU64(runtime, all_dict, guid) || hit;
-        if (PlausibleObject(index_map) && DictionaryContains(runtime, index_map, guid))
-            DictionaryRemoveU64(runtime, index_map, guid);
-        if (PlausibleObject(box_map)) {
-            int32_t count = 0;
-            Object* entries = nullptr;
-            const auto header = runtime.ArrayElementBase();
-            if (header != 0 && ReadI32(runtime, box_map, "_count", count) && count > 0 &&
-                ReadObject(runtime, box_map, "_entries", entries) && PlausibleObject(entries)) {
-                const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
-                for (int32_t row = 0; row < limit; ++row) {
-                    const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
-                    int32_t hash = 0;
-                    Object* inner = nullptr;
-                    if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash < 0 || !ReadPointer(entry + g_layout.wide_value, &inner) || !PlausibleObject(inner))
-                        continue;
-                    Object* slots = DictionaryValue(runtime, inner);
-                    if (PlausibleObject(slots)) RemoveGuidFromSlots(runtime, slots, guid);
-                }
-            }
-        }
-        if (hit) ++removed;
-    }
-    RemoveFromLuaPetStore(runtime, guids);
-    guids.clear();
-    RefreshCottage(runtime, 0, 0);
-    return {LocalizedStatus("status.trial-cleared", "Cleared {0} local trial kibo and refreshed the cottage", {std::to_string(removed)})};
 }
 
 bool SetFieldViaReflection(Context& runtime, Object* target, const char* field_name, Object* value) {
@@ -3568,13 +2636,14 @@ Object* FindOwnedPetObject(Context& runtime, uint64_t guid) {
             continue;
         const auto header = runtime.ArrayElementBase();
         if (header == 0) continue;
+        const auto entry_stride_3414 = runtime.EntryStride(entries, g_layout.wide_size);
         for (int32_t row = 0; row < count; ++row) {
-            const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
+            const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_3414;
             int32_t hash = 0;
             uint64_t key = 0;
             Object* value = nullptr;
-            if (!ReadI32Raw(entry + g_layout.hash, &hash) || hash == -1 || !ReadU64Raw(entry + g_layout.key, &key) ||
-                !ReadPointer(entry + g_layout.wide_value, &value) || !PlausibleObject(value))
+            if (!ReadI32Raw(runtime, entry + g_layout.hash, &hash) || hash == -1 || !ReadU64Raw(runtime, entry + g_layout.key, &key) ||
+                !ReadPointer(runtime, entry + g_layout.wide_value, &value) || !PlausibleObject(value))
                 continue;
             if (key == guid) return value;
         }
@@ -3592,7 +2661,7 @@ Object* ListFirstElement(Context& runtime, Object* list) {
     const auto header = runtime.ArrayElementBase();
     if (header == 0) return nullptr;
     Object* first = nullptr;
-    if (!ReadPointer(reinterpret_cast<std::uintptr_t>(items) + header, &first) || !PlausibleObject(first)) return nullptr;
+    if (!ReadPointer(runtime, reinterpret_cast<std::uintptr_t>(items) + header, &first) || !PlausibleObject(first)) return nullptr;
     return first;
 }
 
@@ -3715,7 +2784,7 @@ void CollectSpeciesSkills(Context& runtime, int32_t config_id, std::vector<Skill
         int idx = 0;
         for (int32_t i = 0; i < limit; ++i) {
             Object* inner = nullptr;
-            if (!ReadPointer(reinterpret_cast<std::uintptr_t>(items) + header + static_cast<std::size_t>(i) * sizeof(void*),
+            if (!ReadPointer(runtime, reinterpret_cast<std::uintptr_t>(items) + header + static_cast<std::size_t>(i) * sizeof(void*),
                              &inner) ||
                 !PlausibleObject(inner))
                 continue;
@@ -3727,7 +2796,7 @@ void CollectSpeciesSkills(Context& runtime, int32_t config_id, std::vector<Skill
             int32_t raw[8]{};
             const int32_t nraw = std::min(size, 8);
             for (int32_t n = 0; n < nraw; ++n) {
-                ReadI32Raw(reinterpret_cast<std::uintptr_t>(numbers) + header + static_cast<std::size_t>(n) * 4, &raw[n]);
+                ReadI32Raw(runtime, reinterpret_cast<std::uintptr_t>(numbers) + header + static_cast<std::size_t>(n) * 4, &raw[n]);
             }
             int32_t sid = 0;
             int32_t slv = 1;
@@ -3884,11 +2953,12 @@ void RegisterPetInCSharpPetDicOnly(Context& runtime, uint64_t guid, uint32_t con
         if (header != 0 && PlausibleObject(owned) && ReadI32(runtime, owned, "_count", count) && count > 0 &&
             ReadObject(runtime, owned, "_entries", entries) && PlausibleObject(entries)) {
             const auto limit = std::min(count, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(entries)));
+            const auto entry_stride_3730 = runtime.EntryStride(entries, g_layout.wide_size);
             for (int32_t row = 0; row < limit; ++row) {
-                const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
+                const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_3730;
                 int32_t hash = 0;
                 Object* candidate = nullptr;
-                if (ReadI32Raw(entry + g_layout.hash, &hash) && hash >= 0 && ReadPointer(entry + g_layout.wide_value, &candidate) && PlausibleObject(candidate)) {
+                if (ReadI32Raw(runtime, entry + g_layout.hash, &hash) && hash >= 0 && ReadPointer(runtime, entry + g_layout.wide_value, &candidate) && PlausibleObject(candidate)) {
                     seed_pet = candidate;
                     break;
                 }
@@ -3906,7 +2976,7 @@ void RegisterPetInCSharpPetDicOnly(Context& runtime, uint64_t guid, uint32_t con
     uint32_t box_id = 2001;
     uint32_t type_value = 0;
     uint32_t grade_value = 5000U + level * 50U;
-    uint8_t has_server_attr = 1;
+    bool has_server_attr = true;
     WriteFieldRaw(runtime, pet, "guid", &guid);
     WriteFieldRaw(runtime, pet, "configId", &config_value);
     WriteFieldRaw(runtime, pet, "lv", &level_value);
@@ -3989,13 +3059,14 @@ bool EnsureClonedPetInCSharpPetDic(Context& runtime, uint64_t guid, uint64_t see
             int32_t best_score = -1;
             int32_t best_lv = 0;
             uint64_t best_hero = 0;
+            const auto entry_stride_3835 = runtime.EntryStride(entries, g_layout.wide_size);
             for (int32_t row = 0; row < limit; ++row) {
-                const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * g_layout.wide_size;
+                const auto entry = reinterpret_cast<std::uintptr_t>(entries) + header + static_cast<std::size_t>(row) * entry_stride_3835;
                 int32_t hash = 0;
                 uint64_t k = 0;
                 Object* candidate = nullptr;
-                if (ReadI32Raw(entry + g_layout.hash, &hash) && hash >= 0 && ReadU64Raw(entry + g_layout.key, &k) &&
-                    ReadPointer(entry + g_layout.wide_value, &candidate) && PlausibleObject(candidate)) {
+                if (ReadI32Raw(runtime, entry + g_layout.hash, &hash) && hash >= 0 && ReadU64Raw(runtime, entry + g_layout.key, &k) &&
+                    ReadPointer(runtime, entry + g_layout.wide_value, &candidate) && PlausibleObject(candidate)) {
                     int32_t clv = 0;
                     uint64_t chero = 0;
                     int32_t cattr = 0;
@@ -4096,236 +3167,20 @@ bool EnsureClonedPetInCSharpPetDic(Context& runtime, uint64_t guid, uint64_t see
     return false;
 }
 
+#include "native_combat.hpp"
+
 void SyncCSharpPetCombatAndAttrs(Context& runtime, uint64_t guid, uint32_t target_lv, const uint32_t dim_lv[6],
                                  const std::vector<SkillEntry>& skills, const std::vector<Gene>& genes,
                                  const std::string& log_file, uint32_t star_soul_stage = 1, uint32_t star_soul_node = 1,
                                  uint32_t wear_skin_id = 0, const uint32_t* talent_ids = nullptr,
                                  const std::string& custom_name = {}) {
-    auto clamp_dim = [](uint32_t v) { return (v >= 1 && v <= 10) ? v : 6U; };
-    const uint32_t d_hp = clamp_dim(dim_lv[0]);
-    const uint32_t d_atk = clamp_dim(dim_lv[1]);
-    const uint32_t d_def = clamp_dim(dim_lv[2]);
-    const uint32_t d_brk = clamp_dim(dim_lv[3]);
-    const uint32_t d_crt = clamp_dim(dim_lv[4]);
-    const uint32_t d_spd = clamp_dim(dim_lv[5]);
-    const uint32_t use_lv = target_lv > 0 ? target_lv : 60U;
-    const uint32_t ss_stage = (star_soul_stage >= 1 && star_soul_stage <= 6) ? star_soul_stage : 1U;
-    const uint32_t ss_max = StarSoulMaxNode(ss_stage);
-    const uint32_t ss_node = (star_soul_node >= 1 && star_soul_node <= ss_max) ? star_soul_node : 1U;
-    const uint32_t ss_sk_bonus = StarSoulSkillBonus(ss_stage, ss_node);
-
-    std::ostringstream sbuf;
-    sbuf << "{";
-    for (size_t i = 0; i < skills.size(); ++i) {
-        if (i != 0) sbuf << ",";
-        sbuf << "{id=" << skills[i].id << ",lv=" << skills[i].level << ",slot=" << skills[i].slot << "}";
-    }
-    sbuf << "}";
-
-    std::ostringstream gbuf;
-    gbuf << "{";
-    const size_t max_g = std::min<size_t>(genes.size(), 4);
-    for (size_t i = 0; i < max_g; ++i) {
-        if (i != 0) gbuf << ",";
-        const uint32_t pos = (genes[i].pos >= 1 && genes[i].pos <= 4) ? genes[i].pos : static_cast<uint32_t>(i + 1);
-        gbuf << "{id=" << genes[i].id << ",lv=" << genes[i].level << ",pos=" << pos << "}";
-    }
-    gbuf << "}";
-
-    std::ostringstream lua;
-    lua << LuaLogPreamble(log_file)
-        << "local ok,err=pcall(function()\n"
-        << "  local guid=" << guid << "\n"
-        << "  local targetLv=" << use_lv << "\n"
-        << "  local csPet = L_PetStore and L_PetStore.getCsPetData and L_PetStore:getCsPetData(guid) or nil\n"
-        << "  if not csPet then note(\"cs-sync=no-pet\") return end\n"
-        << "  pcall(function() csPet.lv = targetLv; csPet.baseLv = targetLv; csPet.starSoulStage = " << ss_stage
-        << "; csPet.starSoulNode = " << ss_node << "; csPet.wearSkinId = " << wear_skin_id << " end)\n"
-        << (custom_name.empty() ? "" : ("  pcall(function() csPet.petName = \"" + LuaEscape(custom_name) + "\" end)\n"))
-        << "  if csPet.talentIds then\n"
-        << "    pcall(function()\n"
-        << "      csPet.talentIds:Clear()\n"
-        << ((talent_ids && talent_ids[0] > 0) ? ("      csPet.talentIds:Add(" + std::to_string(talent_ids[0]) + ")\n") : "")
-        << ((talent_ids && talent_ids[1] > 0) ? ("      csPet.talentIds:Add(" + std::to_string(talent_ids[1]) + ")\n") : "")
-        << ((talent_ids && talent_ids[2] > 0) ? ("      csPet.talentIds:Add(" + std::to_string(talent_ids[2]) + ")\n") : "")
-        << "    end)\n"
-        << "  end\n"
-        << "  if csPet.comprehension then\n"
-        << "    local dimMap = {[5]={lv=" << d_hp << ",v=" << (70U + d_hp * 10U) << "}, [1]={lv=" << d_atk << ",v=" << (70U + d_atk * 10U) << "}, [3]={lv=" << d_def << ",v=" << (70U + d_def * 10U) << "}, [230]={lv=" << d_brk << ",v=" << (70U + d_brk * 10U) << "}, [7]={lv=" << d_crt << ",v=" << (160U + d_crt * 10U) << "}, [229]={lv=" << d_spd << ",v=" << (70U + d_spd * 10U) << "}}\n"
-        << "    pcall(function()\n"
-        << "      for i = 0, csPet.comprehension.Count - 1 do\n"
-        << "        local c = csPet.comprehension[i]\n"
-        << "        local dm = c and dimMap[c.attrId] or nil\n"
-        << "        if dm then c.level = dm.lv; c.initLevel = dm.lv; c.value = dm.v end\n"
-        << "      end\n"
-        << "    end)\n"
-        << "  end\n"
-        << "  -- 1. Sync up to 4 genes onto csPet.geneInfos for PetGeneAttrProvider\n"
-        << "  local genes = " << gbuf.str() << "\n"
-        << "  local clsGene = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.UI and CS.Lens.Gameplay.UI.CNewGeneInfo\n"
-        << "  if csPet.geneInfos and clsGene then\n"
-        << "    pcall(function() csPet.geneInfos:Clear() end)\n"
-        << "    for _, g in ipairs(genes) do\n"
-        << "      pcall(function()\n"
-        << "        local cg = clsGene()\n"
-        << "        cg.pos = g.pos; cg.geneId = g.id; cg.geneLv = g.lv\n"
-        << "        csPet.geneInfos:Add(cg)\n"
-        << "      end)\n"
-        << "    end\n"
-        << "  end\n"
-        << "  -- 2. Compute 1:1 official attributes using game's own PetBaseAttrProvider + PetCatalogAttrProvider + PetStarSoulAttrProvider + PetGeneAttrProvider!\n"
-        << "  local uiNs = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.UI\n"
-        << "  local officialCount = 0\n"
-        << "  if uiNs and uiNs.PetAttrCalcContext and uiNs.PetAttrContributions and uiNs.PetBaseAttrProvider then\n"
-        << "    local cok, cerr = pcall(function()\n"
-        << "      local ctx = uiNs.PetAttrCalcContext.Create(csPet)\n"
-        << "      ctx.lv = targetLv\n"
-        << "      ctx.configId = csPet.configId\n"
-        << "      ctx.isKiboArena = false\n"
-        << "      ctx:SetComprehensionFactorOverride(5, " << ((70U + d_hp * 10U) / 100.0) << ")\n"
-        << "      ctx:SetComprehensionFactorOverride(1, " << ((70U + d_atk * 10U) / 100.0) << ")\n"
-        << "      ctx:SetComprehensionFactorOverride(3, " << ((70U + d_def * 10U) / 100.0) << ")\n"
-        << "      ctx:SetComprehensionFactorOverride(230, " << ((70U + d_brk * 10U) / 100.0) << ")\n"
-        << "      ctx:SetComprehensionFactorOverride(7, " << ((160U + d_crt * 10U) / 100.0) << ")\n"
-        << "      ctx:SetComprehensionFactorOverride(229, " << ((70U + d_spd * 10U) / 100.0) << ")\n"
-        << "      local ngContrib = uiNs.PetAttrContributions()\n"
-        << "      local gaContrib = uiNs.PetAttrContributions()\n"
-        << "      local totContrib = uiNs.PetAttrContributions()\n"
-        << "      -- Seed all non-6-dim official base attributes (~87 entries, incl. critDmg=8, speed=35, element/energy attrs)\n"
-        << "      -- from TDTemplateValueTable.GetPetConfigAtt(configId, targetLv, false) before running the 4 providers!\n"
-        << "      local seededBase = 0\n"
-        << "      local tblNs = CS and CS.Azur and CS.Azur.Gameplay and CS.Azur.Gameplay.Table\n"
-        << "      if tblNs and tblNs.TDTemplateValueTable and tblNs.TDTemplateValueTable.GetPetConfigAtt then\n"
-        << "        local fok, fullBase = pcall(function() return tblNs.TDTemplateValueTable.GetPetConfigAtt(csPet.configId, targetLv, false) end)\n"
-        << "        if fok and fullBase then\n"
-        << "          local sixDim = {[1]=true, [3]=true, [5]=true, [7]=true, [229]=true, [230]=true}\n"
-        << "          local e = fullBase:GetEnumerator()\n"
-        << "          while e:MoveNext() do\n"
-        << "            local kv = e.Current\n"
-        << "            if not sixDim[kv.Key] then\n"
-        << "              pcall(function() ngContrib:AddBase(kv.Key, kv.Value); totContrib:AddBase(kv.Key, kv.Value) end)\n"
-        << "              seededBase = seededBase + 1\n"
-        << "            end\n"
-        << "          end\n"
-        << "        end\n"
-        << "      end\n"
-        << "      local pBase = uiNs.PetBaseAttrProvider()\n"
-        << "      pBase:Calculate(ctx, ngContrib.Attrs, ngContrib)\n"
-        << "      pBase:Calculate(ctx, totContrib.Attrs, totContrib)\n"
-        << "      if uiNs.PetCatalogAttrProvider then\n"
-        << "        local pCat = uiNs.PetCatalogAttrProvider()\n"
-        << "        pcall(function() pCat:Calculate(ctx, ngContrib.Attrs, ngContrib) end)\n"
-        << "        pcall(function() pCat:Calculate(ctx, totContrib.Attrs, totContrib) end)\n"
-        << "      end\n"
-        << "      if uiNs.PetStarSoulAttrProvider then\n"
-        << "        local pSoul = uiNs.PetStarSoulAttrProvider()\n"
-        << "        pcall(function() pSoul:Calculate(ctx, ngContrib.Attrs, ngContrib) end)\n"
-        << "        pcall(function() pSoul:Calculate(ctx, totContrib.Attrs, totContrib) end)\n"
-        << "      end\n"
-        << "      if uiNs.PetGeneAttrProvider then\n"
-        << "        local pGene = uiNs.PetGeneAttrProvider()\n"
-        << "        pcall(function() pGene:Calculate(ctx, gaContrib.Attrs, gaContrib) end)\n"
-        << "        pcall(function() pGene:Calculate(ctx, totContrib.Attrs, totContrib) end)\n"
-        << "      end\n"
-        << "      local function copyRaw(src, dst)\n"
-        << "        if not src or not dst then return 0 end\n"
-        << "        local n = 0\n"
-        << "        pcall(function() dst:Clear() end)\n"
-        << "        local e = src:GetEnumerator()\n"
-        << "        while e:MoveNext() do\n"
-        << "          local kv = e.Current\n"
-        << "          pcall(function() dst[kv.Key] = kv.Value end)\n"
-        << "          n = n + 1\n"
-        << "        end\n"
-        << "        return n\n"
-        << "      end\n"
-        << "      if totContrib.Attrs and totContrib.Attrs.Count > 0 then\n"
-        << "        local nTot = copyRaw(totContrib.Attrs, csPet.attrDict)\n"
-        << "        local nNg = copyRaw(ngContrib.Attrs, csPet.nonGeneAttrDict)\n"
-        << "        local nGa = copyRaw(gaContrib.Attrs, csPet.geneAttrDict)\n"
-        << "        local nLa = 0\n"
-        << "        if csPet.localAttrDict then\n"
-        << "          nLa = copyRaw(totContrib.Attrs, csPet.localAttrDict)\n"
-        << "        else\n"
-        << "          local laOk = pcall(function() csPet.localAttrDict = totContrib.Attrs end)\n"
-        << "          if laOk and csPet.localAttrDict then nLa = csPet.localAttrDict.Count end\n"
-        << "        end\n"
-        << "        if csPet.attrInfoCollection and csPet.attrDict then\n"
-        << "          pcall(function() csPet.attrInfoCollection:SetAttrInfoes(csPet.attrDict) end)\n"
-        << "        end\n"
-        << "        pcall(function() csPet.hasServerAttr = true; csPet.attrDirty = false end)\n"
-        << "        officialCount = nTot\n"
-        << "        local atkV = csPet.attrDict:ContainsKey(1) and csPet.attrDict[1].baseValue or -1\n"
-        << "        local hpV = csPet.attrDict:ContainsKey(5) and csPet.attrDict[5].baseValue or -1\n"
-        << "        local cdV = csPet.attrDict:ContainsKey(8) and csPet.attrDict[8].baseValue or -1\n"
-        << "        note(string.format(\"cs-official-attrs seeded=%d tot=%d ng=%d ga=%d la=%d atk=%.1f hp=%.1f critDmg=%.0f\", seededBase, nTot, nNg, nGa, nLa, atkV, hpV, cdV))\n"
-        << "      end\n"
-        << "    end)\n"
-        << "    if not cok then note(\"cs-official-err=\"..tostring(cerr)) end\n"
-        << "  end\n"
-        << "  -- Fallback to real pet donor only if official table had no entry for this configId\n"
-        << "  if officialCount == 0 and csPet.attrDict and csPet.attrDict.Count == 0 and L_PetStore and L_PetStore.data and L_PetStore.data.petList then\n"
-        << "    local tg = rawget(_G, \"__trialKiboGuids\") or {}\n"
-        << "    local bestDonor = nil\n"
-        << "    local bestLv = -1\n"
-        << "    for g, _ in pairs(L_PetStore.data.petList) do\n"
-        << "      if not tg[g] and g ~= guid then\n"
-        << "        local dok, d = pcall(function() return L_PetStore:getCsPetData(g) end)\n"
-        << "        if dok and d and d.attrDict and d.attrDict.Count > 0 and (d.lv or 0) > bestLv then\n"
-        << "          bestLv = d.lv or 0; bestDonor = d\n"
-        << "        end\n"
-        << "      end\n"
-        << "    end\n"
-        << "    if bestDonor then\n"
-        << "      local e = bestDonor.attrDict:GetEnumerator()\n"
-        << "      while e:MoveNext() do pcall(function() csPet.attrDict[e.Current.Key] = e.Current.Value end) end\n"
-        << "      if csPet.attrInfoCollection then pcall(function() csPet.attrInfoCollection:SetAttrInfoes(csPet.attrDict) end) end\n"
-        << "      pcall(function() csPet.hasServerAttr = true; csPet.attrDirty = false end)\n"
-        << "      note(\"cs-fallback-donor-lv=\"..tostring(bestLv))\n"
-        << "    end\n"
-        << "  end\n"
-        << "  -- Populate csPet.inherentSkills (read by GetInjectPetData 0x44C86C0 -> PetEntity SkillProperty!),\n"
-        << "  -- csPet.petSlotInfo, and csPet.skillDic with valid skillSlot + skillId + level.\n"
-        << "  -- NEVER clear/recreate pooled Protocal.Cs.PetSkillInfo in csPet.skills (breaks RecreateFormationEntity).\n"
-        << "  local clsInjectSkill = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.BigWorld and CS.Lens.Gameplay.Modules.BigWorld.InjectData and CS.Lens.Gameplay.Modules.BigWorld.InjectData.SkillInfo\n"
-        << "  local skills = " << sbuf.str() << "\n"
-        << "  local ssBonus = " << ss_sk_bonus << "\n"
-        << "  if #skills > 0 and clsInjectSkill then\n"
-        << "    local skOk = 0\n"
-        << "    local sk206 = 0\n"
-        << "    local sk601 = 0\n"
-        << "    if csPet.inherentSkills then pcall(function() csPet.inherentSkills:Clear() end) end\n"
-        << "    if csPet.petSlotInfo then pcall(function() csPet.petSlotInfo:Clear() end) end\n"
-        << "    for _, sk in ipairs(skills) do\n"
-        << "      local baseLv = sk.lv > 0 and sk.lv or 1\n"
-        << "      local lv = baseLv\n"
-        << "      if sk.slot == 1 or sk.slot == 2 or sk.slot == 206 or sk.slot == 601 then lv = baseLv + ssBonus end\n"
-        << "      local isCombat = (sk.slot == 1 or sk.slot == 2 or sk.slot == 205 or sk.slot == 206 or (sk.slot >= 501 and sk.slot <= 508) or sk.slot == 601 or sk.slot == 602 or sk.slot == 604)\n"
-        << "      if isCombat then\n"
-        << "        pcall(function()\n"
-        << "          local si = clsInjectSkill()\n"
-        << "          si.skillId = sk.id; si.level = lv; si.skillSlot = sk.slot; si.type = 0\n"
-        << "          if csPet.inherentSkills then csPet.inherentSkills[sk.id] = si end\n"
-        << "          if csPet.petSlotInfo then csPet.petSlotInfo[sk.slot] = si end\n"
-        << "          if csPet.skillDic then csPet.skillDic[sk.id] = lv end\n"
-        << "          if sk.slot == 206 then sk206 = sk.id end\n"
-        << "          if sk.slot == 601 then sk601 = sk.id end\n"
-        << "          skOk = skOk + 1\n"
-        << "        end)\n"
-        << "      end\n"
-        << "    end\n"
-        << "    note(string.format(\"cs-inherent-slots-set=%d has206=%d has601=%d starSoul=%d-%d\", skOk, sk206, sk601, " << ss_stage << ", " << ss_node << "))\n"
-        << "  end\n"
-        << "  if L_PetStore and L_PetStore.call and L_PetStore.event then\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPet, guid) end)\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPetBox) end)\n"
-        << "  end\n"
-        << "end)\n"
-        << "if not ok then note(\"cs-sync-err=\"..tostring(err)) end\n"
-        << "if f then f:close() end\n";
-
-    std::string ignored;
-    RunLuaString(runtime, lua.str(), ignored);
+    native_trial::Access access(runtime);
+    const auto stage=star_soul_stage>=1&&star_soul_stage<=6?star_soul_stage:1U;
+    const auto max_node=StarSoulMaxNode(stage);
+    const auto node=star_soul_node>=1&&star_soul_node<=max_node?star_soul_node:1U;
+    native_trial::SyncCombat(access,guid,target_lv?target_lv:60U,dim_lv,skills,genes,stage,node,
+                            wear_skin_id,talent_ids,custom_name);
+    { trial_kibo::FileOutput log(g_files,log_file,std::ios::app); log << "native-combat-attributes=ok\n"; }
 
     // Register PetSkillFailInfo{ alwaysSuccess = true } in PetManager.m_petSkillFailDic[guid]
     // so PetManager.GetCurPetSkillEnable(guid) (RVA 0x4517E20) returns true locally without
@@ -4345,11 +3200,12 @@ void SyncCSharpPetCombatAndAttrs(Context& runtime, uint64_t guid, uint32_t targe
             if (fhdr != 0 && ReadI32(runtime, fail_dic, "_count", fcnt) && fcnt > 0 &&
                 ReadObject(runtime, fail_dic, "_entries", fentries) && PlausibleObject(fentries)) {
                 const auto flim = std::min(fcnt, static_cast<int32_t>(runtime.Functions().il2cpp_array_length(fentries)));
+                const auto entry_stride_4191 = runtime.EntryStride(fentries, g_layout.wide_size);
                 for (int32_t r = 0; r < flim; ++r) {
-                    const auto ent = reinterpret_cast<std::uintptr_t>(fentries) + fhdr + static_cast<std::size_t>(r) * g_layout.wide_size;
+                    const auto ent = reinterpret_cast<std::uintptr_t>(fentries) + fhdr + static_cast<std::size_t>(r) * entry_stride_4191;
                     int32_t h = 0;
                     Object* v = nullptr;
-                    if (ReadI32Raw(ent + g_layout.hash, &h) && h >= 0 && ReadPointer(ent + g_layout.wide_value, &v) && PlausibleObject(v)) {
+                    if (ReadI32Raw(runtime, ent + g_layout.hash, &h) && h >= 0 && ReadPointer(runtime, ent + g_layout.wide_value, &v) && PlausibleObject(v)) {
                         info_cls = runtime.Functions().il2cpp_object_get_class(v);
                         break;
                     }
@@ -4360,11 +3216,11 @@ void SyncCSharpPetCombatAndAttrs(Context& runtime, uint64_t guid, uint32_t targe
         if (info_cls != nullptr) {
             std::string nerr;
             if (Object* info = NewObject(runtime, info_cls, nerr); PlausibleObject(info)) {
-                uint8_t always_ok = 1;
-                WriteFieldRaw(runtime, info, "alwaysSuccess", &always_ok);
+                bool always_ok = true;
+                const bool initialized = WriteFieldRaw(runtime, info, "alwaysSuccess", &always_ok);
                 auto* dic_cls = runtime.Functions().il2cpp_object_get_class(fail_dic);
                 const auto* set_item = runtime.FindMethod(dic_cls, "set_Item", 2);
-                if (set_item != nullptr) {
+                if (initialized && set_item != nullptr) {
                     uint64_t key = guid;
                     void* sargs[]{&key, info};
                     Object* exc = nullptr;
@@ -4377,6 +3233,13 @@ void SyncCSharpPetCombatAndAttrs(Context& runtime, uint64_t guid, uint32_t targe
     }
 }
 
+#include "native_formation.hpp"
+
+bool RemoveFromPetStore(Context& runtime, const std::vector<uint64_t>& guids, bool) {
+    if(guids.empty())return true;
+    native_trial::Access access(runtime);native_trial::RemoveStore(access,guids);return true;
+}
+
 std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job& job, uint64_t guid) {
 
     const std::string log_path = std::string(kOutDir) + "\\equip_status.txt";
@@ -4385,8 +3248,9 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
         trial_kibo::FileOutput app(g_files, log_path, std::ios::app | std::ios::binary);
         if (app) app << s << "\n" << std::flush;
     };
-    if (guid == 0) guid = ReadLoggedGuid();
-    if (guid == 0) return {Tr("trial.text-113", "Generate a trial kibo first")};
+    if (guid == 0 || !native_trial::Local(guid)) return {Tr("trial.text-113", "Generate a trial kibo first")};
+    native_trial::Access access(runtime);
+    native_trial::managed::Require(native_trial::CurrentLocalPet(access,guid),"The local kibo publication was replaced by the game");
     note("equip-start guid=" + std::to_string(guid));
 
     // Safety: avoid calling RefreshFormation/RecreateFormationEntity while riding a mount (can corrupt rider state).
@@ -4451,122 +3315,10 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
     note(std::string("world fm=") + (PlausibleObject(fm) ? "y" : "n") + " pm=" + (PlausibleObject(pm) ? "y" : "n"));
     if (!PlausibleObject(fm)) return {Tr("trial.text-118", "FormationManager not found. Enter the game world")};
 
-    std::ostringstream lua;
-    lua << LuaLogPreamble(OutDir() + "\\equip_status.txt")
-        << "local ok,err=pcall(function()\n"
-        << "  local guid=" << guid << "\n"
-        << "  local csWorld=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-        << "  local csPm=csWorld and csWorld.playerMgr or nil\n"
-        << "  local csFm=csWorld and csWorld.formationMgr or nil\n"
-        << "  local mp=csPm and csPm.myPlayerData or nil\n"
-        << "  note(\"myPlayerData=\"..(mp and \"y\" or \"n\")..\" csFm=\"..(csFm and \"y\" or \"n\"))\n"
-        << "  local heroGuid=0\n"
-        << "  local slotIdx=-1\n"
-        << "  local curForm=nil\n"
-        << "  local wantSlot=" << job.equip_slot << "\n"
-        << "  if csFm then\n"
-        << "    local ftOk, fType = pcall(function() return csFm:GetCurFormationType() end)\n"
-        << "    if not ftOk or not fType then fType = 1 end\n"
-        << "    local fOk, form = pcall(function() return csFm:GetFormation(fType) end)\n"
-        << "    if fOk and form then\n"
-        << "      curForm = form\n"
-        << "      local pCnt = form.posData and form.posData.Count or 0\n"
-        << "      local petCnt = form.petData and form.petData.Count or 0\n"
-        << "      note(\"form type=\"..tostring(fType)..\" posCnt=\"..tostring(pCnt)..\" petCnt=\"..tostring(petCnt))\n"
-        << "      if wantSlot >= 1 and wantSlot <= pCnt then\n"
-        << "        local h = form.posData[wantSlot - 1]\n"
-        << "        if h and h > 0 then heroGuid = h; slotIdx = wantSlot - 1; note(\"slot-heroGuid=\"..tostring(heroGuid)..\" slotIdx=\"..tostring(slotIdx)) end\n"
-        << "      end\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if heroGuid==0 and mp and mp.GetFormationHero then\n"
-        << "    local fhOk, fh = pcall(function() return mp:GetFormationHero() end)\n"
-        << "    if fhOk and fh and fh.createData and fh.createData.heroGuid and fh.createData.heroGuid > 0 then\n"
-        << "      heroGuid = fh.createData.heroGuid\n"
-        << "      note(\"active-formation-heroGuid=\"..tostring(heroGuid)..\" heroCfg=\"..tostring(fh.createData.heroConfigId))\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if heroGuid > 0 and slotIdx < 0 and curForm and curForm.posData then\n"
-        << "    for i = 0, curForm.posData.Count - 1 do\n"
-        << "      if curForm.posData[i] == heroGuid then slotIdx = i; break end\n"
-        << "    end\n"
-        << "  end\n"
-        << "  note(\"final-heroGuid=\"..tostring(heroGuid)..\" slotIdx=\"..tostring(slotIdx))\n"
-        << "  if heroGuid==0 or not mp or not mp.heroData then note(\"FAIL no-hero-or-mp\") return end\n"
-        << "  if curForm and curForm.petData and slotIdx >= 0 then\n"
-        << "    while curForm.petData.Count <= slotIdx do curForm.petData:Add(0) end\n"
-        << "    local oldPet = curForm.petData[slotIdx]\n"
-        << "    local setOk, setErr = pcall(function() curForm.petData[slotIdx] = guid end)\n"
-        << "    note(\"form-petData[\" .. tostring(slotIdx) .. \"] old=\" .. tostring(oldPet) .. \" set=\" .. (setOk and tostring(curForm.petData[slotIdx]) or tostring(setErr)))\n"
-        << "  end\n"
-        << "  local csHero=mp.heroData:GetHero(heroGuid)\n"
-        << "  if csHero then\n"
-        << "    note(\"csHero-before petId=\"..tostring(csHero.petId)..\" trailPetId=\"..tostring(csHero.trailPetId))\n"
-        << "    if rawget(_G, \"__trialKiboBackup\") == nil then rawset(_G, \"__trialKiboBackup\", {}) end\n"
-        << "    local bakTbl = rawget(_G, \"__trialKiboBackup\")\n"
-        << "    if bakTbl[heroGuid] == nil then bakTbl[heroGuid] = {petId=csHero.petId, trailPetId=csHero.trailPetId} end\n"
-        << "    csHero.petId=guid\n"
-        << "    note(\"csHero-after petId=\"..tostring(csHero.petId))\n"
-        << "  else\n"
-        << "    note(\"csHero=missing\")\n"
-        << "  end\n"
-        << "  if L_HeroStore and L_HeroStore.getHero then\n"
-        << "    local lok, lh = pcall(function() return L_HeroStore:getHero(heroGuid) end)\n"
-        << "    if lok and lh ~= nil then\n"
-        << "      pcall(function() lh.pet_id = guid end)\n"
-        << "      pcall(function() lh.petId = guid end)\n"
-        << "      note(\"luaHero-set=\"..type(lh))\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if L_PetStore and L_PetStore.data and L_PetStore.data.petList and L_PetStore.data.petList[guid] then\n"
-        << "    L_PetStore.data.petList[guid].hero_id=heroGuid\n"
-        << "  end\n"
-        << "  if L_PetStore and L_PetStore.getCsPetData then\n"
-        << "    local cok, csPet = pcall(function() return L_PetStore:getCsPetData(guid) end)\n"
-        << "    if cok and csPet then\n"
-        << "      pcall(function() csPet.heroId = heroGuid end)\n"
-        << "      note(\"csPet-heroId=ok\")\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if L_HeroStore and L_HeroStore.call and L_HeroStore.event then\n"
-        << "    if L_HeroStore.event.heroSync then pcall(function() L_HeroStore:call(L_HeroStore.event.heroSync, heroGuid) end) end\n"
-        << "    if L_HeroStore.event.refreshHero then pcall(function() L_HeroStore:call(L_HeroStore.event.refreshHero, heroGuid) end) end\n"
-        << "  end\n"
-        << "  if L_FormationStore and L_FormationStore.call and L_FormationStore.event then\n"
-        << "    for evName, evId in pairs(L_FormationStore.event) do\n"
-        << "      if type(evName)==\"string\" and (evName:find(\"Pet\") or evName:find(\"pet\") or evName:find(\"Refresh\") or evName:find(\"Update\")) then\n"
-        << "        pcall(function() L_FormationStore:call(evId) end)\n"
-        << "      end\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if L_PetStore and L_PetStore.call and L_PetStore.event then\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPetCombindHero, guid) end)\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPet, guid) end)\n"
-        << "  end\n"
-        << "  -- Rebuild world pet entity via PlayerUnitAdapter.RefreshFormation(nil, true) (unique RVA 0x45466E0)\n"
-        << "  local adapter = csPm and csPm.myPlayerUnitAdapter or nil\n"
-        << "  note(\"adapter=\"..(adapter and \"y\" or \"n\"))\n"
-        << "  if adapter then\n"
-        << "    local fh = (slotIdx >= 0 and mp.GetFormationHero) and mp:GetFormationHero(slotIdx) or mp:GetFormationHero()\n"
-        << "    if fh and fh.createData then\n"
-        << "      note(\"fh-before petGuid=\"..tostring(fh.createData.petGuid)..\" petCfg=\"..tostring(fh.createData.petConfigId)..\" petEnt=\"..tostring(fh.petEntityId))\n"
-        << "      fh.createData.petGuid = guid\n"
-        << "      fh.createData.petConfigId = " << species_id << "\n"
-        << "    end\n"
-        << "    local rfOk, rfErr = pcall(function() adapter:RefreshFormation(nil, true) end)\n"
-        << "    note(\"adapter-RefreshFormation=\"..(rfOk and \"y\" or tostring(rfErr)))\n"
-        << "    local reOk, reErr = pcall(function() adapter:RecreateFormationEntity(heroGuid, guid, nil) end)\n"
-        << "    note(\"adapter-RecreateFormationEntity=\"..(reOk and \"y\" or tostring(reErr)))\n"
-        << "  end\n"
-        << "end)\n"
-        << "if not ok then note(\"lua-equip-err=\"..tostring(err)) end\n"
-        << "if f then f:close() end\n";
-
-    std::string lua_err;
-    if (!RunLuaString(runtime, lua.str(), lua_err)) {
-        note("lua-dostring-fail=" + lua_err);
-        return {Tr("trial.text-119", "Lua equip failed: ") + lua_err};
-    }
+    // SyncCombat publishes refresh events above. Equip checks the current
+    // publication again at its own mutation boundary after those game callbacks.
+    native_trial::Equip(access,job,guid,species_id);
+    note("native-equip=ok");
 
     // Step 3: Trigger C# FormationManager.RefreshMyPlayerFormationData() & TempDispatchSwitchToFormation(true)
     auto* fm_cls = runtime.Functions().il2cpp_object_get_class(fm);
@@ -4590,6 +3342,8 @@ std::vector<std::string> EquipTrialPetToCurrentHero(Context& runtime, const Job&
     return {Tr("trial.text-120", "Equipped the trial kibo and refreshed the formation. See out\\equip_status.txt")};
 }
 
+#include "native_world.hpp"
+
 std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, uint64_t guid, bool* out_started_ride = nullptr,
                                               float* out_rescue_pos = nullptr, float* out_rescue_rot = nullptr,
                                               bool* out_rescue_valid = nullptr, bool* out_dismounted = nullptr) {
@@ -4603,8 +3357,7 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
         trial_kibo::FileOutput app(g_files, log_path, std::ios::app | std::ios::binary);
         if (app) app << s << "\n" << std::flush;
     };
-    if (guid == 0) guid = ReadLoggedGuid();
-    if (guid == 0) return {Tr("trial.text-113", "Generate a trial kibo first")};
+    if (guid == 0 || !native_trial::Local(guid)) return {Tr("trial.text-113", "Generate a trial kibo first")};
     note("mount-start guid=" + std::to_string(guid));
 
     const auto pet_names = LoadNameTable("pet_names.txt");
@@ -4712,196 +3465,41 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
         Quat live_rot{0.0f, 0.0f, 0.0f, 1.0f};
         bool got_live = false;
         std::string pose_src = "none";
-        {
-            const std::string pose_file = std::string(kOutDir) + "\\live_pose.txt";
-            trial_kibo::FileOutput trunc_pose(g_files, pose_file, std::ios::trunc | std::ios::binary);
-            trunc_pose.close();
-            std::ostringstream plua;
-            plua << LuaLogPreamble(pose_file) << "pcall(function()\n"
-                 << "  local csWorld=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-                 << "  local mp=csWorld and csWorld.playerMgr and csWorld.playerMgr.myPlayerData or nil\n"
-                 << "  local em=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.BigWorld and CS.Lens.Gameplay.Modules.BigWorld.EntityManager\n"
-                 << "  local ent=nil\n"
-                 << "  if mp and mp.GetHeroEntity then pcall(function() ent = mp:GetHeroEntity() end) end\n"
-                 << "  if (not ent) and mp and mp.GetFormationHero and em and em.GetEntity then\n"
-                 << "    local ok, fh = pcall(function() return mp:GetFormationHero() end)\n"
-                 << "    if ok and fh and fh.heroEntityId and fh.heroEntityId > 0 then\n"
-                 << "      pcall(function() ent = em.GetEntity(fh.heroEntityId) end)\n"
-                 << "    end\n"
-                 << "  end\n"
-                 << "  if not ent then return end\n"
-                 << "  local go = ent.gameObject or (ent.model and ent.model.gameObject) or nil\n"
-                 << "  local p, r = nil, nil\n"
-                 << "  if go and go.transform then p = go.transform.position; r = go.transform.rotation end\n"
-                 << "  if (not p) or (math.abs(p.x)+math.abs(p.z)<0.5 and math.abs(p.y)<0.5) then\n"
-                 << "    if ent.LogicPosition then p = ent.LogicPosition end\n"
-                 << "  end\n"
-                 << "  if p and (math.abs(p.x)+math.abs(p.z)>=0.5 or math.abs(p.y)>=0.5) then\n"
-                 << "    local qx,qy,qz,qw = 0,0,0,1\n"
-                 << "    if r then qx,qy,qz,qw = r.x,r.y,r.z,r.w end\n"
-                 << "    f:write(string.format(\"%.6f %.6f %.6f %.6f %.6f %.6f %.6f\", p.x,p.y,p.z,qx,qy,qz,qw))\n"
-                 << "  end\n"
-                 << "end)\n";
-            std::string perr;
-            if (RunLuaString(runtime, plua.str(), perr)) {
-                trial_kibo::FileInput pin(g_files, pose_file);
-                if (pin >> live_pos.x >> live_pos.y >> live_pos.z >> live_rot.x >> live_rot.y >> live_rot.z >> live_rot.w) {
-                    got_live = true;
-                    pose_src = "hero-transform";
-                }
-            }
+        native_trial::Access access(runtime);
+        native_trial::Vec3 native_position;native_trial::Quat native_rotation;
+        got_live=native_trial::LivePose(access,native_position,native_rotation);
+        if(got_live)pose_src="hero-transform";
+        else if(native_trial::LedgerPose(access,native_position,native_rotation)){got_live=true;pose_src="live-controlling";}
+        if(got_live) {
+            live_pos={native_position.x,native_position.y,native_position.z};
+            live_rot={native_rotation.x,native_rotation.y,native_rotation.z,native_rotation.w};
+            native_trial::SeedPose(access,native_position,native_rotation,true);
+            if(out_rescue_pos){out_rescue_pos[0]=live_pos.x;out_rescue_pos[1]=live_pos.y;out_rescue_pos[2]=live_pos.z;}
+            if(out_rescue_rot){out_rescue_rot[0]=live_rot.x;out_rescue_rot[1]=live_rot.y;out_rescue_rot[2]=live_rot.z;out_rescue_rot[3]=live_rot.w;}
+            if(out_rescue_valid)*out_rescue_valid=true;
         }
-
-        Object* pos_mgr = DictionaryValueByClass(runtime, plays, "PositionManager");
-        auto* pm_cls = PlausibleObject(pos_mgr) ? runtime.Functions().il2cpp_object_get_class(pos_mgr) : nullptr;
-
-        if (pm_cls != nullptr) {
-            if (!got_live) {
-                if (const auto* try_live = runtime.FindMethod(pm_cls, "TryGetLiveControlling", 2)) {
-                    void* largs[]{&live_pos, &live_rot};
-                    Object* boxed = nullptr;
-                    if (runtime.Invoke(try_live, pos_mgr, largs, &boxed) && boxed != nullptr) {
-                        if (const auto* flag = static_cast<const uint8_t*>(runtime.Functions().il2cpp_object_unbox(boxed))) {
-                            got_live = (*flag != 0);
-                            if (got_live) pose_src = "live-controlling";
-                        }
-                    }
-                }
-            }
-            if (got_live) {
-                note("pose-src=" + pose_src);
-                if (out_rescue_pos != nullptr) {
-                    out_rescue_pos[0] = live_pos.x;
-                    out_rescue_pos[1] = live_pos.y;
-                    out_rescue_pos[2] = live_pos.z;
-                }
-                if (out_rescue_rot != nullptr) {
-                    out_rescue_rot[0] = live_rot.x;
-                    out_rescue_rot[1] = live_rot.y;
-                    out_rescue_rot[2] = live_rot.z;
-                    out_rescue_rot[3] = live_rot.w;
-                }
-                if (out_rescue_valid != nullptr) *out_rescue_valid = true;
-                const auto* set_fn = runtime.FindMethod(pm_cls, "Set", 3);
-                // Overwrite all EPosLedgerSource slots with real live hero pose so neither MountContext (0xB0)
-                // nor ServerSceneBirth/ClientSceneBirth/Photo can spawn the mount at a stale fixed spot.
-                if (set_fn != nullptr) {
-                    std::string detail;
-                    for (int32_t src : {0x80, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01, 0x40}) {
-                        void* sargs[]{&src, &live_pos, &live_rot};
-                        Object* sexc = nullptr;
-                        const bool sok = InvokeDone(runtime, set_fn, pos_mgr, sargs, &sexc);
-                        char piece[40]{};
-                        std::snprintf(piece, sizeof(piece), "0x%X=%s ", src, sok ? "y" : "n");
-                        detail += piece;
-                    }
-                    char buf[192]{};
-                    std::snprintf(buf, sizeof(buf), "seed-ledger %spos=(%.2f,%.2f,%.2f)", detail.c_str(),
-                                  live_pos.x, live_pos.y, live_pos.z);
-                    note(buf);
-                }
-            } else {
-                note("seed-ledger=no-live-pose");
-            }
-        } else {
-            note("posMgr=missing");
-        }
-
-        // Log pre-ride state so we can see immediately if curRideState / heroEntity / ResolveLocalMountState blocks RideMount
-        {
-            std::ostringstream diag;
-            diag << LuaLogPreamble(OutDir() + "\\mount_status.txt")
-                 << "pcall(function()\n"
-                 << "  local csWorld=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-                 << "  local mp=csWorld and csWorld.playerMgr and csWorld.playerMgr.myPlayerData or nil\n"
-                 << "  local hEnt = mp and mp.GetHeroEntity and mp:GetHeroEntity() or nil\n"
-                 << "  local inTr = mp and mp.GetPlayerIsMountTransitioning and mp:GetPlayerIsMountTransitioning() or false\n"
-                 << "  local inRf = mp and mp.GetPlayerIsInRidingFlow and mp:GetPlayerIsInRidingFlow() or false\n"
-                 << "  note(\"pre-diag heroEnt=\"..(hEnt and \"y\" or \"nil\")..\" inTrans=\"..tostring(inTr)..\" inFlow=\"..tostring(inRf))\n"
-                 << "end)\n"
-                 << "if f then f:close() end\n";
-            std::string derr;
-            RunLuaString(runtime, diag.str(), derr);
-        }
+        note("pose-src="+pose_src);
+        auto* player=native_trial::MyPlayer(access);
+        note(std::string("pre-transition=")+(access.runtime.Value<bool>(native_trial::Call(access,player,"GetPlayerIsMountTransitioning","System.Boolean"))?"true":"false"));
 
         // RideLocalMount creates the actual mount entity cleanly; TempDispatchRideMount alone
         // switches control without spawning a mount entity (causing the character to stand still).
-        const auto* ride_fn = runtime.FindMethod(mm_cls, "RideLocalMount", 6);
-        int32_t cfg_val = species_id;
-        bool b_flag = true;
-        struct NullableInt32 {
-            uint8_t has_value;
-            uint8_t pad[3];
-            int32_t value;
-        } null_status{0, {0, 0, 0}, 0};
-        int32_t create_type = 0;
-        void* args[]{&cfg_val, &b_flag, nullptr, &null_status, &create_type, nullptr};
-        Object* exc = nullptr;
-        const bool ok = ride_fn != nullptr && InvokeDone(runtime, ride_fn, mount_mgr, args, &exc);
+        auto& checked=access.runtime;
+        const auto* ride_fn=checked.Method(checked.Api().v1.il2cpp_object_get_class(mount_mgr),"RideLocalMount","System.Void",
+            {"System.Int32","System.Boolean","System.Action","System.Nullable<Protocal.Cs.WorldMapPlayerMountStatusType>",
+             "Gameplay.Modules.BigWorld.Core.Enum.EPetCreateType","Azur.Gameplay.PlayerModule.PlayableUnitAdapter"});
+        auto* nullable_class=checked.Api().il2cpp_class_from_type(checked.Api().v1.il2cpp_method_get_param(ride_fn,3));
+        auto* null_status=checked.New(nullable_class,false);
+        int32_t cfg_val=species_id;bool b_flag=true;
+        auto create_type=checked.Enum("Gameplay.Modules.BigWorld.Core.Enum.EPetCreateType","None");
+        checked.Invoke(ride_fn,mount_mgr,{&cfg_val,&b_flag,nullptr,checked.Payload(null_status),&create_type,nullptr});
+        const bool ok=true;Object* exc=nullptr;
         note(std::string("RideLocalMount=") + (ok ? "y" : "n") + (exc != nullptr ? " " + ManagedText(runtime, exc) : ""));
         if (ok && out_started_ride != nullptr) *out_started_ride = true;
 
         // If prepare still placed the mount in the void, move mount only to the captured live pose.
         // Do not write rider world pos (breaks saddle parenting -> sky/fixed drops).
-        if (ok && got_live) {
-            std::ostringstream fix;
-            fix << LuaLogPreamble(OutDir() + "\\mount_status.txt")
-                << "local ok,err=pcall(function()\n"
-                << "  local px,py,pz=" << live_pos.x << "," << live_pos.y << "," << live_pos.z << "\n"
-                << "  local qx,qy,qz,qw=" << live_rot.x << "," << live_rot.y << "," << live_rot.z << "," << live_rot.w << "\n"
-                << "  local csWorld=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-                << "  local mp=csWorld and csWorld.playerMgr and csWorld.playerMgr.myPlayerData or nil\n"
-                << "  local em=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.BigWorld and CS.Lens.Gameplay.Modules.BigWorld.EntityManager\n"
-                << "  local function needRelocate(p)\n"
-                << "    if not p then return true end\n"
-                << "    if (math.abs(p.x)+math.abs(p.z) < 8.0) and (math.abs(p.y) < 8.0) then return true end\n"
-                << "    local dx, dy, dz = p.x - px, p.y - py, p.z - pz\n"
-                << "    return (dx*dx + dy*dy + dz*dz) > 36.0\n"
-                << "  end\n"
-                << "  local function readPos(ent)\n"
-                << "    if not ent then return nil end\n"
-                << "    local go=ent.gameObject or (ent.model and ent.model.gameObject) or nil\n"
-                << "    if go and go.transform then return go.transform.position end\n"
-                << "    local okp, lp = pcall(function() return ent.LogicPosition end)\n"
-                << "    if okp and lp then return lp end\n"
-                << "    return nil\n"
-                << "  end\n"
-                << "  local mid, rid = 0, 0\n"
-                << "  if mp and mp.mountData then mid=mp.mountData.mountEntityId or 0; rid=mp.mountData.riderEntityId or 0 end\n"
-                << "  note(\"post mid=\"..tostring(mid)..\" rid=\"..tostring(rid))\n"
-                << "  local mountEnt, riderEnt = nil, nil\n"
-                << "  if em and em.GetEntity then\n"
-                << "    if mid>0 then local eok,e=pcall(function() return em.GetEntity(mid) end); if eok then mountEnt=e end end\n"
-                << "    if rid>0 then local eok,e=pcall(function() return em.GetEntity(rid) end); if eok then riderEnt=e end end\n"
-                << "  end\n"
-                << "  if mountEnt and mountEnt.MountEntityHandle then\n"
-                << "    local h=mountEnt.MountEntityHandle\n"
-                << "    local sub=(h and h.entity) or (h and h.GetEntity and h:GetEntity()) or nil\n"
-                << "    if sub then mountEnt=sub end\n"
-                << "  end\n"
-                << "  local mp_=readPos(mountEnt); local rp=readPos(riderEnt)\n"
-                << "  if mp_ then note(string.format(\"mount-pos=(%.2f,%.2f,%.2f)\", mp_.x,mp_.y,mp_.z)) else note(\"mount=nil\") end\n"
-                << "  if rp then note(string.format(\"rider-pos=(%.2f,%.2f,%.2f)\", rp.x,rp.y,rp.z)) else note(\"rider=nil\") end\n"
-                << "  if mountEnt and needRelocate(mp_) then\n"
-                << "    local v3=CS.UnityEngine.Vector3(px,py,pz)\n"
-                << "    local q=CS.UnityEngine.Quaternion(qx,qy,qz,qw)\n"
-                << "    pcall(function() if mountEnt.SetPosition then mountEnt:SetPosition(v3) end end)\n"
-                << "    pcall(function() if mountEnt.LogicPosition ~= nil then mountEnt.LogicPosition = v3 end end)\n"
-                << "    local go=mountEnt.gameObject or (mountEnt.model and mountEnt.model.gameObject) or nil\n"
-                << "    if go and go.transform then\n"
-                << "      pcall(function() go.transform.position = v3 end)\n"
-                << "      pcall(function() go.transform.rotation = q end)\n"
-                << "      local p=go.transform.position\n"
-                << "      note(string.format(\"mount-relocate=(%.2f,%.2f,%.2f)\", p.x,p.y,p.z))\n"
-                << "    end\n"
-                << "  end\n"
-                << "end)\n"
-                << "if not ok then note(\"post-fix-err=\"..tostring(err)) end\n"
-                << "if f then f:close() end\n";
-            std::string lua_err;
-            if (!RunLuaString(runtime, fix.str(), lua_err))
-                note("post-fix-lua-fail=" + lua_err);
-        }
+        if(ok&&got_live)native_trial::Rescue(access,native_position,native_rotation);
 
         note("MOUNT_DONE");
         return {ok ? Tr("trial.text-127", "Mounted locally and queued appearance sync. Click again to dismount")
@@ -4913,543 +3511,46 @@ std::vector<std::string> MountTrialPetLocally(Context& runtime, const Job& job, 
 // Re-seed Mount ledger and move mount entity only when still near (0,0,0).
 bool RescueMountFromVoid(Context& runtime, float px, float py, float pz, float qx, float qy, float qz, float qw,
                          bool* out_still_void) {
-    if (out_still_void != nullptr) *out_still_void = true;
-
-    const std::string log_path = std::string(kOutDir) + "\\mount_status.txt";
-    auto note = [&](const std::string& s) {
-        trial_kibo::FileOutput app(g_files, log_path, std::ios::app | std::ios::binary);
-        if (app) app << s << "\n" << std::flush;
-    };
-
-    auto* play_cls = runtime.FindClassAnyImage("Azur.Gameplay.Core.Play", "AzurPlay");
-    auto* plays = StaticObject(runtime, play_cls, "m_AzurPlaysDict");
-    if (Object* pos_mgr = DictionaryValueByClass(runtime, plays, "PositionManager"); PlausibleObject(pos_mgr)) {
-        auto* pm_cls = runtime.Functions().il2cpp_object_get_class(pos_mgr);
-        struct Vec3 { float x, y, z; } pos{px, py, pz};
-        struct Quat { float x, y, z, w; } rot{qx, qy, qz, qw};
-        if (const auto* set_fn = runtime.FindMethod(pm_cls, "Set", 3)) {
-            // Overwrite only; never Invalidate LiveControlling (hero vanishes).
-            for (int32_t src : {0x80, 0x20, 0x10}) {
-                void* sargs[]{&src, &pos, &rot};
-                Object* sexc = nullptr;
-                const bool sok = InvokeDone(runtime, set_fn, pos_mgr, sargs, &sexc);
-                char buf[48]{};
-                std::snprintf(buf, sizeof(buf), "rescue-seed-0x%X=%s", src, sok ? "y" : "n");
-                note(buf);
-            }
-        }
-    }
-
-    std::ostringstream lua;
-    lua << LuaLogPreamble(OutDir() + "\\mount_status.txt")
-        << "local still=true\n"
-        << "local ok,err=pcall(function()\n"
-        << "  local px,py,pz=" << px << "," << py << "," << pz << "\n"
-        << "  local qx,qy,qz,qw=" << qx << "," << qy << "," << qz << "," << qw << "\n"
-        << "  local csWorld=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-        << "  local mp=csWorld and csWorld.playerMgr and csWorld.playerMgr.myPlayerData or nil\n"
-        << "  local em=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.BigWorld and CS.Lens.Gameplay.Modules.BigWorld.EntityManager\n"
-        << "  local function needRelocate(p)\n"
-        << "    if not p then return true end\n"
-        << "    if (math.abs(p.x)+math.abs(p.z) < 8.0) and (math.abs(p.y) < 8.0) then return true end\n"
-        << "    local dx, dy, dz = p.x - px, p.y - py, p.z - pz\n"
-        << "    return (dx*dx + dy*dy + dz*dz) > 36.0\n"
-        << "  end\n"
-        << "  local function readPos(ent)\n"
-        << "    if not ent then return nil end\n"
-        << "    local go=ent.gameObject or (ent.model and ent.model.gameObject) or nil\n"
-        << "    if go and go.transform then return go.transform.position end\n"
-        << "    local okp, lp = pcall(function() return ent.LogicPosition end)\n"
-        << "    if okp and lp then return lp end\n"
-        << "    return nil\n"
-        << "  end\n"
-        << "  if not (mp and mp.mountData) then note(\"rescue-no-mountData\") return end\n"
-        << "  local mid=mp.mountData.mountEntityId or 0\n"
-        << "  note(\"rescue-mid=\"..tostring(mid))\n"
-        << "  if mid<=0 or not em or not em.GetEntity then return end\n"
-        << "  local eok, mountEnt = pcall(function() return em.GetEntity(mid) end)\n"
-        << "  if not (eok and mountEnt) then note(\"rescue-mount=nil\") return end\n"
-        << "  if mountEnt.MountEntityHandle then\n"
-        << "    local h=mountEnt.MountEntityHandle\n"
-        << "    local sub=(h and h.entity) or (h and h.GetEntity and h:GetEntity()) or nil\n"
-        << "    if sub then mountEnt=sub end\n"
-        << "  end\n"
-        << "  local cur=readPos(mountEnt)\n"
-        << "  if cur then note(string.format(\"rescue-cur=(%.2f,%.2f,%.2f)\", cur.x,cur.y,cur.z)) end\n"
-        << "  if not needRelocate(cur) then still=false; note(\"rescue-ok-already\") return end\n"
-        << "  local v3=CS.UnityEngine.Vector3(px,py,pz)\n"
-        << "  local q=CS.UnityEngine.Quaternion(qx,qy,qz,qw)\n"
-        << "  pcall(function() if mountEnt.SetPosition then mountEnt:SetPosition(v3) end end)\n"
-        << "  pcall(function() if mountEnt.LogicPosition ~= nil then mountEnt.LogicPosition = v3 end end)\n"
-        << "  local go=mountEnt.gameObject or (mountEnt.model and mountEnt.model.gameObject) or nil\n"
-        << "  if go and go.transform then\n"
-        << "    pcall(function() go.transform.position = v3 end)\n"
-        << "    pcall(function() go.transform.rotation = q end)\n"
-        << "    local p=go.transform.position\n"
-        << "    note(string.format(\"rescue-set=(%.2f,%.2f,%.2f)\", p.x,p.y,p.z))\n"
-        << "    still = needRelocate(p)\n"
-        << "  end\n"
-        << "end)\n"
-        << "if not ok then note(\"rescue-err=\"..tostring(err)) end\n"
-        << "if f then f:write(still and \"rescue-still-void\\n\" or \"rescue-cleared\\n\") f:close() end\n"
-        << "return still\n";
-
-    // Prefer writing status via lua notes; still-void detected by log scan below.
-    std::string lua_err;
-    if (!RunLuaString(runtime, lua.str(), lua_err)) {
-        note("rescue-lua-fail=" + lua_err);
-        return false;
-    }
-    bool still = true;
-    {
-        trial_kibo::FileInput fin(g_files, log_path);
-        std::string content((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
-        if (content.find("rescue-cleared") != std::string::npos ||
-            content.find("rescue-ok-already") != std::string::npos)
-            still = false;
-        // Use only the last marker: truncate ambiguity by checking suffix.
-        const auto cleared = content.rfind("rescue-cleared");
-        const auto stillm = content.rfind("rescue-still-void");
-        const auto already = content.rfind("rescue-ok-already");
-        size_t best_ok = std::string::npos;
-        if (cleared != std::string::npos) best_ok = cleared;
-        if (already != std::string::npos && (best_ok == std::string::npos || already > best_ok)) best_ok = already;
-        if (best_ok != std::string::npos && (stillm == std::string::npos || best_ok > stillm))
-            still = false;
-        else if (stillm != std::string::npos)
-            still = true;
-    }
-    if (out_still_void != nullptr) *out_still_void = still;
-    return !still;
+    if(out_still_void)*out_still_void=true;
+    native_trial::Access access(runtime);native_trial::Vec3 position{px,py,pz};native_trial::Quat rotation{qx,qy,qz,qw};
+    native_trial::SeedPose(access,position,rotation,false);
+    const bool restored=native_trial::Rescue(access,position,rotation);
+    if(out_still_void)*out_still_void=!restored;return restored;
 }
 
 std::vector<std::string> ApplyMountFlashAppearance(Context& runtime, const Job& job, bool* out_applied = nullptr) {
-    if (out_applied != nullptr) *out_applied = false;
-
-    const std::string log_path = std::string(kOutDir) + "\\flash_status.txt";
-    { trial_kibo::FileOutput reset(g_files, log_path, std::ios::trunc); }
-    auto note = [&](const std::string& s) {
-        trial_kibo::FileOutput app(g_files, log_path, std::ios::app | std::ios::binary);
-        if (app) app << s << "\n" << std::flush;
-    };
-
-    const uint32_t special = job.write_special != 0 ? EncodeSpecial(job.color, job.flash, job.colorful) : 2U;
-    const bool want_flash = (special == 2 || special == 3 || special == 5);
-    const bool want_star = (special == 4 || special == 5);
-    if (!want_flash && !want_star) {
-        return {Tr("trial.text-129", "Current appearance is \"") + std::string(SpecialName(special)) + Tr("trial.text-130", "\". Select Shiny, Star color or Shiny star color")};
-    }
-    const uint32_t star_id = (job.star_color_id >= 1001 && job.star_color_id <= 1015) ? job.star_color_id : 1001U;
-    note("flash-start special=" + std::to_string(special) + " wantFlash=" + (want_flash ? "1" : "0") +
-         " wantStar=" + (want_star ? "1" : "0") + " starColorId=" + std::to_string(star_id));
-
-    // Resolve PetManager and MountManager from AzurPlay.m_AzurPlaysDict
-    auto* play_cls = runtime.FindClassAnyImage("Azur.Gameplay.Core.Play", "AzurPlay");
-    auto* plays = StaticObject(runtime, play_cls, "m_AzurPlaysDict");
-    Object* pet_mgr = DictionaryValueByClass(runtime, plays, "PetManager");
-    Object* mount_mgr = DictionaryValueByClass(runtime, plays, "MountManager");
-    note(std::string("petMgr=") + (PlausibleObject(pet_mgr) ? "y" : "n") +
-         " mountMgr=" + (PlausibleObject(mount_mgr) ? "y" : "n"));
-    if (!PlausibleObject(pet_mgr) || !PlausibleObject(mount_mgr)) {
-        return {Tr("trial.text-131", "PetManager or MountManager not found. Enter the game world")};
-    }
-
-    // Resolve mount EntityHandle -> MountEntity -> GameObject
-    Object* adapter = nullptr;
-    ReadObject(runtime, mount_mgr, "m_LocalMountAdapter", adapter);
-    Object* mount_data = nullptr;
-    if (PlausibleObject(adapter)) {
-        // PlayableUnitAdapter inherits PlayerUnitAdapter; check its mountData via myPlayerData fallback too
-        ReadObject(runtime, adapter, "m_MountData", mount_data);
-    }
-    if (!PlausibleObject(mount_data)) {
-        auto* world_cls = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
-        Object* pm = world_cls != nullptr ? StaticObject(runtime, world_cls, "<playerMgr>k__BackingField") : nullptr;
-        Object* mp = nullptr;
-        if (PlausibleObject(pm)) {
-            if (const auto* get_mp = runtime.FindMethod(runtime.Functions().il2cpp_object_get_class(pm), "get_myPlayerData", 0))
-                runtime.Invoke(get_mp, pm, nullptr, &mp);
-        }
-        if (PlausibleObject(mp)) ReadObject(runtime, mp, "mountData", mount_data);
-    }
-    note(std::string("localAdapter=") + (PlausibleObject(adapter) ? "y" : "n") +
-         " mountData=" + (PlausibleObject(mount_data) ? "y" : "n"));
-
-    // Use Lua to safely traverse the live EntityManager / MountEntity (works for both local & normal mounts)
-    // and also find MountEntity GameObject via UnityEngine.GameObject/EntityManager.
-    std::ostringstream lua;
-    lua << LuaLogPreamble(OutDir() + "\\flash_status.txt")
-        << "local ok,err=pcall(function()\n"
-        << "  local wantFlash=" << (want_flash ? "true" : "false") << "\n"
-        << "  local wantStar=" << (want_star ? "true" : "false") << "\n"
-        << "  local csWorld=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-        << "  local csPm=csWorld and csWorld.playerMgr or nil\n"
-        << "  local mp=csPm and csPm.myPlayerData or nil\n"
-        << "  local em=CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.BigWorld and CS.Lens.Gameplay.Modules.BigWorld.EntityManager\n"
-        << "  if mp and mp.GetPlayerIsMountTransitioning and mp:GetPlayerIsMountTransitioning() then\n"
-        << "    note(\"mount-transitioning=true (defer)\")\n"
-        << "    return\n"
-        << "  end\n"
-        << "  local mountEnt=nil\n"
-        << "  if mp and mp.mountData then\n"
-        << "    local eid=mp.mountData.mountEntityId\n"
-        << "    note(\"mp.mountEntityId=\"..tostring(eid))\n"
-        << "    if eid and eid>0 and em and em.GetEntity then\n"
-        << "      local eok, ent = pcall(function() return em.GetEntity(eid) end)\n"
-        << "      if eok and ent then mountEnt=ent end\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if not mountEnt then note(\"mountEnt=nil (not riding)\") return end\n"
-        << "  -- Target pure mount sub-entity (MountEntityHandle) so we never apply flash/starcolor to the rider character!\n"
-        << "  local targetEnt = mountEnt\n"
-        << "  if mountEnt.MountEntityHandle then\n"
-        << "    local h = mountEnt.MountEntityHandle\n"
-        << "    local sub = (h and h.entity) or (h and h.GetEntity and h:GetEntity()) or nil\n"
-        << "    if sub then targetEnt = sub; note(\"using MountEntityHandle sub-entity\") end\n"
-        << "  end\n"
-        << "  note(\"targetEnt=\"..tostring(targetEnt))\n"
-        << "  local go = targetEnt.gameObject or (targetEnt.model and targetEnt.model.gameObject) or nil\n"
-        << "  note(\"targetGo=\"..tostring(go))\n"
-        << "  -- Temporarily detach rider & hero transforms BEFORE OnSetStarColor / SetFlashEffectActive / InitFlashEffectSync\n"
-        << "  -- so none of them walk into the rider hierarchy and apply starcolor/flash VFX to the character!\n"
-        << "  local detached = {}\n"
-        << "  local function tryDetach(ent, tag)\n"
-        << "    if not ent then return end\n"
-        << "    local rGo = ent.gameObject or (ent.model and ent.model.gameObject) or nil\n"
-        << "    if not rGo or not rGo.transform or not rGo.transform.parent then return end\n"
-        << "    local tr = rGo.transform\n"
-        << "    for _, d in ipairs(detached) do if d.tr == tr then return end end\n"
-        << "    local sp = tr.parent\n"
-        << "    local dok = pcall(function() tr:SetParent(nil, true) end)\n"
-        << "    if dok then\n"
-        << "      table.insert(detached, {tr=tr, parent=sp, tag=tag})\n"
-        << "      note(\"rider-detached(\"..tag..\")=y\")\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if mp and mp.mountData and mp.mountData.riderEntityId and mp.mountData.riderEntityId > 0 and em and em.GetEntity then\n"
-        << "    local rok, rEnt = pcall(function() return em.GetEntity(mp.mountData.riderEntityId) end)\n"
-        << "    if rok and rEnt then tryDetach(rEnt, \"rider\") end\n"
-        << "  end\n"
-        << "  if mp and mp.GetHeroEntity then\n"
-        << "    local hok, hEnt = pcall(function() return mp:GetHeroEntity() end)\n"
-        << "    if hok and hEnt then tryDetach(hEnt, \"hero\") end\n"
-        << "  end\n"
-        << "  local keepPos, keepRot = nil, nil\n"
-        << "  if go and go.transform then\n"
-        << "    keepPos = go.transform.position\n"
-        << "    keepRot = go.transform.rotation\n"
-        << "  end\n"
-        << "  if wantStar and targetEnt.OnSetStarColor then\n"
-        << "    local sok, serr = pcall(function() targetEnt:OnSetStarColor(" << star_id << ") end)\n"
-        << "    note(\"OnSetStarColor(" << star_id << ")=\"..(sok and \"y\" or tostring(serr)))\n"
-        << "  end\n"
-        << "  if wantFlash and targetEnt.SetFlashEffectActive then\n"
-        << "    local fok, ferr = pcall(function() targetEnt:SetFlashEffectActive(true) end)\n"
-        << "    note(\"SetFlashEffectActive=\"..(fok and \"y\" or tostring(ferr)))\n"
-        << "  end\n"
-        << "  if wantFlash and go then\n"
-        << "    local petMgr = csWorld and csWorld.petMgr or nil\n"
-        << "    if petMgr and petMgr.InitFlashEffectSync then\n"
-        << "      -- Pick the mount's own SkinnedMeshRenderer child (never an ancestor of the rider saddle!)\n"
-        << "      -- because InitFlashEffectSync stores a live ref to the passed GO and its components\n"
-        << "      -- re-scan children on Start/Update AFTER rider is reattached!\n"
-        << "      local flashTarget = go\n"
-        << "      pcall(function()\n"
-        << "        local smrs = go:GetComponentsInChildren(typeof(CS.UnityEngine.SkinnedMeshRenderer))\n"
-        << "        if smrs and smrs.Length and smrs.Length > 0 then\n"
-        << "          local fallback = nil\n"
-        << "          for i = 0, smrs.Length - 1 do\n"
-        << "            local s = smrs[i]\n"
-        << "            if s and s.gameObject and s.gameObject ~= go then\n"
-        << "              local nm = string.lower(s.gameObject.name or \"\")\n"
-        << "              if not fallback then fallback = s.gameObject end\n"
-        << "              if not nm:find(\"saddle\") and not nm:find(\"weapon\") then\n"
-        << "                flashTarget = s.gameObject\n"
-        << "                break\n"
-        << "              end\n"
-        << "            end\n"
-        << "          end\n"
-        << "          if flashTarget == go and fallback then flashTarget = fallback end\n"
-        << "        end\n"
-        << "      end)\n"
-        << "      note(\"flashTarget=\"..tostring(flashTarget))\n"
-        << "      local iok, ierr = pcall(function() petMgr:InitFlashEffectSync(flashTarget) end)\n"
-        << "      note(\"InitFlashEffectSync=\"..(iok and \"y\" or tostring(ierr)))\n"
-        << "    end\n"
-        << "  end\n"
-        << "  for i = #detached, 1, -1 do\n"
-        << "    local d = detached[i]\n"
-        << "    pcall(function() d.tr:SetParent(d.parent, true) end)\n"
-        << "    note(\"rider-reattached(\"..d.tag..\")=y\")\n"
-        << "  end\n"
-        << "  -- Only restore the mount GO; do not write rider world pos (breaks saddle attach -> short sky drop).\n"
-        << "  if keepPos and go and go.transform then\n"
-        << "    local cur=go.transform.position\n"
-        << "    local voidish=(math.abs(cur.x)+math.abs(cur.z)<8.0) and (math.abs(cur.y)<8.0)\n"
-        << "    if voidish then\n"
-        << "      pcall(function() go.transform.position = keepPos end)\n"
-        << "      pcall(function() go.transform.rotation = keepRot end)\n"
-        << "      if targetEnt and targetEnt.LogicPosition ~= nil then\n"
-        << "        pcall(function() targetEnt.LogicPosition = keepPos end)\n"
-        << "      end\n"
-        << "      note(string.format(\"flash-repose=(%.2f,%.2f,%.2f)\", keepPos.x, keepPos.y, keepPos.z))\n"
-        << "    else\n"
-        << "      note(string.format(\"flash-keep=(%.2f,%.2f,%.2f)\", cur.x,cur.y,cur.z))\n"
-        << "    end\n"
-        << "  end\n"
-        << "end)\n"
-        << "if not ok then note(\"lua-flash-err=\"..tostring(err)) end\n"
-        << "if f then f:close() end\n";
-
-    std::string lua_err;
-    if (!RunLuaString(runtime, lua.str(), lua_err)) {
-        note("lua-dostring-fail=" + lua_err);
-        return {Tr("trial.text-132", "Mount appearance call failed: ") + lua_err};
-    }
-
-    // Check if mount entity was ready and effect applied (log writes "=y", not "=ok")
-    if (out_applied != nullptr) {
-        trial_kibo::FileInput fin(g_files, log_path);
-        std::string content((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
-        *out_applied = (content.find("InitFlashEffectSync=y") != std::string::npos ||
-                        content.find(")=y") != std::string::npos);
-    }
-    note("FLASH_DONE");
+    if(out_applied)*out_applied=false;
+    const auto special=job.write_special?EncodeSpecial(job.color,job.flash,job.colorful):2U;
+    const bool shiny=special==2||special==3||special==5;const bool star=special==4||special==5;
+    if(!shiny&&!star)return {Tr("trial.text-129", "Current appearance is \"")+SpecialName(special)+Tr("trial.text-130", "\". Select Shiny, Star color or Shiny star color")};
+    native_trial::Access access(runtime);const auto color=job.star_color_id>=1001&&job.star_color_id<=1015?job.star_color_id:1001U;
+    const bool applied=native_trial::Flash(access,shiny,star,static_cast<std::int32_t>(color));
+    if(out_applied)*out_applied=applied;
     return {Tr("trial.text-133", "Mount appearance requested. See out\\flash_status.txt")};
 }
 
-// mode: 0 = auto combat SP tick (+ auto break when target broken), 1 = fill SP full, 2 = trigger Boss Break skill (slot 601)
+// C++ owns the combat energy state; all entity calls use typed native metadata.
 std::vector<std::string> TickOrFillLocalTrialPetSp(Context& runtime, int mode, double dt_sec, bool write_log) {
-
-    const std::string log_path = std::string(kOutDir) + "\\sp_status.txt";
-    if (write_log) {
-        trial_kibo::FileOutput trunc(g_files, log_path, std::ios::trunc | std::ios::binary);
-    }
-
-    std::ostringstream lua;
-    if (write_log) {
-        lua << LuaLogPreamble(log_path);
-    } else {
-        lua << "local function note(_) end\n";
-    }
-    lua << "local ok,err=pcall(function()\n"
-        << "  local tg = rawget(_G, \"__trialKiboGuids\")\n"
-        << "  if not tg then note(\"no-trial-guids\") return end\n"
-        << "  local csWorld = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-        << "  local pm = csWorld and csWorld.playerMgr or nil\n"
-        << "  local mp = pm and pm.myPlayerData or nil\n"
-        << "  local adapter = pm and pm.myPlayerUnitAdapter or nil\n"
-        << "  if not mp or not adapter then note(\"no-mp-adapter\") return end\n"
-        << "  local em = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.BigWorld and CS.Lens.Gameplay.Modules.BigWorld.EntityManager\n"
-        << "  local bm = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.BigWorld and CS.Lens.Gameplay.Modules.BigWorld.BattleManager\n"
-        << "  local petEnt = nil\n"
-        << "  local petGuid = 0\n"
-        << "  local function tryFh(fh, label)\n"
-        << "    if not fh or not fh.createData then return false end\n"
-        << "    local g = fh.createData.petGuid or 0\n"
-        << "    local eid = fh.petEntityId or 0\n"
-        << "    note(string.format(\"fh[%s] petGuid=%s eid=%s isTrial=%s\", label, tostring(g), tostring(eid), tostring(tg[g] ~= nil)))\n"
-        << "    if g ~= 0 and tg[g] and eid > 0 and em and em.GetEntity then\n"
-        << "      local eok, ent = pcall(function() return em.GetEntity(eid) end)\n"
-        << "      if eok and ent and ent.data then\n"
-        << "        petEnt = ent; petGuid = g\n"
-        << "        return true\n"
-        << "      end\n"
-        << "    end\n"
-        << "    return false\n"
-        << "  end\n"
-        << "  if mp.GetFormationHero then\n"
-        << "    local ok0, fh0 = pcall(function() return mp:GetFormationHero() end)\n"
-        << "    if ok0 and fh0 then tryFh(fh0, \"cur\") end\n"
-        << "    if not petEnt then\n"
-        << "      for i = 0, 3 do\n"
-        << "        local oki, fhi = pcall(function() return mp:GetFormationHero(i) end)\n"
-        << "        if oki and fhi and tryFh(fhi, tostring(i)) then break end\n"
-        << "      end\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if not petEnt or not petEnt.data then note(\"no-trial-pet-entity\") return end\n"
-        << "  local ap = petEnt.data.aliveProperty\n"
-        << "  if not ap then note(\"no-aliveProperty\") return end\n"
-        << "  local curSp = ap.sp or 0\n"
-        << "  local maxSp = ap.maxSp or 0\n"
-        << "  local bwNs = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.BigWorld\n"
-        << "  local breakEnum = bwNs and bwNs.EPetJoinStrikeType and bwNs.EPetJoinStrikeType.Break or 2\n"
-        << "  local mode = " << mode << "\n"
-        << "  note(string.format(\"mode=%d petGuid=%s curSp=%.3f maxSp=%.3f\", mode, tostring(petGuid), curSp, maxSp))\n"
-        << "  if mode == 2 then\n"
-        << "    local has601 = false\n"
-        << "    pcall(function()\n"
-        << "      if petEnt.data.skillProperty and petEnt.data.skillProperty.GetSkillBySlot then\n"
-        << "        has601 = (petEnt.data.skillProperty:GetSkillBySlot(601) ~= nil)\n"
-        << "      end\n"
-        << "    end)\n"
-        << "    local bok, berr = pcall(function()\n"
-        << "      petEnt.data.jointStrikeCoolDownTime = 0\n"
-        << "      petEnt.data.existPetBreakTarget = true\n"
-        << "      petEnt.data.jointStrikeType = breakEnum\n"
-        << "    end)\n"
-        << "    note(\"BreakTrigger=\"..(bok and \"y\" or tostring(berr))..\" has601=\"..(has601 and \"y\" or \"n\"))\n"
-        << "    return\n"
-        << "  end\n"
-        << "  if maxSp <= 0 then return end\n"
-        << "  if mode == 1 then\n"
-        << "    local sok, serr = pcall(function() ap:SetSp(maxSp, true) end)\n"
-        << "    note(\"SetSp(full)=\"..(sok and \"y\" or tostring(serr)))\n"
-        << "    return\n"
-        << "  end\n"
-        << "  local inBattle = false\n"
-        << "  if bm and bm.IsInBattle then\n"
-        << "    pcall(function() inBattle = bm.IsInBattle(petEnt) end)\n"
-        << "    if not inBattle and petEnt.data.heroEntity then\n"
-        << "      pcall(function() inBattle = bm.IsInBattle(petEnt.data.heroEntity) end)\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if not inBattle then return end\n"
-        << "  -- Auto-light up Break skill (slot 601) when the locked boss/monster enters WeaknessPointBreak state\n"
-        << "  pcall(function()\n"
-        << "    local tgt = petEnt.data.lockTarget\n"
-        << "    if (not tgt or not tgt.data) and petEnt.data.heroEntity and petEnt.data.heroEntity.data then\n"
-        << "      tgt = petEnt.data.heroEntity.data.lockTarget\n"
-        << "    end\n"
-        << "    if tgt and tgt.data and (tgt.data.IsWeaknessPointBreak or tgt.data.IsInBreakCombineState) then\n"
-        << "      if petEnt.data.jointStrikeType ~= breakEnum then\n"
-        << "        petEnt.data.jointStrikeCoolDownTime = 0\n"
-        << "        petEnt.data.existPetBreakTarget = true\n"
-        << "        petEnt.data.jointStrikeType = breakEnum\n"
-        << "      end\n"
-        << "    end\n"
-        << "  end)\n"
-        << "  if curSp >= maxSp then return end\n"
-        << "  local spr = 0\n"
-        << "  pcall(function() spr = ap:GetBattlePropertyCurrentValue(110, true, nil) end)\n"
-        << "  if (not spr) or spr <= 0 then spr = maxSp * 0.08 end\n"
-        << "  if spr < maxSp * 0.02 then spr = maxSp * 0.08 end\n"
-        << "  local nextSp = curSp + spr * " << dt_sec << "\n"
-        << "  if nextSp > maxSp then nextSp = maxSp end\n"
-        << "  pcall(function() ap:SetSp(nextSp, true) end)\n"
-        << "end)\n"
-        << "if not ok then note(\"sp-err=\"..tostring(err)) end\n";
-    if (write_log) lua << "if f then f:close() end\n";
-
-    std::string lua_err;
-    if (!RunLuaString(runtime, lua.str(), lua_err)) {
-        return {Tr("trial.text-134", "Local energy charge failed: ") + lua_err};
-    }
-    if (write_log) {
-        trial_kibo::FileInput fin(g_files, log_path);
-        std::string content((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
-        if (mode == 2) {
-            if (content.find("BreakTrigger=y") != std::string::npos)
-                return {Tr("trial.text-135", "Trial kibo break skill activated. Use the break icon or Q")};
-            if (content.find("no-trial-pet-entity") != std::string::npos)
-                return {Tr("trial.text-136", "No active trial kibo. Equip it first. See out\\sp_status.txt")};
-            return {Tr("trial.text-137", "Break skill requested. See out\\sp_status.txt")};
-        }
-        if (content.find("SetSp(full)=y") != std::string::npos)
-            return {Tr("trial.text-138", "Local trial kibo energy filled. Press Q")};
-        if (content.find("no-trial-pet-entity") != std::string::npos)
-            return {Tr("trial.text-136", "No active trial kibo. Equip it first. See out\\sp_status.txt")};
-        return {Tr("trial.text-139", "Energy fill requested. See out\\sp_status.txt")};
-    }
-    return {};
+    native_trial::Access access(runtime);const bool active=native_trial::Energy(access,mode,dt_sec);
+    if(!write_log)return {};
+    if(!active)return {Tr("trial.text-136", "No active trial kibo. Equip it first. See out\\sp_status.txt")};
+    if(mode==2)return {Tr("trial.text-135", "Trial kibo break skill activated. Use the break icon or Q")};
+    return {Tr("trial.text-138", "Local trial kibo energy filled. Press Q")};
 }
 
 std::vector<std::string> RestoreOriginalFormation(Context& runtime, bool* out_completed = nullptr) {
-    if (out_completed) *out_completed = false;
-
-    const std::string log_path = std::string(kOutDir) + "\\restore_status.txt";
-    { trial_kibo::FileOutput reset(g_files, log_path, std::ios::trunc | std::ios::binary); }
-    std::ostringstream lua;
-    lua << LuaLogPreamble(log_path)
-        << "local ok,err=pcall(function()\n"
-        << "  local bakTbl = rawget(_G, \"__trialKiboBackup\")\n"
-        << "  if type(bakTbl) ~= \"table\" or next(bakTbl)==nil then note(\"no-backup\") return end\n"
-        << "  local csWorld = CS and CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules and CS.Lens.Gameplay.Modules.Azur and CS.Lens.Gameplay.Modules.Azur.AzurWorld\n"
-        << "  local csPm = csWorld and csWorld.playerMgr or nil\n"
-        << "  local csFm = csWorld and csWorld.formationMgr or nil\n"
-        << "  local mp = csPm and csPm.myPlayerData or nil\n"
-        << "  local curForm = nil\n"
-        << "  if csFm and csFm.GetCurFormationType and csFm.GetFormation then\n"
-        << "    pcall(function() curForm = csFm:GetFormation(csFm:GetCurFormationType()) end)\n"
-        << "  end\n"
-        << "  assert(mp and mp.heroData and mp.heroData.GetHero, \"hero-data-unavailable\")\n"
-        << "  assert(curForm and curForm.posData and curForm.petData, \"formation-unavailable\")\n"
-        << "  local restored = 0\n"
-        << "  for hGuid, bak in pairs(bakTbl) do\n"
-        << "    local oldPet = bak.petId or 0\n"
-        << "    if mp and mp.heroData then\n"
-        << "      local h = mp.heroData:GetHero(hGuid)\n"
-        << "      assert(h, \"hero-unavailable \"..tostring(hGuid))\n"
-        << "      if h then\n"
-        << "        local curTrial = h.petId or 0\n"
-        << "        if curTrial ~= 0 and curTrial ~= oldPet and L_PetStore and L_PetStore.getCsPetData then\n"
-        << "          pcall(function() local cp = L_PetStore:getCsPetData(curTrial); if cp then cp.heroId = 0 end end)\n"
-        << "          if L_PetStore.data and L_PetStore.data.petList and L_PetStore.data.petList[curTrial] then\n"
-        << "            L_PetStore.data.petList[curTrial].hero_id = 0\n"
-        << "          end\n"
-        << "        end\n"
-        << "        h.petId = oldPet\n"
-        << "        assert(h.petId == oldPet, \"hero-pet-restore-failed\")\n"
-        << "      end\n"
-        << "    end\n"
-        << "    if curForm and curForm.posData and curForm.petData then\n"
-        << "      for i = 0, curForm.posData.Count - 1 do\n"
-        << "        if curForm.posData[i] == hGuid then\n"
-        << "          assert(i < curForm.petData.Count, \"formation-pet-slot-unavailable\")\n"
-        << "          curForm.petData[i] = oldPet\n"
-        << "          assert(curForm.petData[i] == oldPet, \"formation-pet-restore-failed\")\n"
-        << "        end\n"
-        << "      end\n"
-        << "    end\n"
-        << "    if L_HeroStore and L_HeroStore.getHero then\n"
-        << "      local lok, lh = pcall(function() return L_HeroStore:getHero(hGuid) end)\n"
-        << "      if lok and lh ~= nil then\n"
-        << "        pcall(function() lh.pet_id = oldPet; lh.petId = oldPet end)\n"
-        << "      end\n"
-        << "    end\n"
-        << "    if L_HeroStore and L_HeroStore.call and L_HeroStore.event then\n"
-        << "      if L_HeroStore.event.heroSync then pcall(function() L_HeroStore:call(L_HeroStore.event.heroSync, hGuid) end) end\n"
-        << "    end\n"
-        << "    local adapter = csPm and csPm.myPlayerUnitAdapter or nil\n"
-        << "    if adapter and adapter.RecreateFormationEntity then\n"
-        << "      pcall(function() adapter:RecreateFormationEntity(hGuid, oldPet, nil) end)\n"
-        << "    end\n"
-        << "    bakTbl[hGuid] = nil\n"
-        << "    restored = restored + 1\n"
-        << "  end\n"
-        << "  rawset(_G, \"__trialKiboBackup\", nil)\n"
-        << "  local adapter = csPm and csPm.myPlayerUnitAdapter or nil\n"
-        << "  if adapter and adapter.RefreshFormation then pcall(function() adapter:RefreshFormation(nil, true) end) end\n"
-        << "  if csFm and csFm.RefreshMyPlayerFormationData then pcall(function() csFm:RefreshMyPlayerFormationData() end) end\n"
-        << "  if csFm and csFm.TempDispatchSwitchToFormation then pcall(function() csFm:TempDispatchSwitchToFormation() end) end\n"
-        << "  note(\"restored=\"..tostring(restored))\n"
-        << "  note(\"RESTORED\")\n"
-        << "end)\n"
-        << "if not ok then note(\"restore-err=\"..tostring(err)) end\n"
-        << "if f then f:close() end\n";
-    std::string lerr;
-    if (!RunLuaString(runtime, lua.str(), lerr)) return {Tr("trial.text-140", "Formation restore failed: ") + lerr};
-    trial_kibo::FileInput fin(g_files, log_path);
-    std::string content((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
-    if (content.find("no-backup\n") != std::string::npos) {
-        if (out_completed) *out_completed = true;
-        return {Tr("trial.text-141", "No original formation has been saved")};
-    }
-    if (content.find("\nRESTORED\n") == std::string::npos)
-        return {Tr("status.restore-failed", "Formation restore failed. Original backups and trial kibo were retained. See out\\restore_status.txt")};
-    if (out_completed) *out_completed = true;
-    return {Tr("trial.text-142", "Original formation restored; trial kibo retained in the cottage. See out\\restore_status.txt")};
+    if(out_completed)*out_completed=false;
+    native_trial::Access access(runtime);
+    const bool changed=native_trial::RestoreFormation(access);
+    if(out_completed)*out_completed=true;
+    return {changed?Tr("trial.text-142", "Original formation restored; trial kibo retained in the cottage. See out\\restore_status.txt"):
+        Tr("trial.text-141", "No original formation has been saved")};
 }
 
-std::vector<std::string> SpawnViaLua(Context& runtime, const Job& job, std::vector<uint64_t>& spawned_guids) {
+#include "native_guard.hpp"
 
-    { trial_kibo::FileOutput reset(g_files, std::string(kOutDir) + "\\spawn_status.txt", std::ios::trunc); }
-    SpawnNote("start-lua species=[" + std::string(job.species) + "] feature=[" + std::string(job.feature) +
-              "] genes=[" + std::string(job.genes) + "] writeFeature=" + std::to_string(job.write_feature) +
-              " writeGenes=" + std::to_string(job.write_genes) + " writeSpecial=" + std::to_string(job.write_special) +
-              " special=" + std::to_string(EncodeSpecial(job.color, job.flash, job.colorful)));
-
+std::vector<std::string> SpawnNative(Context& runtime, const Job& job, std::vector<uint64_t>& spawned_guids) {
+    g_files.Reset(OutDir()+"\\spawn_status.txt");
     const auto pet_names = LoadNameTable("pet_names.txt");
     const auto dna_names = LoadNameTable("pet_dna.txt");
     const auto feature_names = LoadNameTable("pet_feature.txt");
@@ -5480,314 +3581,84 @@ std::vector<std::string> SpawnViaLua(Context& runtime, const Job& job, std::vect
         return {error};
     }
 
-    std::vector<SkillEntry> species_skills;
-    if (species_id > 0) CollectSpeciesSkills(runtime, species_id, species_skills);
-    std::ostringstream sbuf;
-    sbuf << "{";
-    for (size_t i = 0; i < species_skills.size(); ++i) {
-        if (i != 0) sbuf << ",";
-        sbuf << "{skill_id=" << species_skills[i].id << ",skill_lv=" << species_skills[i].level
-             << ",skill_slot=" << species_skills[i].slot << ",type=0}";
+    native_trial::Access access(runtime);auto& values=access.values;
+    auto* ui_store=native_trial::PetStore(access);auto* list=native_trial::PetList(access,ui_store);
+    Object* seed{};std::uint32_t seed_index{};
+    for(auto* key:values.Keys(list)) {
+        auto* candidate=values.Get(list,key);if(!values.IsTable(candidate))continue;
+        const auto id=values.Integer(values.Get(candidate,"guid"));if(!id||native_trial::Local(id))continue;
+        if(!seed)seed=candidate;if(seed_index++==job.seed_index){seed=candidate;break;}
     }
-    sbuf << "}";
-    SpawnNote("species-skills=" + std::to_string(species_skills.size()));
-
-    const uint32_t special = job.write_special != 0 ? EncodeSpecial(job.color, job.flash, job.colorful) : 0U;
-    std::ostringstream gbuf;
-    gbuf << "{";
-    for (size_t i = 0; i < genes.size(); ++i) {
-        if (i != 0) gbuf << ",";
-        const uint32_t pos = genes[i].pos > 0 ? genes[i].pos : static_cast<uint32_t>(i + 1);
-        gbuf << "{gene_id=" << genes[i].id << ",gene_lv=" << genes[i].level << ",pos=" << pos << "}";
+    if(!seed)return {Tr("status.no-owned", "No owned kibo is available. Catch one first")};
+    const auto seed_guid=values.Integer(values.Get(seed,"guid"));
+    if(species_id<=0)species_id=static_cast<std::int32_t>(values.Integer(values.Get(seed,"id")));
+    if(species_id<=0)species_id=static_cast<std::int32_t>(values.Integer(values.Get(seed,"petId")));
+    if(species_id<=0)throw std::runtime_error("The selected kibo species is unavailable");
+    if(display_name.empty())display_name=values.Text(values.Get(seed,"pet_name"));
+    const auto level=job.level?job.level:static_cast<std::uint32_t>(values.Integer(values.Get(seed,"lv")));
+    const auto rank=job.rank?job.rank:static_cast<std::uint32_t>(values.Integer(values.Get(seed,"rank")));
+    const auto feature=job.write_feature&&feature_id>0?static_cast<std::uint32_t>(feature_id):static_cast<std::uint32_t>(values.Integer(values.Get(seed,"feature"),3));
+    const auto special=job.write_special?EncodeSpecial(job.color,job.flash,job.colorful):static_cast<std::uint32_t>(values.Integer(values.Get(seed,"special")));
+    std::string store_error;auto* cs_store=PetStore(runtime,store_error);Object* own{},*all{};
+    if(!cs_store||!ReadObject(runtime,cs_store,"ownPetDic",own)||!ReadObject(runtime,cs_store,"petDic",all))throw std::runtime_error("The native kibo store is unavailable");
+    std::uint64_t guid{};const auto base=TrialGuid(seed_guid,static_cast<std::uint32_t>(species_id));
+    for(std::uint64_t salt{};salt<256;++salt){const auto candidate=base^salt;
+        if(candidate&&!native_trial::GetNumeric(values,list,candidate)&&!DictionaryContains(runtime,own,candidate)&&!DictionaryContains(runtime,all,candidate)){guid=candidate;break;}}
+    if(!guid)return {Tr("status.spawn-guid-exhausted", "No free trial GUID is available. Clear trial kibo before generating more")};
+    auto* data=values.Get(ui_store,"data");auto* boxes=values.Get(data,"petBoxList");
+    std::vector<std::uint32_t> box_ids;
+    for(auto* key:values.Keys(boxes)){const auto id=values.Integer(key);if(id&&id<=20)box_ids.push_back(static_cast<std::uint32_t>(id));}
+    std::sort(box_ids.begin(),box_ids.end(),std::greater<>());
+    std::uint32_t box{},slot{};
+    auto try_slot=[&](std::uint32_t b,std::uint32_t s,bool recycle){auto* row=native_trial::GetNumeric(values,boxes,b);if(!row)return false;
+        const auto current=values.Integer(native_trial::GetNumeric(values,row,s));if(current&&!(recycle&&native_trial::Recyclable(access,current)))return false;box=b;slot=s;return true;};
+    if(job.target_box>=1&&job.target_box<=20&&job.target_slot>=1&&job.target_slot<=30)try_slot(job.target_box,job.target_slot,true);
+    if(!box&&job.target_box>=1&&job.target_box<=20)for(std::uint32_t s=1;s<=30&&!box;++s)try_slot(job.target_box,s,false);
+    for(const bool recycle:{false,true}){if(box)break;for(const auto b:box_ids){for(std::uint32_t s=1;s<=30&&!box;++s)try_slot(b,s,recycle);if(box)break;}}
+    if(!box)return {Tr("status.spawn-full", "The cottage is full of owned kibo. Free a slot before generating a trial kibo")};
+    // Guard admission precedes every publication. Pending/failed construction is
+    // retained in the cleanup journal, so partial models are never abandoned.
+    native_trial::EnsureGuard(runtime);
+    native_trial::BeginLocalPet(access,guid,all,own,ui_store,list);
+    spawned_guids.push_back(guid);native_trial::local_guids.push_back(guid);
+    SpawnNote("guid="+std::to_string(guid)+" cfg="+std::to_string(species_id));
+    const auto favor=job.favor_lv>=1&&job.favor_lv<=10?job.favor_lv:1U;
+    const auto stage=job.star_soul_stage>=1&&job.star_soul_stage<=6?job.star_soul_stage:1U;
+    const auto node=job.star_soul_node>=1&&job.star_soul_node<=StarSoulMaxNode(stage)?job.star_soul_node:1U;
+    const auto color=(special==4||special==5)&&job.star_color_id>=1001&&job.star_color_id<=1015?job.star_color_id:0U;
+    bool cloned{};
+    try {cloned=EnsureClonedPetInCSharpPetDic(runtime,guid,seed_guid,static_cast<std::uint32_t>(species_id),display_name,level,feature,rank,special,
+        job.attr_value,genes,SpawnNote,favor,color,stage,node,job.wear_skin_id);}
+    catch(...){native_trial::CaptureNativePet(access,guid);throw;}
+    native_trial::CaptureNativePet(access,guid);
+    if(!cloned)throw std::runtime_error("A complete native kibo clone is unavailable");
+    std::vector<SkillEntry> species_skills;CollectSpeciesSkills(runtime,species_id,species_skills);
+    auto customize=[&](native_trial::Values& v,Object* item){
+        auto* comprehension=native_trial::Comprehension(v,job.dim_lv);v.Set(item,"comprehension",comprehension);v.Set(item,"kibo_comprehension",comprehension);
+        native_trial::Number(v,item,"favor_lv",favor);native_trial::Number(v,item,"favor_val",FavorValForLevel(favor));
+        for(const auto name:{"stage","star_soul_stage","starSoulStage"})native_trial::Number(v,item,name,stage);
+        for(const auto name:{"node","star_soul_node","starSoulNode"})native_trial::Number(v,item,name,node);
+        native_trial::Number(v,item,"color_mat_id",color);native_trial::Number(v,item,"colorMatId",color);native_trial::Number(v,item,"wear_skin_id",job.wear_skin_id);
+        std::uint32_t sum{};for(const auto dim:job.dim_lv)sum+=dim>=1&&dim<=10?dim:6U;native_trial::Number(v,item,"grade",3000U+sum*180U+level*30U);
+        auto* talents=v.NewTable();std::size_t ti{};for(const auto id:job.talent_ids)if(id)native_trial::SetNumeric(v,talents,++ti,v.Box<std::uint32_t>(id));v.Set(item,"talent_ids",talents);
+        auto* skills=v.NewTable();auto* slots=v.NewTable();std::size_t index{};
+        for(const auto& skill:species_skills){auto* entry=v.NewTable();native_trial::Number(v,entry,"skill_id",skill.id);native_trial::Number(v,entry,"skill_lv",skill.level);
+            native_trial::Number(v,entry,"skill_slot",skill.slot);native_trial::Number(v,entry,"type",0U);native_trial::SetNumeric(v,skills,++index,entry);
+            if(skill.slot==1||skill.slot==2||skill.slot==206||skill.slot==601)native_trial::SetNumeric(v,slots,skill.slot,entry);}
+        v.Set(item,"skills",skills);v.Set(item,"skillSlotInfo",slots);
+    };
+    auto* replaced=native_trial::GetNumeric(values,native_trial::GetNumeric(values,boxes,box),slot);const auto replaced_guid=values.Integer(replaced);
+    if(replaced_guid&&native_trial::Recyclable(access,replaced_guid)){
+        native_trial::SetNumeric(values,list,replaced_guid,nullptr);if(auto* index=values.Get(data,"petBoxIndex"))native_trial::SetNumeric(values,index,replaced_guid,nullptr);
     }
-    gbuf << "}";
-
-    auto clamp_dim = [](uint32_t v) { return (v >= 1 && v <= 10) ? v : 6U; };
-    const uint32_t d_hp = clamp_dim(job.dim_lv[0]);
-    const uint32_t d_atk = clamp_dim(job.dim_lv[1]);
-    const uint32_t d_def = clamp_dim(job.dim_lv[2]);
-    const uint32_t d_brk = clamp_dim(job.dim_lv[3]);
-    const uint32_t d_crt = clamp_dim(job.dim_lv[4]);
-    const uint32_t d_spd = clamp_dim(job.dim_lv[5]);
-    const uint32_t dim_sum = d_hp + d_atk + d_def + d_brk + d_crt + d_spd;
-    const uint32_t favor_lv = (job.favor_lv >= 1 && job.favor_lv <= 10) ? job.favor_lv : 1U;
-    const uint32_t favor_val = FavorValForLevel(favor_lv);
-    const uint32_t ss_stage = (job.star_soul_stage >= 1 && job.star_soul_stage <= 6) ? job.star_soul_stage : 1U;
-    const uint32_t ss_max = StarSoulMaxNode(ss_stage);
-    const uint32_t ss_node = (job.star_soul_node >= 1 && job.star_soul_node <= ss_max) ? job.star_soul_node : 1U;
-    const uint32_t cmat = (special == 4 || special == 5) && job.star_color_id >= 1001 && job.star_color_id <= 1015
-                              ? job.star_color_id
-                              : 0U;
-
-    std::ostringstream lua;
-    lua << LuaLogPreamble(OutDir() + "\\spawn_status.txt")
-        << "local ok,err=pcall(function()\n"
-        << "  if not L_PetStore or not L_PetStore.data or not L_PetStore.data.petList then note(\"lua-store=missing\") return end\n"
-        << "  local petList=L_PetStore.data.petList\n"
-        << "  local seed=nil\n"
-        << "  local idx=0\n"
-        << "  for _,v in pairs(petList) do\n"
-        << "    if type(v)==\"table\" and v.guid and v.guid > 0 then\n"
-        << "      if not seed then seed=v end\n"
-        << "      if idx==" << job.seed_index << " then seed=v break end\n"
-        << "      idx=idx+1\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if not seed then note(\"FAIL no-seed\") return end\n"
-        << "  local cfg=" << species_id << "; if cfg<=0 then cfg=seed.id or seed.petId or 500070 end\n"
-        << "  local lv=" << job.level << "; if lv<=0 then lv=seed.lv or 1 end\n"
-        << "  local rank=" << job.rank << "; if rank<=0 then rank=seed.rank or 0 end\n"
-        << "  local feat=" << (job.write_feature != 0 && feature_id > 0 ? feature_id : -1) << "; if feat<0 then feat=seed.feature or 3 end\n"
-        << "  local spec=" << (job.write_special != 0 ? static_cast<int>(special) : -1) << "; if spec<0 then spec=seed.special or 0 end\n"
-        << "  local name=\"" << LuaEscape(display_name) << "\"; if name==\"\" then name=seed.pet_name or \"\" end\n"
-        << "  local writeGenes=" << (job.write_genes != 0 ? "true" : "false") << "\n"
-        << "  local genes=" << gbuf.str() << "\n"
-        << "  if not writeGenes then genes={} end\n"
-        << "  local baseGuid=(seed.guid & 0xFF000000FFFFFFFF) | ((cfg & 0xFFFFFF) << 32)\n"
-        << "  local guid=nil\n"
-        << "  for salt=0,255 do\n"
-        << "    local cand=baseGuid ~ salt\n"
-        << "    if petList[cand]==nil then guid=cand break end\n"
-        << "  end\n"
-        << "  if not guid then note(\"FAIL guid-exhausted\") return end\n"
-        << "  -- Flexible placement: preferred box/slot -> auto free slot (last box backwards) -> recycle oldest trial slot if full\n"
-        << "  local box1, slot1 = nil, nil\n"
-        << "  local boxes = L_PetStore.data.petBoxList\n"
-        << "  local tg = rawget(_G, \"__trialKiboGuids\")\n"
-        << "  if type(tg)~=\"table\" then tg = {}; rawset(_G, \"__trialKiboGuids\", tg) end\n"
-        << "  local prefBox = " << job.target_box << "\n"
-        << "  local prefSlot = " << job.target_slot << "\n"
-        << "  local function isFreeOrTrial(val)\n"
-        << "    return val == nil or val == 0 or tg[val] == true\n"
-        << "  end\n"
-        << "  if type(boxes)==\"table\" then\n"
-        << "    -- 1. Exact preferred box & slot (allows replacing an existing trial pet at that slot, never a real pet)\n"
-        << "    if prefBox >= 1 and prefBox <= #boxes and prefSlot >= 1 and prefSlot <= 30 then\n"
-        << "      local row = boxes[prefBox]\n"
-        << "      if type(row)==\"table\" and isFreeOrTrial(row[prefSlot]) then\n"
-        << "        box1 = prefBox; slot1 = prefSlot\n"
-        << "      end\n"
-        << "    end\n"
-        << "    -- 2. Preferred box, first free slot\n"
-        << "    if not box1 and prefBox >= 1 and prefBox <= #boxes then\n"
-        << "      local row = boxes[prefBox]\n"
-        << "      if type(row)==\"table\" then\n"
-        << "        for s=1,30 do if row[s]==nil or row[s]==0 then box1=prefBox slot1=s break end end\n"
-        << "      end\n"
-        << "    end\n"
-        << "    -- 3. Any free slot from last box backwards (never collides with newly caught pets)\n"
-        << "    if not box1 then\n"
-        << "      for b=#boxes,1,-1 do\n"
-        << "        local row=boxes[b]\n"
-        << "        if type(row)==\"table\" then\n"
-        << "          for s=1,30 do\n"
-        << "            if row[s]==nil or row[s]==0 then box1=b slot1=s break end\n"
-        << "          end\n"
-        << "          if box1 then break end\n"
-        << "        end\n"
-        << "      end\n"
-        << "    end\n"
-        << "    -- 4. Cottage completely full: safely recycle an existing trial kibo slot (never overwrite real pets)\n"
-        << "    if not box1 then\n"
-        << "      for b=#boxes,1,-1 do\n"
-        << "        local row=boxes[b]\n"
-        << "        if type(row)==\"table\" then\n"
-        << "          for s=1,30 do\n"
-        << "            if row[s] and tg[row[s]]==true then box1=b slot1=s break end\n"
-        << "          end\n"
-        << "          if box1 then break end\n"
-        << "        end\n"
-        << "      end\n"
-        << "    end\n"
-        << "  end\n"
-        << "  if not box1 then note(\"FAIL bag-full-all-real\") return end\n"
-        << "  local replacedGuid = boxes[box1][slot1]\n"
-        << "  if replacedGuid and replacedGuid ~= 0 and tg[replacedGuid] == true then\n"
-        << "    if L_PetStore.data.petBoxIndex then L_PetStore.data.petBoxIndex[replacedGuid] = nil end\n"
-        << "    petList[replacedGuid] = nil\n"
-        << "    tg[replacedGuid] = nil\n"
-        << "    note(\"recycled-trial=\"..tostring(replacedGuid))\n"
-        << "  end\n"
-        << "  local boxId = box1 * 100 + slot1\n"
-        << "  local comp={\n"
-        << "    {attr_id=1,cur_exp=0,feed_fruit=false,init_level=" << d_atk << ",level=" << d_atk << ",value=" << (70U + d_atk * 10U) << "},\n"
-        << "    {attr_id=5,cur_exp=0,feed_fruit=false,init_level=" << d_hp << ",level=" << d_hp << ",value=" << (70U + d_hp * 10U) << "},\n"
-        << "    {attr_id=3,cur_exp=0,feed_fruit=false,init_level=" << d_def << ",level=" << d_def << ",value=" << (70U + d_def * 10U) << "},\n"
-        << "    {attr_id=7,cur_exp=0,feed_fruit=false,init_level=" << d_crt << ",level=" << d_crt << ",value=" << (160U + d_crt * 10U) << "},\n"
-        << "    {attr_id=230,cur_exp=0,feed_fruit=false,init_level=" << d_brk << ",level=" << d_brk << ",value=" << (70U + d_brk * 10U) << "},\n"
-        << "    {attr_id=229,cur_exp=0,feed_fruit=false,init_level=" << d_spd << ",level=" << d_spd << ",value=" << (70U + d_spd * 10U) << "}\n"
-        << "  }\n"
-        << "  local calcGrade=3000+" << (dim_sum * 180U) << "+lv*30\n"
-        << "  local rawSkills=" << sbuf.str() << "\n"
-        << "  local sdata={\n"
-        << "    guid=guid, id=cfg, petId=cfg, config_id=cfg,\n"
-        << "    lv=lv, base_lv=lv, rank=rank, feature=feat, special=spec,\n"
-        << "    box_id=boxId, pet_name=name,\n"
-        << "    hero_id=0, exp=0, is_lock=false, canNotRelease=false,\n"
-        << "    satiety=100, satiety_val=100, favor_lv=" << favor_lv << ", favor_val=" << favor_val << ", daily_favor_count=0,\n"
-        << "    catch_item=1000008, catch_level=lv, catchLevel=lv,\n"
-        << "    color=0, color_mat_id=" << cmat << ", colorMatId=" << cmat << ", wear_skin_id=" << job.wear_skin_id << ",\n"
-        << "    grade=calcGrade, gene_state=0, gene_value=0, ur_pos=0, speed=0,\n"
-        << "    canteen_id=0, capacity_id=0, roulette_pos=0, show_build_guid=0,\n"
-        << "    work_status=0, work_build=0, work_start_time=0, work_pause=false, work_hungry=false,\n"
-        << "    auto_work_state=0, station_time=0, tour_state=0, card_index=0, enemy_type=0, enemyType=0,\n"
-        << "    type=0, stage=" << ss_stage << ", node=" << ss_node << ", mutation_times=0, mutation_info={gene_id=0, pos=0},\n"
-        << "    gene_infos=genes, comprehension=comp, kibo_comprehension=comp,\n"
-        << "    skills=rawSkills, talent_ids={"
-        << (job.talent_ids[0] > 0 ? std::to_string(job.talent_ids[0]) : "")
-        << ((job.talent_ids[0] > 0 && job.talent_ids[1] > 0) ? "," : "")
-        << (job.talent_ids[1] > 0 ? std::to_string(job.talent_ids[1]) : "")
-        << (((job.talent_ids[0] > 0 || job.talent_ids[1] > 0) && job.talent_ids[2] > 0) ? "," : "")
-        << (job.talent_ids[2] > 0 ? std::to_string(job.talent_ids[2]) : "")
-        << "}, labor_info_list={}, daily_favor_info_list={}\n"
-        << "  }\n"
-        << "  local built=false\n"
-        << "  if L_PetStore.rsp_syncPet then\n"
-        << "    local rok,rerr=pcall(function() L_PetStore:rsp_syncPet({pets={sdata}, is_init=false}) end)\n"
-        << "    built=(petList[guid] ~= nil)\n"
-        << "    note(\"lua-rsp_syncPet=\"..(rok and \"ok\" or tostring(rerr))..\" built=\"..(built and \"y\" or \"n\"))\n"
-        << "  end\n"
-        << "  if not built then\n"
-        << "    local item={}\n"
-        << "    for k,v in pairs(seed) do item[k]=v end\n"
-        << "    setmetatable(item, getmetatable(seed))\n"
-        << "    item.guid=guid; item.id=cfg; item.petId=cfg; item.lv=lv; item.base_lv=lv; item.rank=rank\n"
-        << "    item.feature=feat; item.special=spec; item.box_id=boxId; item.pet_name=name\n"
-        << "    item.hero_id=0; item.is_lock=false; item.gene_infos=genes; item.comprehension=comp\n"
-        << "    item.favor_lv=" << favor_lv << "; item.favor_val=" << favor_val << "\n"
-        << "    item.stage=" << ss_stage << "; item.node=" << ss_node << "\n"
-        << "    item.grade=calcGrade\n"
-        << "    petList[guid]=item\n"
-        << "    built=true\n"
-        << "    note(\"lua-clone-seed=ok\")\n"
-        << "  end\n"
-        << "  local p=petList[guid]\n"
-        << "  if p then\n"
-        << "    p.box_id=boxId\n"
-        << "    p.stage=" << ss_stage << "; p.node=" << ss_node << "\n"
-        << "    p.star_soul_stage=" << ss_stage << "; p.star_soul_node=" << ss_node << "\n"
-        << "    p.starSoulStage=" << ss_stage << "; p.starSoulNode=" << ss_node << "\n"
-        << "    if type(rawSkills)==\"table\" and #rawSkills>0 then\n"
-        << "      local skCopy={}\n"
-        << "      local slotCopy={}\n"
-        << "      for i,sk in ipairs(rawSkills) do\n"
-        << "        local entry={skill_id=sk.skill_id, skill_lv=sk.skill_lv, skill_slot=sk.skill_slot, type=0}\n"
-        << "        skCopy[i]=entry\n"
-        << "        if sk.skill_slot==1 or sk.skill_slot==2 or sk.skill_slot==206 or sk.skill_slot==601 then\n"
-        << "          slotCopy[sk.skill_slot]=entry\n"
-        << "        end\n"
-        << "      end\n"
-        << "      p.skills=skCopy\n"
-        << "      p.skillSlotInfo=slotCopy\n"
-        << "      local sc=0 for _ in pairs(slotCopy) do sc=sc+1 end\n"
-        << "      note(\"lua-skills-set=\"..#skCopy..\" slots=\"..sc)\n"
-        << "    end\n"
-        << "  end\n"
-        << "  boxes[box1][slot1]=guid\n"
-        << "  if L_PetStore.data.petBoxIndex then L_PetStore.data.petBoxIndex[guid]={index=box1, slot=slot1} end\n"
-        << "  note(\"lua-placed box=\"..box1..\" slot=\"..slot1..\" boxId=\"..boxId)\n"
-        << "  -- Track local trial GUIDs and guard req_* RPCs so local GUIDs are never sent to server\n"
-        << "  -- Prevent the missing-kibo dialog in the native UI\n"
-        << "  local tg = rawget(_G, \"__trialKiboGuids\")\n"
-        << "  if type(tg)~=\"table\" then tg = {}; rawset(_G, \"__trialKiboGuids\", tg) end\n"
-        << "  tg[guid] = true\n"
-        << "  note(\"guid=\"..tostring(guid)..\" cfg=\"..cfg..\" lv=\"..lv..\" feat=\"..feat..\" spec=\"..spec)\n"
-        << "  if not rawget(_G, \"__trialKiboGuardV1\") then\n"
-        << "    local guard={}\n"
-        << "    rawset(_G, \"__trialKiboGuardV1\", guard)\n"
-        << "    local function hasTrialGuid(val, depth)\n"
-        << "      if depth > 3 or val == nil then return false end\n"
-        << "      local t = type(val)\n"
-        << "      if t == \"number\" then return tg[val] == true end\n"
-        << "      if t == \"table\" then\n"
-        << "        for k, v in pairs(val) do\n"
-        << "          if tg[k] == true or hasTrialGuid(v, depth + 1) then return true end\n"
-        << "        end\n"
-        << "      end\n"
-        << "      return false\n"
-        << "    end\n"
-        << "    local function wrapStore(store, storeName)\n"
-        << "      if type(store)~=\"table\" then return 0 end\n"
-        << "      local n = 0\n"
-        << "      local targets = {store}\n"
-        << "      local mt = getmetatable(store)\n"
-        << "      if type(mt)==\"table\" and type(mt.__index)==\"table\" then targets[2] = mt.__index end\n"
-        << "      for _, tbl in ipairs(targets) do\n"
-        << "        for k, fn in pairs(tbl) do\n"
-        << "          if type(k)==\"string\" and k:sub(1,4)==\"req_\" and type(fn)==\"function\" then\n"
-        << "            local orig = fn\n"
-        << "            tbl[k] = function(self, ...)\n"
-        << "              local args = {...}\n"
-        << "              for i = 1, #args do\n"
-        << "                if hasTrialGuid(args[i], 0) then\n"
-        << "                  if L_FlyMsgManager and L_FlyMsgManager.showNormalMsg then\n"
-        << "                    pcall(function() L_FlyMsgManager:showNormalMsg(\"" << LuaEscape(g_text.Text("status.trial-controls", "Use the plugin buttons for local trial kibo")) << "\") end)\n"
-        << "                  end\n"
-        << "                  return\n"
-        << "                end\n"
-        << "              end\n"
-        << "              return orig(self, ...)\n"
-        << "            end\n"
-        << "            guard[#guard+1]={target=tbl,key=k,original=orig,wrapper=tbl[k]}\n"
-        << "            n = n + 1\n"
-        << "          end\n"
-        << "        end\n"
-        << "      end\n"
-        << "      return n\n"
-        << "    end\n"
-        << "    local w1 = wrapStore(L_PetStore, \"L_PetStore\")\n"
-        << "    local w2 = wrapStore(L_FormationStore, \"L_FormationStore\")\n"
-        << "    local w3 = wrapStore(L_HeroStore, \"L_HeroStore\")\n"
-        << "    note(\"lua-guard-installed pet=\"..w1..\" form=\"..w2..\" hero=\"..w3)\n"
-        << "  end\n"
-        << "  if L_PetStore.call and L_PetStore.event then\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPet, guid) end)\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPetBox) end)\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshSinglePetBox, box1) end)\n"
-        << "    pcall(function() L_PetStore:call(L_PetStore.event.refreshPetDatas) end)\n"
-        << "    note(\"lua-events=sent\")\n"
-        << "  end\n"
-        << "  if L_UI and L_UI.getPage then\n"
-        << "    local pg=L_UI:getPage(\"pagePetBox\")\n"
-        << "    if type(pg)==\"table\" and pg.jumpToPetBoxIndex then\n"
-        << "      pcall(function() pg:jumpToPetBoxIndex(box1) end)\n"
-        << "      note(\"pagePetBox-jump=\"..tostring(box1))\n"
-        << "    end\n"
-        << "  end\n"
-        << "  note(\"DONE\")\n"
-        << "end)\n"
-        << "if not ok then note(\"lua-err=\"..tostring(err)) end\n"
-        << "if f then f:close() end\n";
-
-    std::string lua_err;
-    if (!RunLuaString(runtime, lua.str(), lua_err)) {
-        SpawnNote("lua-dostring-fail=" + lua_err);
-        return {Tr("trial.text-148", "Lua spawn failed: ") + lua_err};
-    }
-    const uint64_t g = ReadLoggedGuid();
-    const auto spawn_log = g_files.Read(OutDir() + "\\spawn_status.txt").second;
-    if (g == 0 || spawn_log.find("\nDONE\n") == std::string::npos) {
-        // A Lua pcall can return normally without completing placement.
-        if (g != 0) spawned_guids.push_back(g);
-        if (spawn_log.find("FAIL bag-full-all-real") != std::string::npos)
-            return {Tr("status.spawn-full", "The cottage is full of owned kibo. Free a slot before generating a trial kibo")};
-        if (spawn_log.find("FAIL guid-exhausted") != std::string::npos)
-            return {Tr("status.spawn-guid-exhausted", "No free trial GUID is available. Clear trial kibo before generating more")};
-        return {Tr("status.spawn-failed", "Trial kibo generation failed. See out\\spawn_status.txt")};
-    }
-    {
-        spawned_guids.push_back(g);
-        if (species_id > 0) {
-            const uint32_t use_lv = job.level > 0 ? job.level : 10U;
-            const uint32_t use_feat = (job.write_feature != 0 && feature_id > 0) ? static_cast<uint32_t>(feature_id) : 3U;
-            EnsureClonedPetInCSharpPetDic(runtime, g, 0, static_cast<uint32_t>(species_id), display_name, use_lv,
-                                          use_feat, job.rank, special, job.attr_value, genes, SpawnNote, favor_lv, cmat,
-                                          ss_stage, ss_node, job.wear_skin_id);
-            SyncCSharpPetCombatAndAttrs(runtime, g, use_lv, job.dim_lv, species_skills, genes,
-                                        std::string(kOutDir) + "\\spawn_status.txt", ss_stage, ss_node,
-                                        job.wear_skin_id, job.talent_ids, display_name);
-        }
-    }
+    try {native_trial::Synchronize(access,guid,seed_guid,static_cast<std::uint32_t>(species_id),display_name,level,rank,feature,special,box,slot,genes,customize);}
+    catch(...){native_trial::CaptureUiPet(access,guid);throw;}
+    native_trial::CaptureUiPet(access,guid);
+    native_trial::SetNumber(access,native_trial::CsPet(access,guid),"boxId",box*100U+slot);
+    SyncCSharpPetCombatAndAttrs(runtime,guid,level,job.dim_lv,species_skills,genes,OutDir()+"\\spawn_status.txt",stage,node,job.wear_skin_id,job.talent_ids,display_name);
+    if(auto* ui=values.GetGlobal("L_UI"))if(values.Get(ui,"getPage"))if(auto* page=native_trial::First(values.CallMethod(ui,"getPage",{values.String("pagePetBox")})))
+        if(values.Get(page,"jumpToPetBoxIndex"))values.CallMethod(page,"jumpToPetBoxIndex",{values.Box<std::uint32_t>(box)});
+    SpawnNote("DONE");
     return {LocalizedStatus("status.spawned", "Generated trial kibo with six attributes and {0} skills. See out\\spawn_status.txt", {std::to_string(species_skills.size())})};
 }
 
@@ -5867,122 +3738,55 @@ std::vector<std::string> Dump(Context& runtime) {
     return lines;
 }
 
-std::vector<std::string> ProbeLuaAndPet(Context& runtime) {
+std::string DiagnosticValue(native_trial::Access& access,Object* value,int depth=2) {
+    auto& v=access.values;if(!value)return "nil";const auto type=v.Type(value);
+    if(type=="System.String")return v.Text(value);
+    if(type=="System.Boolean")return v.Boolean(value)?"true":"false";
+    if(type=="System.UInt64"||type=="System.UInt32")return std::to_string(v.Integer(value));
+    if(type=="System.Int64")return std::to_string(access.runtime.Value<std::int64_t>(value));
+    if(type=="System.Int32")return std::to_string(access.runtime.Value<std::int32_t>(value));
+    if(type=="System.Double"||type=="System.Single"){std::ostringstream text;text<<v.Number(value);return text.str();}
+    if(v.IsTable(value)){
+        if(depth<=0)return "{...}";std::vector<std::string> rows;std::size_t count{};
+        for(auto* key:v.Keys(value)){if(++count>16){rows.emplace_back("...");break;}rows.push_back(DiagnosticValue(access,key,0)+"="+DiagnosticValue(access,v.Get(value,key),depth-1));}
+        std::sort(rows.begin(),rows.end());std::string result="{";for(const auto& row:rows){if(result.size()>1)result+=", ";result+=row;}return result+"}";
+    }
+    return type;
+}
 
-    const std::string out_path = std::string(kOutDir) + "\\lua_probe.txt";
-    trial_kibo::FileOutput out(g_files, out_path, std::ios::trunc | std::ios::binary);
-    if (!out) return {Tr("trial.text-155", "Cannot write lua_probe.txt")};
-    out << "=== C# PetStore Box 15 & Real Pet Sample ===\n";
-    std::string err;
-    if (auto* store = PetStore(runtime, err); PlausibleObject(store)) {
-        Object* owned = nullptr;
-        Object* boxes = nullptr;
-        ReadObject(runtime, store, "ownPetDic", owned);
-        ReadObject(runtime, store, "petBoxDict", boxes);
-        out << "ownPetDic.count=" << DictionaryCount(runtime, owned) << "\n";
-        Object* box_map = DictionaryValue(runtime, boxes);
-        if (PlausibleObject(box_map)) {
-            Object* box15 = nullptr;
-            if (DictionaryFindObject(runtime, box_map, 15, box15)) {
-                Object* slots = DictionaryValue(runtime, box15);
-                out << "box[15] slots.count=" << DictionaryCount(runtime, slots) << "\n";
-                for (uint32_t s = 18; s < 25; ++s) {
-                    uint64_t g = 0;
-                    if (SlotGuid(runtime, slots, s, g)) {
-                        out << "  slot[" << s << "] guid=" << g;
-                        if (Object* p = FindOwnedPetObject(runtime, g); PlausibleObject(p)) {
-                            int32_t cfg = 0, lv = 0;
-                            uint32_t box_id = 0, type = 0, grade = 0, base_lv = 0, feat = 0;
-                            ReadI32(runtime, p, "configId", cfg);
-                            ReadI32(runtime, p, "lv", lv);
-                            ReadU32(runtime, p, "boxId", box_id);
-                            ReadU32(runtime, p, "type", type);
-                            ReadU32(runtime, p, "grade", grade);
-                            ReadU32(runtime, p, "baseLv", base_lv);
-                            ReadU32(runtime, p, "feature", feat);
-                            Object* ad = nullptr;
-                            ReadObject(runtime, p, "attrDict", ad);
-                            out << " cfg=" << cfg << " lv=" << lv << " baseLv=" << base_lv << " boxId=" << box_id
-                                << " type=" << type << " grade=" << grade << " feat=" << feat
-                                << " attrs=" << DictionaryCount(runtime, ad);
-                        }
-                        out << "\n";
-                    }
-                }
-            }
+std::vector<std::string> ProbePetData(Context& runtime) {
+    const auto path=OutDir()+"\\pet_diagnostics.txt";trial_kibo::FileOutput out(g_files,path,std::ios::trunc);
+    if(!out)return {Tr("status.probe-write-failed", "Cannot write pet_diagnostics.txt")};
+    std::vector<Owned> owned;std::string error;
+    if(!LoadOwned(runtime,owned,error))throw std::runtime_error(error);
+    native_trial::Access access(runtime);auto& values=access.values;auto* store=native_trial::PetStore(access);auto* list=native_trial::PetList(access,store);
+    out<<"owned-count="<<owned.size()<<" local-count="<<native_trial::local_guids.size()<<"\n";
+    std::vector<std::uint64_t> targets;if(!owned.empty())targets.push_back(owned.front().guid);if(!native_trial::local_guids.empty())targets.push_back(native_trial::local_guids.back());
+    for(const auto guid:targets){
+        out<<"guid="<<guid<<" local="<<(native_trial::Local(guid)?"y":"n")<<"\n";
+        if(auto* pet=native_trial::GetNumeric(values,list,guid)){
+            out<<"skills="<<DiagnosticValue(access,values.Get(pet,"skills"))<<"\n";
+            out<<"skillSlotInfo="<<DiagnosticValue(access,values.Get(pet,"skillSlotInfo"))<<"\n";
         }
-    } else {
-        out << "PetStore err: " << err << "\n";
+        try {
+            if(auto* pet=native_trial::First(values.CallMethod(store,"getCsPetData",{values.Box<std::uint64_t>(guid)}))) {
+                out<<"native";
+                for(const auto name:{"configId","lv","baseLv","boxId","type","grade","feature"})
+                    out<<" "<<name<<"="<<DiagnosticValue(access,native_trial::Get(access,pet,name));
+                out<<" attrs="<<access.runtime.Keys(native_trial::Get(access,pet,"attrDict")).size()<<"\n";
+            }
+        } catch(const std::exception& failure){out<<"native -> ERR: "<<failure.what()<<"\n";}
+        for(const auto name:{"getPetSkills","getNewSkillSlotInfo","getPetPropertyInherentSkills","getPetPropertyMap","getPetProperty","getCsPetData"}){
+            if(!values.Get(store,name))continue;
+            try{const auto results=values.CallMethod(store,name,{values.Box<std::uint64_t>(guid)});out<<name<<" -> ";for(auto* result:results)out<<DiagnosticValue(access,result)<<" | ";out<<"\n";}
+            catch(const std::exception& failure){out<<name<<" -> ERR: "<<failure.what()<<"\n";}
+        }
     }
-    out << "\n=== LuaManager.DoString Probe ===\n" << std::flush;
-    out.close();
-
-    auto* lua_mgr = runtime.FindClassAnyImage("Lens.Framework.Managers", "LuaManager");
-    const auto* do_string = lua_mgr != nullptr ? runtime.FindMethodBySignature(lua_mgr, "DoString", {"System.String"}) : nullptr;
-    if (do_string == nullptr) {
-        trial_kibo::FileOutput app(g_files, out_path, std::ios::app | std::ios::binary);
-        if (app) app << "LuaManager.DoString(string) not found\n" << std::flush;
-        return {Tr("trial.text-156", "LuaManager.DoString not found")};
-    }
-
-    static const char* kLuaBody = R"LUA(
-if not f then return end
-local function log(s) f:write(tostring(s) .. "\n"); f:flush() end
-local function dump_tbl(t, depth)
-    if type(t) ~= "table" then return tostring(t) end
-    if depth <= 0 then return "{...}" end
-    local parts = {}
-    local n = 0
-    for k, v in pairs(t) do
-        n = n + 1
-        if n > 16 then table.insert(parts, "..."); break end
-        table.insert(parts, tostring(k) .. "=" .. dump_tbl(v, depth - 1))
-    end
-    table.sort(parts)
-    return "{" .. table.concat(parts, ", ") .. "}"
-end
-local ok, err = pcall(function()
-    local realGuid = L_PetStore.data.petBoxList[16][21]
-    local trialGuid = L_PetStore.data.petBoxList[20][1]
-    log("realGuid=" .. tostring(realGuid) .. " trialGuid=" .. tostring(trialGuid))
-    for _, pair in ipairs({{"REAL", realGuid}, {"TRIAL", trialGuid}}) do
-        local tag, g = pair[1], pair[2]
-        if g and g ~= 0 then
-            local p = L_PetStore.data.petList[g]
-            log("=== " .. tag .. " (" .. tostring(g) .. ") ===")
-            if p then
-                log("  p.skills=" .. dump_tbl(p.skills, 2))
-                log("  p.skillSlotInfo=" .. dump_tbl(p.skillSlotInfo, 2))
-            end
-            for _, fn in ipairs({"getPetSkills", "getNewSkillSlotInfo", "getPetPropertyInherentSkills", "getPetPropertyMap", "getPetProperty", "getCsPetData"}) do
-                if L_PetStore[fn] then
-                    local ok2, r1, r2 = pcall(function() return L_PetStore[fn](L_PetStore, g) end)
-                    log("  " .. fn .. " -> " .. (ok2 and (dump_tbl(r1, 2) .. (r2 ~= nil and (" | " .. dump_tbl(r2, 2)) or "")) or ("ERR:" .. tostring(r1))))
-                end
-            end
-        end
-    end
-end)
-if not ok then log("LUA ERR: " .. tostring(err)) end
-f:close()
-)LUA";
-
-    const std::string full_probe = LuaLogPreamble(out_path) + kLuaBody;
-    Object* script_str = runtime.Functions().il2cpp_string_new(full_probe.c_str());
-    // Non-generic reference parameter in il2cpp_runtime_invoke takes Il2CppObject* directly (not &script_str).
-    void* args[]{script_str};
-    Object* exc = nullptr;
-    const bool invoked = InvokeDone(runtime, do_string, nullptr, args, &exc);
-    CollectLuaLogs(runtime);
-    if (!invoked) {
-        trial_kibo::FileOutput app(g_files, out_path, std::ios::app | std::ios::binary);
-        if (app) app << "DoString failed: " << (exc != nullptr ? ManagedText(runtime, exc) : "unknown") << "\n";
-        return {Tr("trial.text-157", "LuaManager.DoString failed. See out\\lua_probe.txt")};
-    }
-    return {Tr("trial.text-158", "Lua and owned kibo diagnostics saved to out\\lua_probe.txt")};
+    return {Tr("status.probe-saved", "Kibo diagnostics saved to out\\pet_diagnostics.txt")};
 }
 
 bool ClearTrialPets(Context& runtime, Plugin& plugin, bool uninstall_guard) {
+    {native_trial::Access access(runtime);native_trial::RestoreDetached(access);}
     if (plugin.local_mount_owned) {
         auto* play = runtime.FindClassAnyImage("Azur.Gameplay.Core.Play", "AzurPlay");
         auto* plays = StaticObject(runtime, play, "m_AzurPlaysDict");
@@ -6003,55 +3807,55 @@ bool ClearTrialPets(Context& runtime, Plugin& plugin, bool uninstall_guard) {
     bool restored = false;
     RestoreOriginalFormation(runtime, &restored);
     if (!restored) return false;
-    if (!RemoveFromLuaPetStore(runtime, plugin.spawned_guids, uninstall_guard)) return false;
-    std::string error;
-    if (!plugin.spawned_guids.empty()) {
-        auto* store = PetStore(runtime, error);
-        Object* dictionary{};
-        trial_kibo::FileOutput log(g_files, OutDir() + "\\clear_status.txt", std::ios::app);
-        if (!PlausibleObject(store) || !ReadObject(runtime, store, "petDic", dictionary) || !PlausibleObject(dictionary)) {
-            log << "FAIL native-pet-store-unavailable\n";
-            return false;
-        }
-        for (const auto guid : plugin.spawned_guids)
-            if (!DictionaryRemoveU64(runtime, dictionary, guid)) {
-                log << "FAIL native-remove guid=" << guid << '\n';
-                return false;
-            }
-    }
+    if (!RemoveFromPetStore(runtime, plugin.spawned_guids, uninstall_guard)) return false;
+    {native_trial::Access access(runtime);native_trial::RemoveNativePets(access);}
     plugin.spawned_guids.clear();
+    native_trial::local_guids.clear();
+    if(uninstall_guard){native_trial::Access access(runtime);native_trial::RestoreGuard(access);}
     plugin.auto_mount_appearance = false;
     plugin.mount_void_rescue = false;
     if (uninstall_guard) plugin.game_state_touched = false;
     return true;
 }
 
-CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+void LogRuntimeFailure(const Plugin& plugin, const char* message) noexcept {
     try {
-        if (!api || api->struct_size < sizeof(*api) || api->api_version != 1)
+        const auto detail = std::string("TrialKibo: ") + message;
+        if (plugin.core && plugin.core->log)
+            plugin.core->log(plugin.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+    } catch (...) {}
+}
+CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    try {
+        if (!RuntimeAvailable(api))
             return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
-        Context runtime(*api);
+        Context runtime(*api, g_layout);
         return ClearTrialPets(runtime, *static_cast<Plugin*>(raw), true) ? Ok() : Fail(CABBIRD_STATUS_V1_FAILED);
+    } catch (const std::exception& error) {
+        const auto& plugin = *static_cast<Plugin*>(raw);
+        LogRuntimeFailure(plugin, error.what());
+        return Fail(CABBIRD_STATUS_V1_FAILED);
     } catch (...) { return Fail(CABBIRD_STATUS_V1_FAILED); }
 }
 
 CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     try {
         auto& plugin = *static_cast<Plugin*>(raw);
+        if (!plugin.hotkeys.ReleaseHolds()) return Fail(CABBIRD_STATUS_V1_FAILED);
         plugin.pending = {};
         plugin.auto_mount_appearance = false;
         plugin.mount_void_rescue = false;
-        if (!plugin.game_state_touched && plugin.spawned_guids.empty() && !plugin.local_mount_owned) return Ok();
-        return plugin.il2cpp->with_runtime(plugin.il2cpp->user, CleanupRuntime, &plugin);
+        if (!plugin.game_state_touched && plugin.spawned_guids.empty() && !plugin.local_mount_owned && !native_trial::HasGuard()) return Ok();
+        return plugin.il2cpp->with_runtime_v2(plugin.il2cpp->user, CleanupRuntime, &plugin);
     } catch (...) { return Fail(CABBIRD_STATUS_V1_FAILED); }
 }
 
-CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     struct ExportAfter { ~ExportAfter() { g_files.ScheduleFlush(); } } export_after;
     try {
         auto& plugin = *static_cast<Plugin*>(raw);
-        if (api == nullptr || api->struct_size < sizeof(*api) || api->api_version != 1) return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
-        Context runtime(*api);
+        if (!RuntimeAvailable(api)) return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
+        Context runtime(*api, g_layout);
         Job job;
         {
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
@@ -6065,11 +3869,8 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
             plugin.catalog_loaded = 0;
         } else if (job.kind == 2) {
-            SetLines(plugin, SpawnViaLua(runtime, job, plugin.spawned_guids));
+            SetLines(plugin, SpawnNative(runtime, job, plugin.spawned_guids));
         } else if (job.kind == 3) {
-            if (plugin.spawned_guids.empty()) {
-                if (const uint64_t logged = ReadLoggedGuid(); logged != 0) plugin.spawned_guids.push_back(logged);
-            }
             const size_t n = plugin.spawned_guids.size();
             if (!ClearTrialPets(runtime, plugin, false)) {
                 SetLines(plugin, {Tr("status.clear-failed", "Trial kibo cleanup failed. See out\\clear_status.txt and out\\restore_status.txt")});
@@ -6077,7 +3878,7 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
             }
             SetLines(plugin, {LocalizedStatus("status.formation-cleared", "Cleared {0} trial kibo and restored the original kibo", {std::to_string(n)})});
         } else if (job.kind == 4) {
-            SetLines(plugin, ProbeLuaAndPet(runtime));
+            SetLines(plugin, ProbePetData(runtime));
         } else if (job.kind == 5) {
             const uint64_t target_guid = plugin.spawned_guids.empty() ? 0 : plugin.spawned_guids.back();
             SetLines(plugin, EquipTrialPetToCurrentHero(runtime, job, target_guid));
@@ -6182,6 +3983,10 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
             SetLines(plugin, RestoreOriginalFormation(runtime));
         }
         return Ok();
+    } catch (const std::exception& error) {
+        const auto& plugin = *static_cast<Plugin*>(raw);
+        LogRuntimeFailure(plugin, error.what());
+        return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
     } catch (...) {
         return Fail(CABBIRD_STATUS_V1_FAILED);
     }
@@ -6189,37 +3994,42 @@ CabbirdStatusV1 CABBIRD_CALL OnRuntime(void* raw, const CabbirdIl2CppApiV1* api)
 
 void Queue(Plugin& plugin, int kind, bool from_picker, uint32_t equip_slot);
 
+CabbirdStatusV1 BindHotkeys(Plugin& plugin, const CabbirdHostApiV1* host) {
+    using Hotkeys = cabbird::plugins::FeatureHotkeys;
+    const auto action = [&plugin](int kind) {
+        return [&plugin, kind] {
+            std::lock_guard<std::recursive_mutex> lock(plugin.gate);
+            if (plugin.ui_state.enable_hotkeys != 0 && !plugin.busy && plugin.pending.kind == 0)
+                Queue(plugin, kind, true, 0);
+        };
+    };
+    return plugin.hotkeys.Bind(host, g_text, {
+        {"mount", "hotkeys.mount", "Mount / Dismount", {}, {}, action(6), {VK_F6}},
+        {"energy", "hotkeys.energy", "Fill energy (Q)", {}, {}, action(10), {VK_F7}},
+        {"break", "hotkeys.break", "Activate break skill (Boss)", {}, {}, action(12), {VK_F8}}});
+}
+
 void CABBIRD_CALL Update(void* raw, double dt) noexcept {
     try {
         auto& plugin = *static_cast<Plugin*>(raw);
+        CabbirdWindowStateV1 window_state{sizeof(window_state)};
+        if (plugin.window.id == 0 || !Succeeded(plugin.windows->state(plugin.windows->user, plugin.window, &window_state)) ||
+            window_state.open == 0) plugin.hotkeys.CancelCapture();
+        static_cast<void>(plugin.hotkeys.Update());
+        if(native_trial::guard.hook.handle.id&&!native_trial::local_guids.empty()) {
+            const auto status=native_trial::guard.hooks->refresh(native_trial::guard.hooks->user,native_trial::guard.hook.handle);
+            if(!Succeeded(status)&&!native_trial::guard.coverage_reported) {
+                native_trial::guard.coverage_reported=true;
+                LogRuntimeFailure(plugin,"The native trial request guard lost dispatch coverage");
+            }
+        }
         Job job;
         {
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
             if (plugin.busy) return;
             if (plugin.pending.kind == 0) {
                 const double step = (dt > 0.0 && dt < 1.0) ? dt : 0.016;
-                // Optional foreground-only hotkeys: F6=Mount/Dismount, F7=Fill Q SP, F8=Trigger Boss Break
-                if (plugin.ui_state.enable_hotkeys != 0) {
-                    DWORD fg_pid = 0;
-                    if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fg_pid);
-                    if (fg_pid == GetCurrentProcessId()) {
-                        static constexpr int kVks[3] = {VK_F6, VK_F7, VK_F8};
-                        static constexpr int kKinds[3] = {6, 10, 12};
-                        for (int i = 0; i < 3; ++i) {
-                            const bool down = (GetAsyncKeyState(kVks[i]) & 0x8000) != 0;
-                            const bool edge = down && !plugin.hk_prev[i];
-                            plugin.hk_prev[i] = down;
-                            if (edge && plugin.pending.kind == 0) {
-                                Queue(plugin, kKinds[i], true, 0);
-                            }
-                        }
-                    } else {
-                        plugin.hk_prev[0] = plugin.hk_prev[1] = plugin.hk_prev[2] = false;
-                    }
-                }
-                if (plugin.pending.kind != 0) {
-                    // Hotkey queued a job; proceed to execute below.
-                } else if (plugin.mount_void_rescue && plugin.mount_rescue_valid) {
+                if (plugin.mount_void_rescue && plugin.mount_rescue_valid) {
                     plugin.mount_void_timer += step;
                     if (plugin.mount_void_timer >= 0.02) {
                         plugin.mount_void_timer = 0.0;
@@ -6247,8 +4057,8 @@ void CABBIRD_CALL Update(void* raw, double dt) noexcept {
             job = plugin.pending;
             plugin.busy = true;
         }
-        const auto status = plugin.il2cpp->with_runtime(plugin.il2cpp->user, OnRuntime, &plugin);
-        if (!Succeeded(status)) SetLines(plugin, {Tr("trial.text-163", "IL2CPP call did not enter the game thread")});
+        const auto status = plugin.il2cpp->with_runtime_v2(plugin.il2cpp->user, OnRuntime, &plugin);
+        if (!Succeeded(status)) SetLines(plugin, {Tr("status.operation-unavailable", "The requested operation is unavailable. See the log")});
         std::lock_guard<std::recursive_mutex> lock(plugin.gate);
         plugin.busy = false;
     } catch (...) {
@@ -6569,391 +4379,382 @@ std::string CatalogLabel(const std::vector<CatalogEntry>& catalog, int32_t id, c
 void DrawPicker(Plugin& plugin) {
     const auto* ui = plugin.ui;
     auto& form = plugin.ui_state;
-    const bool numbers = Has(ui, offsetof(CabbirdUiServiceV1, input_uint32), sizeof(ui->input_uint32)) && ui->input_uint32 != nullptr;
-    const bool text = Has(ui, offsetof(CabbirdUiServiceV1, input_text), sizeof(ui->input_text)) && ui->input_text != nullptr;
-    const bool child = Has(ui, offsetof(CabbirdUiServiceV1, begin_child), sizeof(ui->begin_child)) && ui->begin_child != nullptr &&
-                       Has(ui, offsetof(CabbirdUiServiceV1, end_child), sizeof(ui->end_child)) && ui->end_child != nullptr;
-
+    const bool numbers = ui->input_uint32 != nullptr;
+    const bool text = ui->input_text != nullptr;
+    const bool child = ui->begin_child && ui->end_child;
     if (form.special_mode < -1 || form.special_mode > 5) form.special_mode = 0;
-    const auto species_name = form.species_id > 0 ? CatalogLabel(plugin.pet_catalog, form.species_id, Tr("trial.text-164", "Not selected")) : std::string(Tr("trial.text-164", "Not selected"));
-    const auto feature_name = form.feature_id > 0 ? CatalogLabel(plugin.feature_catalog, form.feature_id, Tr("trial.text-165", "Default")) : std::string(Tr("trial.text-165", "Default"));
-    const auto special_name = std::string(SpecialName(static_cast<uint32_t>(form.special_mode)));
-    const auto dim_summary = std::to_string(form.dim_lv[0]) + "/" + std::to_string(form.dim_lv[1]) + "/" +
-                             std::to_string(form.dim_lv[2]) + "/" + std::to_string(form.dim_lv[3]) + "/" +
-                             std::to_string(form.dim_lv[4]) + "/" + std::to_string(form.dim_lv[5]);
-    ui->text(ui->user, StringView(LocalizedStatus("settings.selection", "{0} | {1} | {2} | Favor Lv{3} | Star soul {4} | Attributes {5} | Genes {6}", {species_name, feature_name, special_name, std::to_string(form.favor_lv),
-        std::to_string(form.star_soul_stage) + "-" + std::to_string(form.star_soul_node), dim_summary, std::to_string(form.selected_genes.size())})));
-
+    if (form.wear_skin_id && std::none_of(plugin.skin_catalog.begin(), plugin.skin_catalog.end(), [&](const SkinEntry& skin) {
+        return skin.kibo_id == form.species_id && static_cast<uint32_t>(skin.id) == form.wear_skin_id;
+    })) form.wear_skin_id = 0;
+    const auto species_name = form.species_id > 0 ? CatalogLabel(plugin.pet_catalog, form.species_id, Tr("trial.text-164", "Not selected")) : Tr("trial.text-164", "Not selected");
+    ui->text(ui->user, StringView(species_name));
     if (plugin.pet_catalog.empty())
-        ui->text(ui->user, StringView(Tr("trial.text-173", "No entries. Export the tables, then refresh the list")));
-
-    ui->text(ui->user, StringView(Tr("trial.text-174", "Presets")));
-    for (size_t slot = 0; slot < plugin.presets.size(); ++slot) {
+        ui->text(ui->user, StringView(Tr("trial.text-173", "The list is empty; export and refresh the tables in Presets")));
+    if (!ui->begin_tab_bar(ui->user, StringView("trial-kibo.picker"), 0)) return;
+    {
+    struct EndBar { const CabbirdUiServiceV1* ui; ~EndBar() { ui->end_tab_bar(ui->user); } } bar{ui};
+    const auto tab = [&](const char* key, const char* label, auto&& body) {
+        if (!ui->begin_tab_item(ui->user, StringView(Tr(key, label)), nullptr, 0, 1)) return;
+        struct EndItem { const CabbirdUiServiceV1* ui; ~EndItem() { ui->end_tab_item(ui->user); } } item{ui};
+        body();
+    };
+    tab("picker.species", "Kibo", [&] {
+        if (text) ui->input_text(ui->user, StringView(Tr("trial.text-197", "Search kibo")), form.species_filter, sizeof(form.species_filter), 0);
+        if (PickButton(ui, Tr("trial.text-198", "All##mflt"), 0.0f, form.species_mount_filter == 0)) form.species_mount_filter = 0;
         SameLine(ui);
-        const std::array<std::string, 1> number{std::to_string(slot + 1)};
-        const std::array<std::string_view, 1> args{number[0]};
-        const auto load = g_text.Format("preset.load", "Load {0}", args) + "##prl" + number[0];
-        if (ui->button(ui->user, StringView(load), 48.0f, 0.0f)) {
-            CabbirdGenerationHandleV1 task{};
-            if (g_files.Schedule(LoadPreset, &plugin, task)) {
-                plugin.preset_load = task;
-                plugin.preset_load_slot = slot;
+        if (PickButton(ui, Tr("trial.text-199", "Flying##mflt"), 0.0f, form.species_mount_filter == 2)) form.species_mount_filter = 2;
+        SameLine(ui);
+        if (PickButton(ui, Tr("trial.text-200", "Rideable##mflt"), 0.0f, form.species_mount_filter == 1)) form.species_mount_filter = 1;
+        // Cottage-style main element filter
+        {
+            static const int32_t kElems[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+            const std::string kElemLabels[10] = {Tr("trial.text-202", "All elements"), Tr("trial.text-029", "Fire"), Tr("trial.text-030", "Wind"), Tr("trial.text-031", "Earth"), Tr("trial.text-032", "Wood"), Tr("trial.text-033", "Ice"), Tr("trial.text-034", "Water"), Tr("trial.text-035", "Thunder"), Tr("trial.text-036", "Light"), Tr("trial.text-037", "Dark")};
+            for (int i = 0; i < 10; ++i) {
+                if (i != 0 && i != 5) SameLine(ui);
+                if (PickButton(ui, std::string(kElemLabels[i]) + "##eflt" + std::to_string(i), 0.0f,
+                               form.species_elem_filter == kElems[i]))
+                    form.species_elem_filter = kElems[i];
             }
         }
-        SameLine(ui);
-        const auto save = g_text.Format("preset.save", "Save {0}", args) + "##prs" + number[0];
-        if (ui->button(ui->user, StringView(save), 48.0f, 0.0f)) {
-            if (plugin.preset_load_slot == slot) plugin.preset_load = {};
-            UiState preset = form;
-            SyncManualFields(preset);
-            plugin.presets[slot] = EncodeState(preset);
-            plugin.presets_dirty = true;
-            g_files.Replace(PresetPath(slot), EncodeLegacyPreset(preset));
-            g_files.ScheduleFlush();
-        }
-    }
-    if (text) {
-        ui->input_text(ui->user, StringView(Tr("trial.text-181", "Custom name (blank for default)")), form.custom_name, sizeof(form.custom_name), 0);
-    }
-    // Skin picker (shown when selected species has skins in pet_skins.txt)
-    if (form.species_id > 0 && !plugin.skin_catalog.empty()) {
-        std::vector<const SkinEntry*> matching;
-        bool current_valid = (form.wear_skin_id == 0);
-        for (const auto& sk : plugin.skin_catalog) {
-            if (sk.kibo_id == form.species_id) {
-                matching.push_back(&sk);
-                if (static_cast<uint32_t>(sk.id) == form.wear_skin_id) current_valid = true;
+        // Cottage-style battle role filter
+        {
+            static const int32_t kRoles[5] = {0, 2001, 2002, 2003, 2004};
+            const std::string kRoleLabels[5] = {Tr("trial.text-203", "All roles"), Tr("trial.text-038", "Damage"), Tr("trial.text-039", "Break"), Tr("trial.text-040", "Support"), Tr("trial.text-041", "Healing")};
+            for (int i = 0; i < 5; ++i) {
+                if (i != 0) SameLine(ui);
+                if (PickButton(ui, std::string(kRoleLabels[i]) + "##rrole" + std::to_string(i), 0.0f,
+                               form.species_role_filter == kRoles[i]))
+                    form.species_role_filter = kRoles[i];
             }
         }
-        if (!current_valid) form.wear_skin_id = 0;
-        if (!matching.empty()) {
-            ui->text(ui->user, StringView(Tr("trial.text-182", "Kibo skin")));
-            SameLine(ui);
-            if (PickButton(ui, Tr("trial.text-183", "Default##skin0"), 60.0f, form.wear_skin_id == 0)) form.wear_skin_id = 0;
-            for (const auto* sk : matching) {
-                SameLine(ui);
-                if (PickButton(ui, sk->name + "##sk" + std::to_string(sk->id), 108.0f,
-                               form.wear_skin_id == static_cast<uint32_t>(sk->id))) {
-                    form.wear_skin_id = static_cast<uint32_t>(sk->id);
+        if (child) {
+            ui->begin_child(ui->user, StringView("trial-kibo.pet-list"), 0.0f, 260.0f, 0);
+            int shown = 0;
+            for (const auto& entry : plugin.pet_catalog) {
+                if (form.species_mount_filter == 2 && entry.mount_tag != 2) continue;
+                if (form.species_mount_filter == 1 && entry.mount_tag != 1) continue;
+                if (form.species_elem_filter != 0 && entry.elem != form.species_elem_filter) continue;
+                if (form.species_role_filter != 0 && entry.battle_tag != form.species_role_filter) continue;
+                if (!FilterHit(entry, form.species_filter)) continue;
+                ++shown;
+                auto label = entry.name;
+                const auto en = ElemName(entry.elem);
+                const auto rn = RoleName(entry.battle_tag);
+                if (en[0] != '\0' || rn[0] != '\0') {
+                    label += " [";
+                    if (en[0] != '\0') label += en;
+                    if (en[0] != '\0' && rn[0] != '\0') label += "/";
+                    if (rn[0] != '\0') label += rn;
+                    label += "]";
+                }
+                if (entry.mount_tag == 2) label += Tr("trial.text-204", " [Flying]");
+                else if (entry.mount_tag == 1) label += Tr("trial.text-205", " [Rideable]");
+                label += " (" + std::to_string(entry.id) + ")";
+                if (PickButton(ui, label, -1.0f, entry.id == form.species_id)) {
+                    form.species_id = entry.id;
+                    CopyText(form.species, sizeof(form.species), entry.name);
                 }
             }
+            if (shown == 0) ui->text(ui->user, StringView(Tr("trial.text-206", "No matching kibo")));
+            ui->end_child(ui->user);
         }
-    }
-
-    if (numbers) {
-        ui->input_uint32(ui->user, StringView(Tr("trial.text-184", "Level (1-90)")), &form.level, 1, 10);
-        if (form.level < 1) form.level = 1;
-        if (form.level > 90) form.level = 90;
-        ui->input_uint32(ui->user, StringView(Tr("trial.text-185", "Favor level (1-10)")), &form.favor_lv, 1, 1);
-        if (form.favor_lv < 1) form.favor_lv = 1;
-        if (form.favor_lv > 10) form.favor_lv = 10;
-        if (ui->button(ui->user, StringView(Tr("settings.favor-one", "Lv1##favor")), 52.0f, 0.0f) != 0) form.favor_lv = 1;
-        SameLine(ui);
-        if (ui->button(ui->user, StringView(Tr("settings.favor-five", "Lv5##favor")), 52.0f, 0.0f) != 0) form.favor_lv = 5;
-        SameLine(ui);
-        if (ui->button(ui->user, StringView(Tr("trial.text-186", "Max favor (10)##favor")), 88.0f, 0.0f) != 0) form.favor_lv = 10;
-        SameLine(ui);
-        ui->text(ui->user, StringView(LocalizedStatus("settings.favor-value", "Favor value {0}", {std::to_string(FavorValForLevel(form.favor_lv))})));
-        ui->input_uint32(ui->user, StringView(Tr("trial.text-188", "Star soul stage (1-5 evolution, 6 max)")), &form.star_soul_stage, 1, 1);
-        if (form.star_soul_stage < 1) form.star_soul_stage = 1;
-        if (form.star_soul_stage > 6) form.star_soul_stage = 6;
-        const uint32_t max_ss_node = StarSoulMaxNode(form.star_soul_stage);
-        ui->input_uint32(ui->user, StringView(LocalizedStatus("settings.soul-node", "Star soul node (1-{0})", {std::to_string(max_ss_node)})), &form.star_soul_node, 1, 1);
-        if (form.star_soul_node < 1) form.star_soul_node = 1;
-        if (form.star_soul_node > max_ss_node) form.star_soul_node = max_ss_node;
-        if (ui->button(ui->user, StringView(Tr("trial.text-190", "Initial (1-1)##ss")), 82.0f, 0.0f) != 0) {
-            form.star_soul_stage = 1;
-            form.star_soul_node = 1;
-        }
-        SameLine(ui);
-        if (ui->button(ui->user, StringView(Tr("trial.text-191", "Evolution 1 (1-2)##ss")), 86.0f, 0.0f) != 0) {
-            form.star_soul_stage = 1;
-            form.star_soul_node = 2;
-        }
-        SameLine(ui);
-        if (ui->button(ui->user, StringView(Tr("trial.text-192", "Max star soul (6-1)##ss")), 96.0f, 0.0f) != 0) {
-            form.star_soul_stage = 6;
-            form.star_soul_node = 1;
-        }
-        SameLine(ui);
-        ui->text(ui->user, StringView(LocalizedStatus("settings.skill-bonus", "Skill+{0}", {std::to_string(StarSoulSkillBonus(form.star_soul_stage, form.star_soul_node))})));
-        ui->input_uint32(ui->user, StringView(Tr("trial.text-194", "Box (0=last, 1-20)")), &form.target_box, 1, 1);
-        if (form.target_box > 20) form.target_box = 20;
-        ui->input_uint32(ui->user, StringView(Tr("trial.text-195", "Slot (0=free, 1-30)")), &form.target_slot, 1, 1);
-        if (form.target_slot > 30) form.target_slot = 30;
-    }
-    ui->separator(ui->user);
-
-    ui->text(ui->user, StringView(Tr("trial.text-196", "Kibo")));
-    if (text) ui->input_text(ui->user, StringView(Tr("trial.text-197", "Search kibo")), form.species_filter, sizeof(form.species_filter), 0);
-    if (PickButton(ui, Tr("trial.text-198", "All##mflt"), 48.0f, form.species_mount_filter == 0)) form.species_mount_filter = 0;
-    SameLine(ui);
-    if (PickButton(ui, Tr("trial.text-199", "Flying##mflt"), 48.0f, form.species_mount_filter == 2)) form.species_mount_filter = 2;
-    SameLine(ui);
-    if (PickButton(ui, Tr("trial.text-200", "Rideable##mflt"), 48.0f, form.species_mount_filter == 1)) form.species_mount_filter = 1;
-    SameLine(ui);
-    ui->text(ui->user, StringView(Tr("trial.text-201", "Current: ") + species_name));
-    // Cottage-style main element filter
-    {
-        static const int32_t kElems[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-        const std::string kElemLabels[10] = {Tr("trial.text-202", "All elements"), Tr("trial.text-029", "Fire"), Tr("trial.text-030", "Wind"), Tr("trial.text-031", "Earth"), Tr("trial.text-032", "Wood"), Tr("trial.text-033", "Ice"), Tr("trial.text-034", "Water"), Tr("trial.text-035", "Thunder"), Tr("trial.text-036", "Light"), Tr("trial.text-037", "Dark")};
-        for (int i = 0; i < 10; ++i) {
-            if (i != 0 && i != 5) SameLine(ui);
-            if (PickButton(ui, std::string(kElemLabels[i]) + "##eflt" + std::to_string(i), i == 0 ? 58.0f : 42.0f,
-                           form.species_elem_filter == kElems[i]))
-                form.species_elem_filter = kElems[i];
-        }
-    }
-    // Cottage-style battle role filter
-    {
-        static const int32_t kRoles[5] = {0, 2001, 2002, 2003, 2004};
-        const std::string kRoleLabels[5] = {Tr("trial.text-203", "All roles"), Tr("trial.text-038", "Damage"), Tr("trial.text-039", "Break"), Tr("trial.text-040", "Support"), Tr("trial.text-041", "Healing")};
-        for (int i = 0; i < 5; ++i) {
-            if (i != 0) SameLine(ui);
-            if (PickButton(ui, std::string(kRoleLabels[i]) + "##rrole" + std::to_string(i), i == 0 ? 58.0f : 48.0f,
-                           form.species_role_filter == kRoles[i]))
-                form.species_role_filter = kRoles[i];
-        }
-    }
-    if (child) {
-        ui->begin_child(ui->user, StringView("trial-kibo.pet-list"), 0.0f, 150.0f, 0);
-        int shown = 0;
-        for (const auto& entry : plugin.pet_catalog) {
-            if (form.species_mount_filter == 2 && entry.mount_tag != 2) continue;
-            if (form.species_mount_filter == 1 && entry.mount_tag != 1) continue;
-            if (form.species_elem_filter != 0 && entry.elem != form.species_elem_filter) continue;
-            if (form.species_role_filter != 0 && entry.battle_tag != form.species_role_filter) continue;
-            if (!FilterHit(entry, form.species_filter)) continue;
-            ++shown;
-            auto label = entry.name;
-            const auto en = ElemName(entry.elem);
-            const auto rn = RoleName(entry.battle_tag);
-            if (en[0] != '\0' || rn[0] != '\0') {
-                label += " [";
-                if (en[0] != '\0') label += en;
-                if (en[0] != '\0' && rn[0] != '\0') label += "/";
-                if (rn[0] != '\0') label += rn;
-                label += "]";
-            }
-            if (entry.mount_tag == 2) label += Tr("trial.text-204", " [Flying]");
-            else if (entry.mount_tag == 1) label += Tr("trial.text-205", " [Rideable]");
-            label += "（" + std::to_string(entry.id) + "）";
-            if (PickButton(ui, label, -1.0f, entry.id == form.species_id)) {
-                form.species_id = entry.id;
-                CopyText(form.species, sizeof(form.species), entry.name);
-            }
-        }
-        if (shown == 0) ui->text(ui->user, StringView(Tr("trial.text-206", "No matching kibo")));
-        ui->end_child(ui->user);
-    }
-    ui->separator(ui->user);
-
-    ui->text(ui->user, StringView(Tr("trial.text-207", "Feature")));
-    {
-        int col = 0;
-        auto feature_button = [&](const std::string& label, int32_t id, bool selected) {
-            if (col != 0) SameLine(ui);
-            if (PickButton(ui, label, 92.0f, selected)) {
-                form.feature_id = id;
-                form.write_feature = id > 0 ? 1 : 0;
-                if (id > 0) {
-                    if (const auto* entry = FindCatalog(plugin.feature_catalog, id))
-                        CopyText(form.feature, sizeof(form.feature), entry->name);
-                } else {
-                    form.feature[0] = '\0';
-                }
-            }
-            col = (col + 1) % 4;
-        };
-        for (const auto& entry : plugin.feature_catalog) feature_button(entry.name, entry.id, entry.id == form.feature_id);
-    }
-    ui->separator(ui->user);
-
-    ui->text(ui->user, StringView(Tr("trial.text-208", "Appearance")));
-    {
-        static const int32_t kRarityOrder[6] = {5, 4, 3, 2, 1, 0};
-        int col = 0;
-        for (int i = 0; i < 6; ++i) {
-            const int32_t mode = kRarityOrder[i];
-            if (col != 0) SameLine(ui);
-            if (PickButton(ui, SpecialName(static_cast<uint32_t>(mode)), 92.0f, form.special_mode == mode))
-                form.special_mode = mode;
-            col = (col + 1) % 3;
-        }
-    }
-    ui->separator(ui->user);
-
-    ui->text(ui->user, StringView(Tr("trial.text-209", "Genes")));
-    if (text) ui->input_text(ui->user, StringView(Tr("trial.text-210", "Search genes")), form.dna_filter, sizeof(form.dna_filter), 0);
-    if (PickButton(ui, Tr("trial.text-211", "All##rflt"), 48.0f, form.dna_rarity_filter == 0)) form.dna_rarity_filter = 0;
-    SameLine(ui);
-    if (PickButton(ui, Tr("trial.text-212", "Rainbow 6##rflt"), 48.0f, form.dna_rarity_filter == 6)) form.dna_rarity_filter = 6;
-    SameLine(ui);
-    if (PickButton(ui, Tr("trial.text-213", "Gold 5##rflt"), 48.0f, form.dna_rarity_filter == 5)) form.dna_rarity_filter = 5;
-    SameLine(ui);
-    if (PickButton(ui, Tr("trial.text-214", "Purple 4##rflt"), 48.0f, form.dna_rarity_filter == 4)) form.dna_rarity_filter = 4;
-    SameLine(ui);
-    if (PickButton(ui, Tr("trial.text-215", "Blue 3##rflt"), 48.0f, form.dna_rarity_filter == 3)) form.dna_rarity_filter = 3;
-    SameLine(ui);
-    if (PickButton(ui, Tr("trial.text-216", "Negative##rflt"), 52.0f, form.dna_rarity_filter == -1)) form.dna_rarity_filter = -1;
-    if (child) {
-        ui->begin_child(ui->user, StringView("trial-kibo.dna-list"), 0.0f, 150.0f, 0);
-        int shown = 0;
-        for (const auto& entry : plugin.dna_catalog) {
-            if (form.dna_rarity_filter > 0 && entry.rarity != form.dna_rarity_filter) continue;
-            if (form.dna_rarity_filter == -1 && entry.rarity > 2) continue;
-            if (!FilterHit(entry, form.dna_filter)) continue;
-            ++shown;
-            bool selected = false;
-            for (const auto& gene : form.selected_genes) selected = selected || gene.id == entry.id;
-            std::string label = DnaRarityTag(entry.rarity);
-            if (!label.empty()) label += " ";
-            label += entry.name + "（" + std::to_string(entry.id) + "）";
-            if (PickButton(ui, label, -1.0f, selected)) {
-                const auto it = std::find_if(form.selected_genes.begin(), form.selected_genes.end(),
-                                             [&](const SelectedGeneState& gene) { return gene.id == entry.id; });
-                if (it != form.selected_genes.end())
-                    form.selected_genes.erase(it);
-                else if (form.selected_genes.size() < 12)
-                    form.selected_genes.push_back(SelectedGeneState{entry.id, 0});
-            }
-        }
-        if (shown == 0) ui->text(ui->user, StringView(Tr("trial.text-217", "No matching genes")));
-        ui->end_child(ui->user);
-    }
-    if (form.selected_genes.empty()) {
-        ui->text(ui->user, StringView(Tr("trial.text-218", "No genes selected")));
-    } else {
-        int remove_index = -1;
-        for (size_t i = 0; i < form.selected_genes.size(); ++i) {
-            auto& gene = form.selected_genes[i];
-            const auto name = CatalogLabel(plugin.dna_catalog, gene.id, std::to_string(gene.id).c_str());
-            const auto tag = "##gene_" + std::to_string(i);
-            ui->text(ui->user, StringView(std::to_string(i + 1) + ". " + name + " (" + std::to_string(gene.id) + ")  Lv" +
-                                          std::to_string(gene.level)));
+    });
+    tab("picker.attributes", "Attributes", [&] {
+        if (numbers) {
+            ui->input_uint32(ui->user, StringView(Tr("trial.text-184", "Level (1-90)")), &form.level, 1, 10);
+            if (form.level < 1) form.level = 1;
+            if (form.level > 90) form.level = 90;
+            ui->input_uint32(ui->user, StringView(Tr("trial.text-185", "Favor level (1-10)")), &form.favor_lv, 1, 1);
+            if (form.favor_lv < 1) form.favor_lv = 1;
+            if (form.favor_lv > 10) form.favor_lv = 10;
+            if (ui->button(ui->user, StringView(Tr("settings.favor-one", "Lv1##favor")), 0.0f, 0.0f) != 0) form.favor_lv = 1;
             SameLine(ui);
-            if (ui->button(ui->user, StringView(Tr("settings.gene-down", "Lv-") + tag), 44.0f, 0.0f) != 0 && gene.level > 0) --gene.level;
+            if (ui->button(ui->user, StringView(Tr("settings.favor-five", "Lv5##favor")), 0.0f, 0.0f) != 0) form.favor_lv = 5;
             SameLine(ui);
-            if (ui->button(ui->user, StringView(Tr("settings.gene-up", "Lv+") + tag), 44.0f, 0.0f) != 0 && gene.level < 10) ++gene.level;
+            if (ui->button(ui->user, StringView(Tr("trial.text-186", "Max favor (10)##favor")), 0.0f, 0.0f) != 0) form.favor_lv = 10;
             SameLine(ui);
-            if (ui->button(ui->user, StringView(Tr("trial.text-219", "Remove") + tag), 52.0f, 0.0f) != 0) remove_index = static_cast<int>(i);
+            ui->text(ui->user, StringView(LocalizedStatus("settings.favor-value", "Favor value {0}", {std::to_string(FavorValForLevel(form.favor_lv))})));
+            ui->input_uint32(ui->user, StringView(Tr("trial.text-188", "Star soul stage (1-5 evolution, 6 max)")), &form.star_soul_stage, 1, 1);
+            if (form.star_soul_stage < 1) form.star_soul_stage = 1;
+            if (form.star_soul_stage > 6) form.star_soul_stage = 6;
+            const uint32_t max_ss_node = StarSoulMaxNode(form.star_soul_stage);
+            ui->input_uint32(ui->user, StringView(LocalizedStatus("settings.soul-node", "Star soul node (1-{0})", {std::to_string(max_ss_node)})), &form.star_soul_node, 1, 1);
+            if (form.star_soul_node < 1) form.star_soul_node = 1;
+            if (form.star_soul_node > max_ss_node) form.star_soul_node = max_ss_node;
+            if (ui->button(ui->user, StringView(Tr("trial.text-190", "Initial (1-1)##ss")), 0.0f, 0.0f) != 0) {
+                form.star_soul_stage = 1;
+                form.star_soul_node = 1;
+            }
+            SameLine(ui);
+            if (ui->button(ui->user, StringView(Tr("trial.text-191", "Evolution 1 (1-2)##ss")), 0.0f, 0.0f) != 0) {
+                form.star_soul_stage = 1;
+                form.star_soul_node = 2;
+            }
+            SameLine(ui);
+            if (ui->button(ui->user, StringView(Tr("trial.text-192", "Max star soul (6-1)##ss")), 0.0f, 0.0f) != 0) {
+                form.star_soul_stage = 6;
+                form.star_soul_node = 1;
+            }
+            SameLine(ui);
+            ui->text(ui->user, StringView(LocalizedStatus("settings.skill-bonus", "Skill+{0}", {std::to_string(StarSoulSkillBonus(form.star_soul_stage, form.star_soul_node))})));
+            ui->input_uint32(ui->user, StringView(Tr("trial.text-194", "Box (0=last, 1-20)")), &form.target_box, 1, 1);
+            if (form.target_box > 20) form.target_box = 20;
+            ui->input_uint32(ui->user, StringView(Tr("trial.text-195", "Slot (0=free, 1-30)")), &form.target_slot, 1, 1);
+            if (form.target_slot > 30) form.target_slot = 30;
         }
-        if (remove_index >= 0) form.selected_genes.erase(form.selected_genes.begin() + remove_index);
-        if (ui->button(ui->user, StringView(Tr("trial.text-220", "Clear genes")), 92.0f, 0.0f) != 0) form.selected_genes.clear();
-    }
-    ui->separator(ui->user);
-    ui->text(ui->user, StringView(Tr("trial.text-221", "Attributes (D=3 C=4 B=5 A=6 S=7 SS=8 SSS=9)")));
-    if (ui->button(ui->user, StringView(Tr("trial.text-222", "All A (6)##dim")), 68.0f, 0.0f) != 0) { for (int i = 0; i < 6; ++i) form.dim_lv[i] = 6; }
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-223", "All S (7)##dim")), 68.0f, 0.0f) != 0) { for (int i = 0; i < 6; ++i) form.dim_lv[i] = 7; }
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-224", "All SS (8)##dim")), 76.0f, 0.0f) != 0) { for (int i = 0; i < 6; ++i) form.dim_lv[i] = 8; }
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-225", "All SSS (9)##dim")), 82.0f, 0.0f) != 0) { for (int i = 0; i < 6; ++i) form.dim_lv[i] = 9; }
-    if (numbers) {
-        const std::string kDimLabels[6] = {
-            Tr("trial.text-226", "HP aptitude (5)##dim0"), Tr("trial.text-227", "Attack aptitude (1)##dim1"), Tr("trial.text-228", "Defense aptitude (3)##dim2"),
-            Tr("trial.text-229", "Break aptitude (230)##dim3"), Tr("trial.text-230", "Critical aptitude (7)##dim4"), Tr("trial.text-231", "Speed aptitude (229)##dim5")
-        };
-        for (int i = 0; i < 6; ++i) {
-            ui->input_uint32(ui->user, StringView(kDimLabels[i]), &form.dim_lv[i], 1, 1);
-            if (form.dim_lv[i] < 1) form.dim_lv[i] = 1;
-            if (form.dim_lv[i] > 10) form.dim_lv[i] = 10;
-        }
-    }
-    ui->separator(ui->user);
-    ui->text(ui->user, StringView(LocalizedStatus("settings.star-material", "Star color material: {0} ({1})", {StarColorName(form.star_color_id), std::to_string(form.star_color_id)})));
-    {
-        int col = 0;
-        auto star_btn = [&](uint32_t id, const std::string& label) {
-            if (col != 0) SameLine(ui);
-            if (PickButton(ui, label + "##sc" + std::to_string(id), 108.0f, form.star_color_id == id))
-                form.star_color_id = id;
-            col = (col + 1) % 3;
-        };
-        star_btn(0, Tr("trial.text-233", "Off (0)"));
-        for (uint32_t id = 1001; id <= 1015; ++id) {
-            star_btn(id, std::to_string(id) + " " + StarColorName(id));
-        }
-    }
-    if (!plugin.talent_catalog.empty()) {
         ui->separator(ui->user);
-        std::string tsum;
-        for (int i = 0; i < 3; ++i) {
-            if (form.talent_ids[i] == 0) continue;
-            if (!tsum.empty()) tsum += " / ";
-            std::string nm = std::to_string(form.talent_ids[i]);
-            for (const auto& te : plugin.talent_catalog) {
-                if (static_cast<uint32_t>(te.id) == form.talent_ids[i]) {
-                    nm = te.name + "Lv" + std::to_string(te.lv);
-                    break;
-                }
-            }
-            tsum += nm;
-        }
-        ui->text(ui->user, StringView(Tr("trial.text-234", "Home talents (up to 3): ") + (tsum.empty() ? std::string(Tr("trial.text-235", "None")) : tsum)));
-        if (text) ui->input_text(ui->user, StringView(Tr("trial.text-236", "Search home talents")), form.talent_filter, sizeof(form.talent_filter), 0);
+        ui->text(ui->user, StringView(Tr("trial.text-221", "Aptitudes")));
+        if (ui->button(ui->user, StringView(Tr("trial.text-222", "All A (6)##dim")), 0.0f, 0.0f) != 0) { for (int i = 0; i < 6; ++i) form.dim_lv[i] = 6; }
         SameLine(ui);
-        if (ui->button(ui->user, StringView(Tr("trial.text-237", "Clear talents##tclr")), 76.0f, 0.0f) != 0)
-            form.talent_ids[0] = form.talent_ids[1] = form.talent_ids[2] = 0;
-        const bool in_tchild = child && ui->begin_child(ui->user, StringView("##talent_list"), 0.0f, 92.0f, 1) != 0;
-        if (!child || in_tchild) {
-            int tcol = 0;
-            for (const auto& te : plugin.talent_catalog) {
-                if (!FilterHit(CatalogEntry{te.id, te.name}, form.talent_filter)) continue;
-                bool sel = false;
-                int sel_idx = -1;
-                for (int i = 0; i < 3; ++i) {
-                    if (form.talent_ids[i] == static_cast<uint32_t>(te.id)) { sel = true; sel_idx = i; break; }
-                }
-                if (tcol != 0) SameLine(ui);
-                if (PickButton(ui, te.name + " Lv" + std::to_string(te.lv) + "##tal" + std::to_string(te.id), 146.0f, sel)) {
-                    if (sel && sel_idx >= 0) {
-                        form.talent_ids[sel_idx] = 0;
+        if (ui->button(ui->user, StringView(Tr("trial.text-223", "All S (7)##dim")), 0.0f, 0.0f) != 0) { for (int i = 0; i < 6; ++i) form.dim_lv[i] = 7; }
+        SameLine(ui);
+        if (ui->button(ui->user, StringView(Tr("trial.text-224", "All SS (8)##dim")), 0.0f, 0.0f) != 0) { for (int i = 0; i < 6; ++i) form.dim_lv[i] = 8; }
+        SameLine(ui);
+        if (ui->button(ui->user, StringView(Tr("trial.text-225", "All SSS (9)##dim")), 0.0f, 0.0f) != 0) { for (int i = 0; i < 6; ++i) form.dim_lv[i] = 9; }
+        if (numbers) {
+            const std::string kDimLabels[6] = {
+                Tr("trial.text-226", "HP aptitude##dim0"), Tr("trial.text-227", "Attack aptitude##dim1"), Tr("trial.text-228", "Defense aptitude##dim2"),
+                Tr("trial.text-229", "Break aptitude##dim3"), Tr("trial.text-230", "Critical aptitude##dim4"), Tr("trial.text-231", "Speed aptitude##dim5")
+            };
+            for (int i = 0; i < 6; ++i) {
+                ui->input_uint32(ui->user, StringView(kDimLabels[i]), &form.dim_lv[i], 1, 1);
+                if (form.dim_lv[i] < 1) form.dim_lv[i] = 1;
+                if (form.dim_lv[i] > 10) form.dim_lv[i] = 10;
+            }
+        }
+        ui->separator(ui->user);
+        ui->text(ui->user, StringView(Tr("trial.text-207", "Feature")));
+        {
+            int col = 0;
+            auto feature_button = [&](const std::string& label, int32_t id, bool selected) {
+                if (col != 0) SameLine(ui);
+                if (PickButton(ui, label, 0.0f, selected)) {
+                    form.feature_id = id;
+                    form.write_feature = id > 0 ? 1 : 0;
+                    if (id > 0) {
+                        if (const auto* entry = FindCatalog(plugin.feature_catalog, id))
+                            CopyText(form.feature, sizeof(form.feature), entry->name);
                     } else {
-                        for (int i = 0; i < 3; ++i) {
-                            if (form.talent_ids[i] == 0) { form.talent_ids[i] = static_cast<uint32_t>(te.id); break; }
-                        }
+                        form.feature[0] = '\0';
                     }
                 }
-                tcol = (tcol + 1) % 3;
+                col = (col + 1) % 2;
+            };
+            for (const auto& entry : plugin.feature_catalog) feature_button(entry.name, entry.id, entry.id == form.feature_id);
+        }
+    });
+    tab("picker.genes", "Genes", [&] {
+        if (text) ui->input_text(ui->user, StringView(Tr("trial.text-210", "Search genes")), form.dna_filter, sizeof(form.dna_filter), 0);
+        if (PickButton(ui, Tr("trial.text-211", "All##rflt"), 0.0f, form.dna_rarity_filter == 0)) form.dna_rarity_filter = 0;
+        SameLine(ui);
+        if (PickButton(ui, Tr("trial.text-212", "Rainbow 6##rflt"), 0.0f, form.dna_rarity_filter == 6)) form.dna_rarity_filter = 6;
+        SameLine(ui);
+        if (PickButton(ui, Tr("trial.text-213", "Gold 5##rflt"), 0.0f, form.dna_rarity_filter == 5)) form.dna_rarity_filter = 5;
+        SameLine(ui);
+        if (PickButton(ui, Tr("trial.text-214", "Purple 4##rflt"), 0.0f, form.dna_rarity_filter == 4)) form.dna_rarity_filter = 4;
+        SameLine(ui);
+        if (PickButton(ui, Tr("trial.text-215", "Blue 3##rflt"), 0.0f, form.dna_rarity_filter == 3)) form.dna_rarity_filter = 3;
+        SameLine(ui);
+        if (PickButton(ui, Tr("trial.text-216", "Negative##rflt"), 0.0f, form.dna_rarity_filter == -1)) form.dna_rarity_filter = -1;
+        if (child) {
+            ui->begin_child(ui->user, StringView("trial-kibo.dna-list"), 0.0f, 220.0f, 0);
+            int shown = 0;
+            for (const auto& entry : plugin.dna_catalog) {
+                if (form.dna_rarity_filter > 0 && entry.rarity != form.dna_rarity_filter) continue;
+                if (form.dna_rarity_filter == -1 && entry.rarity > 2) continue;
+                if (!FilterHit(entry, form.dna_filter)) continue;
+                ++shown;
+                bool selected = false;
+                for (const auto& gene : form.selected_genes) selected = selected || gene.id == entry.id;
+                std::string label = DnaRarityTag(entry.rarity);
+                if (!label.empty()) label += " ";
+                label += entry.name + " (" + std::to_string(entry.id) + ")";
+                if (PickButton(ui, label, -1.0f, selected)) {
+                    const auto it = std::find_if(form.selected_genes.begin(), form.selected_genes.end(),
+                                                 [&](const SelectedGeneState& gene) { return gene.id == entry.id; });
+                    if (it != form.selected_genes.end())
+                        form.selected_genes.erase(it);
+                    else if (form.selected_genes.size() < 12)
+                        form.selected_genes.push_back(SelectedGeneState{entry.id, 0});
+                }
+            }
+            if (shown == 0) ui->text(ui->user, StringView(Tr("trial.text-217", "No matching genes")));
+            ui->end_child(ui->user);
+        }
+        if (!form.selected_genes.empty()) {
+            int remove_index = -1;
+            for (size_t i = 0; i < form.selected_genes.size(); ++i) {
+                auto& gene = form.selected_genes[i];
+                const auto name = CatalogLabel(plugin.dna_catalog, gene.id, std::to_string(gene.id).c_str());
+                const auto tag = "##gene_" + std::to_string(i);
+                ui->text(ui->user, StringView(LocalizedStatus("settings.gene", "{0}. {1} ({2}) Lv{3}",
+                    {std::to_string(i + 1), name, std::to_string(gene.id), std::to_string(gene.level)})));
+                if (ui->button(ui->user, StringView(Tr("settings.gene-down", "Lv-") + tag), 0.0f, 0.0f) != 0 && gene.level > 0) --gene.level;
+                SameLine(ui);
+                if (ui->button(ui->user, StringView(Tr("settings.gene-up", "Lv+") + tag), 0.0f, 0.0f) != 0 && gene.level < 10) ++gene.level;
+                SameLine(ui);
+                if (ui->button(ui->user, StringView(Tr("trial.text-219", "Remove") + tag), 0.0f, 0.0f) != 0) remove_index = static_cast<int>(i);
+            }
+            if (remove_index >= 0) form.selected_genes.erase(form.selected_genes.begin() + remove_index);
+            if (ui->button(ui->user, StringView(Tr("trial.text-220", "Clear genes")), 0.0f, 0.0f) != 0) form.selected_genes.clear();
+        }
+    });
+    tab("picker.appearance", "Appearance", [&] {
+        if (text) {
+            ui->input_text(ui->user, StringView(Tr("trial.text-181", "Custom name (blank for default)")), form.custom_name, sizeof(form.custom_name), 0);
+        }
+        // Skin picker (shown when selected species has skins in pet_skins.txt)
+        if (form.species_id > 0 && !plugin.skin_catalog.empty()) {
+            std::vector<const SkinEntry*> matching;
+            for (const auto& sk : plugin.skin_catalog) {
+                if (sk.kibo_id == form.species_id) {
+                    matching.push_back(&sk);
+                }
+            }
+            if (!matching.empty()) {
+                ui->text(ui->user, StringView(Tr("trial.text-182", "Kibo skin")));
+                if (PickButton(ui, Tr("trial.text-183", "Default##skin0"), 0.0f, form.wear_skin_id == 0)) form.wear_skin_id = 0;
+                for (const auto* sk : matching) {
+                    if (PickButton(ui, sk->name + "##sk" + std::to_string(sk->id), 0.0f,
+                                   form.wear_skin_id == static_cast<uint32_t>(sk->id))) {
+                        form.wear_skin_id = static_cast<uint32_t>(sk->id);
+                    }
+                }
             }
         }
-        if (child) ui->end_child(ui->user);
+        ui->separator(ui->user);
+        {
+            static const int32_t kRarityOrder[6] = {5, 4, 3, 2, 1, 0};
+            int col = 0;
+            for (int i = 0; i < 6; ++i) {
+                const int32_t mode = kRarityOrder[i];
+                if (col != 0) SameLine(ui);
+                if (PickButton(ui, SpecialName(static_cast<uint32_t>(mode)), 0.0f, form.special_mode == mode))
+                    form.special_mode = mode;
+                col = (col + 1) % 3;
+            }
+        }
+        ui->separator(ui->user);
+        ui->text(ui->user, StringView(LocalizedStatus("settings.star-material", "Star color material: {0} ({1})", {StarColorName(form.star_color_id), std::to_string(form.star_color_id)})));
+        {
+            int col = 0;
+            auto star_btn = [&](uint32_t id, const std::string& label) {
+                if (col != 0) SameLine(ui);
+                if (PickButton(ui, label + "##sc" + std::to_string(id), 0.0f, form.star_color_id == id))
+                    form.star_color_id = id;
+                col = (col + 1) % 3;
+            };
+            star_btn(0, Tr("trial.text-233", "Off"));
+            for (uint32_t id = 1001; id <= 1015; ++id) {
+                star_btn(id, std::to_string(id) + " " + StarColorName(id));
+            }
+        }
+    });
+    tab("picker.talents", "Home talents", [&] {
+        if (!plugin.talent_catalog.empty()) {
+            std::string tsum;
+            for (int i = 0; i < 3; ++i) {
+                if (form.talent_ids[i] == 0) continue;
+                if (!tsum.empty()) tsum += " / ";
+                std::string nm = std::to_string(form.talent_ids[i]);
+                for (const auto& te : plugin.talent_catalog) {
+                    if (static_cast<uint32_t>(te.id) == form.talent_ids[i]) {
+                        nm = LocalizedStatus("settings.talent-level", "{0} Lv{1}", {te.name, std::to_string(te.lv)});
+                        break;
+                    }
+                }
+                tsum += nm;
+            }
+            ui->text(ui->user, StringView(LocalizedStatus("settings.talents", "Home talents (up to 3): {0}", {tsum.empty() ? Tr("trial.text-235", "None") : tsum})));
+            if (text) ui->input_text(ui->user, StringView(Tr("trial.text-236", "Search home talents")), form.talent_filter, sizeof(form.talent_filter), 0);
+            SameLine(ui);
+            if (ui->button(ui->user, StringView(Tr("trial.text-237", "Clear talents##tclr")), 0.0f, 0.0f) != 0)
+                form.talent_ids[0] = form.talent_ids[1] = form.talent_ids[2] = 0;
+            const bool in_tchild = child && ui->begin_child(ui->user, StringView("##talent_list"), 0.0f, 230.0f, 1) != 0;
+            if (!child || in_tchild) {
+                int tcol = 0;
+                for (const auto& te : plugin.talent_catalog) {
+                    if (!FilterHit(CatalogEntry{te.id, te.name}, form.talent_filter)) continue;
+                    bool sel = false;
+                    int sel_idx = -1;
+                    for (int i = 0; i < 3; ++i) {
+                        if (form.talent_ids[i] == static_cast<uint32_t>(te.id)) { sel = true; sel_idx = i; break; }
+                    }
+                    if (tcol != 0) SameLine(ui);
+                    if (PickButton(ui, LocalizedStatus("settings.talent-level", "{0} Lv{1}", {te.name, std::to_string(te.lv)}) + "##tal" + std::to_string(te.id), 0.0f, sel)) {
+                        if (sel && sel_idx >= 0) {
+                            form.talent_ids[sel_idx] = 0;
+                        } else {
+                            for (int i = 0; i < 3; ++i) {
+                                if (form.talent_ids[i] == 0) { form.talent_ids[i] = static_cast<uint32_t>(te.id); break; }
+                            }
+                        }
+                    }
+                    tcol = (tcol + 1) % 2;
+                }
+            }
+            if (child) ui->end_child(ui->user);
+        }
+    });
+    tab("picker.use", "Use", [&] {
+        const auto action = [&](const char* key, const char* label, int kind, uint32_t slot = 0) {
+            if (ui->button(ui->user, StringView(Tr(key, label)), 0, 0)) Queue(plugin, kind, true, slot);
+        };
+        action("trial.text-239", "Equip on current character##picker", 5);
+        SameLine(ui);
+        action("trial.text-240", "Mount / Dismount##picker", 6);
+        action("trial.text-241", "Apply mount appearance##picker", 7);
+        SameLine(ui);
+        action("trial.text-244", "Restore formation##restore", 13);
+        action("trial.text-242", "Fill energy (Q)##sp", 10);
+        SameLine(ui);
+        action("trial.text-243", "Activate break skill (Boss)##brk", 12);
+        if (ui->checkbox) ui->checkbox(ui->user, StringView(Tr("trial.text-245", "Auto energy / break (trial only)##sp")), &form.auto_local_sp);
+        action("trial.text-247", "Equip slot 1##slot1", 5, 1);
+        SameLine(ui);
+        action("trial.text-248", "Equip slot 2##slot2", 5, 2);
+        SameLine(ui);
+        action("trial.text-249", "Equip slot 3##slot3", 5, 3);
+    });
+    tab("picker.presets", "Presets", [&] {
+        for (size_t slot = 0; slot < plugin.presets.size(); ++slot) {
+            const std::array<std::string, 1> number{std::to_string(slot + 1)};
+            const std::array<std::string_view, 1> args{number[0]};
+            const auto load = g_text.Format("preset.load", "Load {0}", args) + "##prl" + number[0];
+            if (ui->button(ui->user, StringView(load), 0.0f, 0.0f)) {
+                CabbirdGenerationHandleV1 task{};
+                if (g_files.Schedule(LoadPreset, &plugin, task)) {
+                    plugin.preset_load = task;
+                    plugin.preset_load_slot = slot;
+                }
+            }
+            SameLine(ui);
+            const auto save = g_text.Format("preset.save", "Save {0}", args) + "##prs" + number[0];
+            if (ui->button(ui->user, StringView(save), 0.0f, 0.0f)) {
+                if (plugin.preset_load_slot == slot) plugin.preset_load = {};
+                UiState preset = form;
+                SyncManualFields(preset);
+                plugin.presets[slot] = EncodeState(preset);
+                plugin.presets_dirty = true;
+                g_files.Replace(PresetPath(slot), EncodeLegacyPreset(preset));
+                g_files.ScheduleFlush();
+            }
+        }
+        ui->separator(ui->user);
+        if (ui->button(ui->user, StringView(Tr("trial.text-251", "Export tables##picker")), 0, 0)) Queue(plugin, 1, true);
+        SameLine(ui);
+        if (ui->button(ui->user, StringView(Tr("trial.text-252", "Refresh list##picker")), 0, 0)) {
+            CabbirdGenerationHandleV1 task{};
+            g_files.Schedule(RefreshTables, &plugin, task);
+        }
+        SameLine(ui);
+        if (ui->button(ui->user, StringView(Tr("trial.text-253", "Kibo diagnostics##picker")), 0, 0)) Queue(plugin, 4, true);
+    });
     }
     ui->separator(ui->user);
-    if (ui->button(ui->user, StringView(Tr("trial.text-238", "Generate trial kibo##picker")), 115.0f, 0.0f) != 0) Queue(plugin, 2, true);
+    if (ui->button(ui->user, StringView(Tr("trial.text-238", "Generate trial kibo##picker")), 0, 0)) Queue(plugin, 2, true);
     SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-239", "Equip on current character##picker")), 120.0f, 0.0f) != 0) Queue(plugin, 5, true, 0);
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-240", "Mount / Dismount##picker")), 115.0f, 0.0f) != 0) Queue(plugin, 6, true);
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-241", "Apply mount appearance##picker")), 100.0f, 0.0f) != 0) Queue(plugin, 7, true);
-    if (ui->button(ui->user, StringView(Tr("trial.text-242", "Fill energy (Q)##sp")), 115.0f, 0.0f) != 0) Queue(plugin, 10, true);
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-243", "Activate break skill (Boss)##brk")), 125.0f, 0.0f) != 0) Queue(plugin, 12, true);
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-244", "Restore formation##restore")), 96.0f, 0.0f) != 0) Queue(plugin, 13, true);
-    if (ui->checkbox != nullptr) {
-        ui->checkbox(ui->user, StringView(Tr("trial.text-245", "Auto energy / break (trial only)##sp")), &form.auto_local_sp);
-        SameLine(ui);
-        ui->checkbox(ui->user, StringView(Tr("trial.text-246", "Hotkeys (F6 mount / F7 energy / F8 break)##hk")), &form.enable_hotkeys);
-    }
-    if (ui->button(ui->user, StringView(Tr("trial.text-247", "Equip slot 1##slot1")), 86.0f, 0.0f) != 0) Queue(plugin, 5, true, 1);
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-248", "Equip slot 2##slot2")), 86.0f, 0.0f) != 0) Queue(plugin, 5, true, 2);
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-249", "Equip slot 3##slot3")), 86.0f, 0.0f) != 0) Queue(plugin, 5, true, 3);
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-250", "Clear trial kibo##picker")), 115.0f, 0.0f) != 0) Queue(plugin, 3, true);
-    if (ui->button(ui->user, StringView(Tr("trial.text-251", "Export tables##picker")), 100.0f, 0.0f) != 0) Queue(plugin, 1, true);
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-252", "Refresh list##picker")), 86.0f, 0.0f) != 0) {
-        CabbirdGenerationHandleV1 task{};
-        g_files.Schedule(RefreshTables, &plugin, task);
-    }
-    SameLine(ui);
-    if (ui->button(ui->user, StringView(Tr("trial.text-253", "Lua diagnostics##picker")), 86.0f, 0.0f) != 0) Queue(plugin, 4, true);
+    if (ui->button(ui->user, StringView(Tr("trial.text-250", "Clear trial kibo##picker")), 0, 0)) Queue(plugin, 3, true);
 }
 
 void DrawManual(Plugin& plugin) {
@@ -6997,21 +4798,38 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         std::lock_guard<std::recursive_mutex> editor_lock(plugin.gate);
         CabbirdWindowStateV1 state{};
         state.struct_size = sizeof(state);
-        if (plugin.window.id == 0 || !Succeeded(plugin.windows->state(plugin.windows->user, plugin.window, &state)) || state.open == 0) return;
+        if (plugin.window.id == 0 || !Succeeded(plugin.windows->state(plugin.windows->user, plugin.window, &state)) || state.open == 0) {
+            plugin.hotkeys.CancelCapture();
+            return;
+        }
         int32_t visible = 0;
-        if (!Succeeded(plugin.windows->begin(plugin.windows->user, plugin.window, 0, &visible))) return;
+        if (!Succeeded(plugin.windows->begin(plugin.windows->user, plugin.window, 0, &visible))) {
+            plugin.hotkeys.CancelCapture();
+            return;
+        }
         struct End {
             Plugin& plugin;
             ~End() { static_cast<void>(plugin.windows->end(plugin.windows->user, plugin.window)); }
         } end{plugin};
-        if (visible == 0) return;
+        if (visible == 0) {
+            plugin.hotkeys.CancelCapture();
+            return;
+        }
         const auto* ui = plugin.ui;
+        bool hotkeys_drawn{};
+        struct Capture {
+            Plugin& plugin; bool& drawn;
+            ~Capture() { if (!drawn) plugin.hotkeys.CancelCapture(); }
+        } capture{plugin, hotkeys_drawn};
         std::vector<std::string> lines;
         {
             std::lock_guard<std::recursive_mutex> lock(plugin.gate);
             lines = plugin.lines;
         }
-        for (const auto& line : lines) ui->text(ui->user, StringView(line));
+        for (const auto& line : lines) {
+            if (ui->text_wrapped) ui->text_wrapped(ui->user, StringView(line));
+            else ui->text(ui->user, StringView(line));
+        }
         ui->separator(ui->user);
         EnsureCatalog(plugin);
         const bool tabs = Has(ui, offsetof(CabbirdUiServiceV1, begin_tab_bar), sizeof(ui->begin_tab_bar)) && ui->begin_tab_bar != nullptr &&
@@ -7027,11 +4845,20 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 DrawManual(plugin);
                 ui->end_tab_item(ui->user);
             }
+            if (ui->begin_tab_item(ui->user, StringView(Tr("hotkeys.title", "Hotkeys")), nullptr, 0, 1) != 0) {
+                hotkeys_drawn = true;
+                if (ui->checkbox) ui->checkbox(ui->user, StringView(Tr("trial.text-246", "Enable hotkeys##hk")), &plugin.ui_state.enable_hotkeys);
+                plugin.hotkeys.Draw(ui, false);
+                ui->end_tab_item(ui->user);
+            }
             ui->end_tab_bar(ui->user);
         } else {
             DrawPicker(plugin);
             ui->separator(ui->user);
             DrawManual(plugin);
+            if (ui->checkbox) ui->checkbox(ui->user, StringView(Tr("trial.text-246", "Enable hotkeys##hk")), &plugin.ui_state.enable_hotkeys);
+            hotkeys_drawn = true;
+            plugin.hotkeys.Draw(ui);
         }
         SaveSettings(plugin);
     } catch (...) {}
@@ -7047,14 +4874,21 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         InitPluginPaths(services);
         plugin->ui = services.Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID).get();
         plugin->windows = services.Query<CabbirdWindowServiceV1>(CABBIRD_WINDOW_SERVICE_V1_ID).get();
-        plugin->il2cpp = services.Query<CabbirdIl2CppServiceV1>(CABBIRD_IL2CPP_SERVICE_V1_ID).get();
+        plugin->il2cpp = services.Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V1_ID, 2).get();
         plugin->lifecycle = services.Query<CabbirdGameLifecycleServiceV1>(CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
-        if (plugin->ui == nullptr || plugin->ui->text == nullptr || plugin->ui->button == nullptr || plugin->ui->separator == nullptr ||
+        native_trial::guard.hooks=services.Query<CabbirdUnityMethodHookServiceV1>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID).get();
+        if (plugin->ui == nullptr || plugin->ui->struct_size < sizeof(*plugin->ui) ||
+            !plugin->ui->begin_tab_bar || !plugin->ui->end_tab_bar || !plugin->ui->begin_tab_item || !plugin->ui->end_tab_item ||
+            plugin->ui->text == nullptr || plugin->ui->button == nullptr || plugin->ui->separator == nullptr ||
             plugin->windows == nullptr || plugin->windows->register_window == nullptr || plugin->windows->begin == nullptr ||
             plugin->windows->end == nullptr || plugin->windows->state == nullptr ||
-            plugin->il2cpp == nullptr || plugin->il2cpp->with_runtime == nullptr ||
+            plugin->il2cpp == nullptr || plugin->il2cpp->struct_size < sizeof(*plugin->il2cpp) ||
+            plugin->il2cpp->with_runtime_v2 == nullptr ||
             !plugin->lifecycle || plugin->lifecycle->struct_size < sizeof(*plugin->lifecycle) ||
-            !plugin->lifecycle->register_stop_cleanup || !plugin->lifecycle->unregister_stop_cleanup)
+            !plugin->lifecycle->register_stop_cleanup || !plugin->lifecycle->unregister_stop_cleanup ||
+            !native_trial::guard.hooks || native_trial::guard.hooks->struct_size<sizeof(*native_trial::guard.hooks) ||
+            !native_trial::guard.hooks->create || !native_trial::guard.hooks->refresh || !native_trial::guard.hooks->release ||
+            !native_trial::guard.hooks->begin_callback || !native_trial::guard.hooks->end_callback || !native_trial::guard.hooks->with_runtime)
             return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
         plugin->config = services.Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
         plugin->core = services.Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID).get();
@@ -7072,6 +4906,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         g_files.Bind(host);
         g_files.Load(OutDir(), PluginDir() + "\\assets");
         if (!LoadSettings(*plugin, host)) return Fail(CABBIRD_STATUS_V1_UNAVAILABLE);
+        const auto hotkeys = BindHotkeys(*plugin, host);
+        if (!Succeeded(hotkeys)) return hotkeys;
         EnsureCatalog(*plugin);
         *output = plugin.release();
         return Ok();
@@ -7090,9 +4926,9 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.id = StringView("trial-kibo");
         const auto title = Tr("window.title", "Trial Kibo");
         spec.title = StringView(title);
-        spec.initial_width = 560;
+        spec.initial_width = 800;
         spec.initial_height = 720;
-        spec.minimum_width = 360;
+        spec.minimum_width = 640;
         spec.minimum_height = 420;
         spec.maximum_width = 1200;
         spec.maximum_height = 900;
@@ -7106,6 +4942,8 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, uint32_t) noexcept {
     try {
         auto& plugin = *static_cast<Plugin*>(raw);
+        if(native_trial::HasGuard()||!native_trial::local_pets.empty()||!native_trial::formation_changes.empty()||!native_trial::formation_heroes.empty()||
+            native_trial::formation_refresh_pending||!native_trial::detached.empty()||!plugin.spawned_guids.empty()||plugin.local_mount_owned)return Fail(CABBIRD_STATUS_V1_FAILED);
         if (plugin.cleanup.id != 0) {
             const auto status = plugin.lifecycle->unregister_stop_cleanup(plugin.lifecycle->user, plugin.cleanup);
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
@@ -7114,11 +4952,12 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, uint32_t) noexcept {
         SaveSettings(plugin);
         const bool saved = plugin.save.Flush();
         const bool exported = g_files.Flush();
+        const bool hotkeys_saved = plugin.hotkeys.Stop();
         if (plugin.window.id != 0) {
             const auto status = plugin.windows->release_window(plugin.windows->user, plugin.window);
             if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) plugin.window = {};
         }
-        return saved && exported ? Ok() : Fail(CABBIRD_STATUS_V1_FAILED);
+        return saved && exported && hotkeys_saved ? Ok() : Fail(CABBIRD_STATUS_V1_FAILED);
     } catch (...) {
         return Fail(CABBIRD_STATUS_V1_FAILED);
     }
@@ -7135,7 +4974,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Fail(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {
         sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("cabbird.trial-kibo"), StringView("Trial Kibo"), StringView("W//Z"), StringView("1.0.1"),
+        StringView("wz.trial-kibo"), StringView("Trial Kibo"), StringView("W//Z"), StringView("1.0.1"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

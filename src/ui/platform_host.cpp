@@ -5498,8 +5498,6 @@ private:
             return Text(cabbird::MessageId::SettingsEnglish);
         case cabbird::LanguagePreference::ZhCn:
             return Text(cabbird::MessageId::SettingsSimplifiedChinese);
-        case cabbird::LanguagePreference::ZhTw:
-            return Text(cabbird::MessageId::SettingsTraditionalChinese);
         }
         return Text(cabbird::MessageId::CommonUnknown);
     }
@@ -5727,25 +5725,56 @@ private:
         ImGui::EndDisabled();
 
         ImGui::Separator();
+        ImGui::Spacing();
+        const char* const apply_text = Text(cabbird::MessageId::SettingsRepositoriesApply);
+        const char* const reset_text = Text(cabbird::MessageId::SettingsRepositoriesReset);
+        const float action_height = std::max(Scaled(32.0f), ImGui::GetFrameHeight());
+        const float action_padding_x = Scaled(14.0f);
+        ImFont* const font = ImGui::GetFont();
+        float ink_min_y = FLT_MAX;
+        float ink_max_y = -FLT_MAX;
+        // CJK merged into Segoe UI has different ink bounds from its line box.
+        // Use the shared bounds to keep both labels centred on the same baseline.
+        for (const char* label : {apply_text, reset_text}) {
+            while (*label != '\0') {
+                unsigned int codepoint{};
+                label += ImTextCharFromUtf8(&codepoint, label, nullptr);
+                const ImFontGlyph* const glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
+                if (glyph->Visible) {
+                    ink_min_y = std::min(ink_min_y, glyph->Y0);
+                    ink_max_y = std::max(ink_max_y, glyph->Y1);
+                }
+            }
+        }
+        const float ink_center_y = (ink_min_y + ink_max_y) * 0.5f *
+            ImGui::GetFontSize() / font->FontSize;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+            ImVec2(action_padding_x, std::round(action_height * 0.5f - ink_center_y)));
+        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,
+            CapsuleRounding(ImVec2(0.0f, action_height)));
         const bool dirty = RepositoryEditorDirty();
         ImGui::BeginDisabled(!dirty || repo_editor_save_pending_);
         if (PrimaryButton(StableLabel(cabbird::MessageId::SettingsRepositoriesApply,
-                "repo-apply").c_str(), ImVec2(0.0f, 32.0f))) {
+                "repo-apply").c_str(), ImVec2(std::max(Scaled(112.0f),
+                    ImGui::CalcTextSize(apply_text).x + action_padding_x * 2.0f), action_height))) {
             ApplyRepositoryEditor();
         }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!dirty || repo_editor_save_pending_);
+        ImGui::SameLine(0.0f, Scaled(12.0f));
         if (ImGui::Button(StableLabel(cabbird::MessageId::SettingsRepositoriesReset,
-                "repo-reset").c_str(), ImVec2(0.0f, 32.0f))) {
+                "repo-reset").c_str(), ImVec2(std::max(Scaled(72.0f),
+                    ImGui::CalcTextSize(reset_text).x + action_padding_x * 2.0f), action_height))) {
             LoadRepositoryEditor(repo_editor_baseline_);
             repo_editor_status_.clear();
         }
         ImGui::EndDisabled();
+        ImGui::PopStyleVar(3);
         if (!repo_editor_status_.empty()) {
-            ImGui::SameLine();
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextColored(repo_editor_status_failure_ ? ErrorColor() : InfoColor(),
                 "%s", repo_editor_status_.c_str());
+            ImGui::PopTextWrapPos();
         }
     }
 
@@ -5775,14 +5804,12 @@ private:
                 Text(cabbird::MessageId::SettingsLanguageHint), "locale language", [&] {
                     if (cabbird::glass::BeginCombo(
                             "##value", LanguagePreferenceLabel(values.interface_language))) {
-                        constexpr std::array<cabbird::LanguagePreference, 4> options{
+                        constexpr std::array<cabbird::LanguagePreference, 3> options{
                             cabbird::LanguagePreference::Auto,
                             cabbird::LanguagePreference::EnUs,
-                            cabbird::LanguagePreference::ZhCn,
-                            cabbird::LanguagePreference::ZhTw};
-                        constexpr std::array<std::string_view, 4> ids{
-                            "language-auto", "language-en-us", "language-zh-cn",
-                            "language-zh-tw"};
+                            cabbird::LanguagePreference::ZhCn};
+                        constexpr std::array<std::string_view, 3> ids{
+                            "language-auto", "language-en-us", "language-zh-cn"};
                         for (std::size_t index = 0; index < options.size(); ++index) {
                             const std::string option = cabbird::StableDisplayLabel(
                                 LanguagePreferenceLabel(options[index]), ids[index]);

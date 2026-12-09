@@ -10,7 +10,7 @@
       "name": "refreshUidText",
       "candidates": [
         {
-          "entry": "48 89 54 24 10 53 48 83 EC 30 80 3D 5C 1D 1F 0E 00 48 8B D9 75 4F 48 8D",
+          "entry": "48 89 54 24 10 53 48 83 EC 30 80 3D 5C 1D 1F 0E 00 48 8B D9 75 4F 48 8D 0D EB 81 A8 0D E8 5E F5 BB FD 48 8D 0D 0F 79 B2 0D E8 52 F5 BB FD 48 8D 0D 03 19 A6 0D E8 46 F5 BB FD 48 8D 0D 8F 2D C3",
           "values": {
             "rva": 56575168
           }
@@ -21,7 +21,7 @@
       "name": "displayPlayerId",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D 54 9E 22 0D 00 48 8B D9 75 13 48 8D 0D 0F BA A4",
+          "entry": "40 53 48 83 EC 20 80 3D 54 9E 22 0D 00 48 8B D9 75 13 48 8D 0D 0F BA A4 0C E8 72 50 BE FC C6 05 3C 9E 22 0D 01 48 8B 15 FC B9 A4 0C F6 42 53 20 74 0F 48 8B 42 60 48 8B CB 48 83 C4 20 5B 48 FF",
           "values": {
             "rva": 73198000
           }
@@ -32,7 +32,7 @@
       "name": "watermarkToPlayerId",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D 54 9E 22 0D 00 48 8B D9 75 13 48 8D 0D 0F BA A4",
+          "entry": "40 53 48 83 EC 20 80 3D 54 9E 22 0D 00 48 8B D9 75 13 48 8D 0D 0F BA A4 0C E8 72 50 BE FC C6 05 3C 9E 22 0D 01 48 8B 15 FC B9 A4 0C F6 42 53 20 74 0F 48 8B 42 60 48 8B CB 48 83 C4 20 5B 48 FF",
           "values": {
             "rva": 56575168
           },

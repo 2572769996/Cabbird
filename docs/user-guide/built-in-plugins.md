@@ -3,35 +3,83 @@
 内建功能分别打包为独立插件，版本以各插件的 `manifest.json` 为准，默认全部停用。先在插件管理器中加载插件；窗口内另有“启用”开关的功能，还需打开该开关。
 关闭窗口不会停用插件，停止或卸载请使用插件管理器。
 
-| 插件 | 插件 ID | 功能 |
+| 插件 | 插件 ID | 作者 | 功能 |
+| --- | --- | --- | --- |
+| Entity Overlay | `cabbird.entity-overlay` | Cabbird / CarolBicsi | 实体框、标签、分类与距离筛选 |
+| IL2CPP Dump | `cabbird.unity-dump` | Cabbird | IL2CPP 类型资料、明文 metadata 与资源清单导出 |
+| Lua Console | `cabbird.lua-console` | Cabbird | 运行本机 Lua 脚本，仅开发者模式显示 |
+| Player Coordinates | `cabbird.player-coords` | Cabbird | 读取玩家坐标、持续或手动刷新 |
+| 状态条（Status Bar） | `b1ank.status-bar` | b1ank | 玻璃状态条、帧率与 1% Low、时间及 CPU/GPU/内存指标 |
+| 帧率解锁（FPS Unlock） | `uiharu.fps-unlock` | Uiharu | 解锁帧率上限并关闭垂直同步 |
+| Player Teleport | `cabbird.player-teleport` | Cabbird | 坐标、地图光标、任务追踪、标记点与自定义点位传送 |
+| FakeUID | `cabbird.fake-uid` | Cabbird | 替换本地 UID 水印文本 |
+| Damage Multiplier（倍攻） | `cabbird.damage-replay` | Cabbird | 分别选择自己与两名联机队友的伤害倍攻 |
+| Entity Teleport | `cabbird.entity-teleport` | Cabbird | 筛选实体、指定坐标或带到玩家身边 |
+| Move Speed | `cabbird.move-speed` | Cabbird | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
+| 全局速度（Global Speed） | `uiharu.global-speed` | Uiharu | 缩放全局时间速度 |
+| Story Tools | `cabbird.story-tools` | Cabbird | 剧情、选项、教学与引导处理、任务脱困及已达标奖励领取 |
+| Free Flight | `cabbird.free-flight` | Cabbird | 镜头方向自由移动、升降与悬停 |
+| God Mode | `cabbird.god-mode` | Cabbird | 当前受控英雄的游戏原生无敌效果 |
+| 必定暴击（Always Crit） | `uiharu.always-crit` | Uiharu | 调整受控玩家伤害的暴击随机值 |
+| 反虚化（No Camera Fade） | `initcool.no-camera-fade` | initcool | 近距离相机下保持角色模型可见 |
+| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | Cabbird | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
+| Collectibles | `cabbird.collectibles` | Cabbird | 扫描当前大地图，逐个传送并交互收集 |
+| Auto Puzzle | `cabbird.auto-puzzle` | Cabbird | 原生解谜、玩法启动与结算、奖励领取及附近修理确认 |
+| Auto Loot | `cabbird.auto-loot` | Cabbird | 分类拾取、砍伐采矿、宝箱、书本与留声 |
+| 更好的动作（BetterPose） | `cabbird.better-pose` | Cabbird / CarolBicsi | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
+| 相机工具（Camera Tools） | `cabbird.camera-tools` | Cabbird | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
+| No Skill Cooldown | `nekohiko.no-skill-cd` | NEKONIKO | 清除当前角色与奇波的技能冷却与充能 |
+| 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环和无限冲刺 |
+| Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
+| 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
+| 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
+| 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
+| 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird | 浇水、收获、补种、牧场与家园奖励 |
+| 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
+| 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
+| 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
+| 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
+| 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
+
+## 作者与移植来源
+
+署名按 Cabbird、Kibo 的 fork 中的原始 manifest、源码署名与提交历史核对。独立移植插件使用原作者命名空间；
+自有插件中的第三方扩展保留原插件 ID，具体贡献同时记录在源码注释与 `NOTICE`。
+
+| 插件或功能 | 作者 | fork 内的来源 |
 | --- | --- | --- |
-| Buff 管理（Buff Tools） | `cabbird.buff-tools` | 按名称选择原生 Buff、查看效果数值与作用对象、收藏、切人保留和自动应用、查看状态与停用 |
-| Entity Overlay | `cabbird.entity-overlay` | 实体框、标签、分类与距离筛选 |
-| IL2CPP Dump | `cabbird.unity-dump` | 按需导出 IL2CPP 类型资料与明文 metadata |
-| Player Coordinates | `cabbird.player-coords` | 读取玩家坐标、持续或手动刷新 |
-| 状态条（Status Bar） | `cabbird.status-bar` | 玻璃状态条、帧率与 1% Low、时间及 CPU/GPU/内存指标 |
-| 帧率解锁（FPS Unlock） | `cabbird.fps-unlock` | 解锁帧率上限并关闭垂直同步 |
-| Player Teleport | `cabbird.player-teleport` | 移动当前受控玩家或列表中的其他角色 |
-| FakeUID | `cabbird.fake-uid` | 替换本地 UID 水印文本 |
-| 试用奇波（Trial Kibo） | `cabbird.trial-kibo` | 本地生成试用奇波、配置属性及编队、骑乘 |
-| 奇波家园（Home Inventory） | `cabbird.home-inventory` | 背包、种子、家园建筑和奇波 JSON 导出，放生分类与二次确认 |
-| Damage Multiplier（伤害重放） | `cabbird.damage-replay` | 按玩家设置伤害事件执行次数，并单独选择怪物攻击对象 |
-| Entity Teleport | `cabbird.entity-teleport` | 筛选实体、指定坐标或带到玩家身边 |
-| Move Speed | `cabbird.move-speed` | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
-| 全局速度（Global Speed） | `cabbird.global-speed` | 缩放全局时间速度 |
-| Story Tools | `cabbird.story-tools` | 剧情跳过、自动播放与播放速度 |
-| Free Flight | `cabbird.free-flight` | 镜头方向自由移动、升降与悬停 |
-| God Mode | `cabbird.god-mode` | 当前受控英雄的游戏原生无敌效果 |
-| 必定暴击（Always Crit） | `cabbird.always-crit` | 调整受控玩家伤害的暴击随机值 |
-| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
-| Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
-| 稀有度扫描（Rarity Scan） | `cabbird.rarity-scan` | 全图与夜间点位扫描、六类稀有度与捕捉进度筛选、传送和协议捕捉 |
-| 地图标记（Map Markers） | `cabbird.map-markers` | 地图与探索标记、完成状态筛选、传送、奇波蛋拾取和宝箱交互 |
-| Auto Puzzle | `cabbird.auto-puzzle` | 原生解谜完成流程与可选的附近修理确认 |
-| Auto Loot | `cabbird.auto-loot` | 按距离与 Action 白名单执行附近原生交互 |
-| 更好的动作（BetterPose） | `cabbird.better-pose` | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
-| 相机工具（Camera Tools） | `cabbird.camera-tools` | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
-| No Skill Cooldown | `nekohiko.no-skill-cd` | 清除角色、奇波连携、骑乘技能与冲刺的冷却并补满充能 |
+| FPS Unlock、Global Speed、Always Crit | Uiharu（GitHub：uiharuayako） | [CarolBcsi/Cabbird `205ff48`](https://github.com/CarolBcsi/Cabbird/commit/205ff48) |
+| No Camera Fade | initcool（GitHub：limitcool） | [CarolBcsi/Cabbird `9352402`](https://github.com/CarolBcsi/Cabbird/commit/9352402) |
+| No Skill Cooldown | NEKONIKO（GitHub：KevinDurant01） | [CarolBcsi/Cabbird `7185b27`](https://github.com/CarolBcsi/Cabbird/commit/7185b27) |
+| StatusBar | b1ank；1pineappleduck 移植到 Cabbird | [CarolBcsi/Cabbird `e7017f4`](https://github.com/CarolBcsi/Cabbird/commit/e7017f4) 的源码署名 |
+| MapMarkers、RarityScan | CarolBicsi（GitHub：CarolBcsi） | [CarolBcsi/Cabbird `37642c8`](https://github.com/CarolBcsi/Cabbird/commit/37642c8)，地图标记后续移植见 [`8664560`](https://github.com/CarolBcsi/Cabbird/commit/8664560) |
+| BuffTools | CarolBicsi | [CarolBcsi/Cabbird `8f31e29`](https://github.com/CarolBcsi/Cabbird/commit/8f31e29) |
+| HomeInventory 的 Cabbird 插件实现 | CarolBicsi | [CarolBcsi/Cabbird `3c8a79d`](https://github.com/CarolBcsi/Cabbird/commit/3c8a79d) |
+| TrialKibo | W//Z；CarolBicsi 集成到 fork | [CarolBcsi/Cabbird `8664560`](https://github.com/CarolBcsi/Cabbird/tree/8664560/plugins/TrialKibo) 中的原始署名 |
+| RouteCapture、探索工具中的 AutoCollect 移植 | Sakuya | [LA-Sakuya/Cabbird `5b90939` 的 AzurPlugins](https://github.com/LA-Sakuya/Cabbird/tree/5b90939/AzurPlugins) |
+| 探索页改版、官方探索进度与资源分类 | sunxiaoshou | [CarolBcsi/Kibo `db74441`](https://github.com/CarolBcsi/Kibo/commit/db74441) |
+| Kibo 捕捉流程、规则与批量击杀扩展 | 1136665827 | [CarolBcsi/Kibo `4c3eb0a`](https://github.com/CarolBcsi/Kibo/commit/4c3eb0a)、[`c54d089`](https://github.com/CarolBcsi/Kibo/commit/c54d089) |
+| 定点捕捉／击杀扩展、放生与制作脚本 | teki0815 | [CarolBcsi/Kibo `d9301dd`](https://github.com/CarolBcsi/Kibo/commit/d9301dd)、[`2d1c854`](https://github.com/CarolBcsi/Kibo/commit/2d1c854) |
+| 日服维护与后续功能修复 | CarolBicsi | [Cabbird `3ab4e4d`](https://github.com/CarolBcsi/Cabbird/commit/3ab4e4d)、[Kibo `7070de6`](https://github.com/CarolBcsi/Kibo/commit/7070de6) |
+| 繁中本地化贡献 | liuyuns2 | [CarolBcsi/Kibo `fb0bc83` 的 NOTICE](https://github.com/CarolBcsi/Kibo/blob/fb0bc83/NOTICE) |
+
+本次署名调整涉及以下 ID；`initcool.no-camera-fade` 和 `nekohiko.no-skill-cd` 沿用上游作者 ID，路线捕捉使用 Sakuya 命名空间。
+
+| 旧 ID | 新 ID |
+| --- | --- |
+| `cabbird.fps-unlock` | `uiharu.fps-unlock` |
+| `cabbird.global-speed` | `uiharu.global-speed` |
+| `cabbird.always-crit` | `uiharu.always-crit` |
+| `cabbird.status-bar` | `b1ank.status-bar` |
+| `cabbird.trial-kibo` | `wz.trial-kibo` |
+| `cabbird.map-markers` | `carolbicsi.map-markers` |
+| `cabbird.rarity-scan` | `carolbicsi.rarity-scan` |
+| `cabbird.home-inventory` | `carolbicsi.home-inventory` |
+| `cabbird.buff-tools` | `carolbicsi.buff-tools` |
+| `azur.route-capture` | `sakuya.route-capture` |
+
+已有安装升级时，将 `Cabbird/config/plugins/<旧 ID>/` 和 `Cabbird/state/plugins/<旧 ID>/` 改为新 ID 对应的目录，
+并修改 `Cabbird/config/plugin-enablement.json` 中相应的键。目录内配置文件名与内容保持原样。
 
 ## 设置保存
 
@@ -40,7 +88,6 @@
 
 | 插件 | 配置文件 |
 | --- | --- |
-| Buff 管理（Buff Tools） | `config-buff-tools-settings.json` |
 | Entity Overlay | `config-entity-overlay-settings.json` |
 | IL2CPP Dump | `config-unity-dump-settings.json` |
 | Player Coordinates | `config-player-coordinates-settings.json` |
@@ -48,25 +95,24 @@
 | 帧率解锁（FPS Unlock） | `config-fps-unlock-settings.json` |
 | Player Teleport | `config-player-teleport-settings.json` |
 | FakeUID | `config-fake-uid-settings-v1.json` |
-| 试用奇波（Trial Kibo） | `config-trial-kibo-settings-v1.json` |
-| 奇波家园（Home Inventory） | `config-settings.json` |
-| Damage Replay（伤害重放） | `config-damage-replay-settings.json` |
+| Damage Multiplier（倍攻） | `config-damage-replay-settings.json` |
 | Entity Teleport | `config-entity-teleport-settings.json` |
 | Move Speed | `config-movement-settings.json` |
 | 全局速度（Global Speed） | `config-global-speed-settings.json` |
 | 必定暴击（Always Crit） | `config-always-crit-settings.json` |
+| God Mode | `config-god-mode-settings.json` |
+| No Skill Cooldown | `config-no-skill-cd-settings.json` |
+| 反虚化（No Camera Fade） | `config-camera-fade-settings.json` |
 | Story Tools | `config-settings.json` |
 | Free Flight | `config-free-flight-settings.json` |
 | Collectibles | `config-settings.json` |
-| 稀有度扫描（Rarity Scan） | `config-settings.json` |
-| 地图标记（Map Markers） | `config-settings.json` |
 | Auto Puzzle | `config-auto-puzzle-settings.json` |
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
-除下文明确说明的旧文件导入外，旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
+旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
 例如 Move Speed 的完整路径为
 `Cabbird/config/plugins/cabbird.move-speed/config-movement-settings.json`。
 Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools、帧率解锁（FPS Unlock）、全局速度（Global Speed）和必定暴击（Always Crit）使用宿主管理的窗口，其位置、尺寸与开合状态另存于
@@ -74,77 +120,24 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
 
-## Buff 管理（Buff Tools）
-
-进入地图并操控英雄后，在插件管理器中启用“Buff 管理”。首次启用会分批读取游戏原生效果目录，
-只列出实际属于 Buff 的配置，效果 ID 必须与原生配置相符，不需要手抄 ID 表。
-存在同 ID 的显示资料时，名称与说明优先读取当前游戏语言的 `LangString`，否则保留原始配置文本。
-搜索支持两种文本与 ID，列表按名称排序；显示表不是完整效果目录，未命名配置也可手动展开。
-默认查看目标类型包含人物的配置，可打开“显示其他目标类型的配置”查看奇波、坐骑、怪物等效果。
-可切换“全部 Buff / 收藏 / 已启用”，常用项可以收藏；选中后查看目标类别、增益／减益分类（游戏有显示资料时）、
-骑乘执行对象、同类处理和清除事件，再点击“启用所选 Buff”。奇波专用等排除人物的配置无法对人物启用，
-手动 ID 也使用相同的原生类型与目标校验。
-
-当前施加目标是人物，骑乘时自动找到骑手，不会把坐骑误当作人物。
-奇波技能来源与允许接收效果的对象是两个概念：奇波来源的 Buff 可能允许人物，也可能只允许奇波；
-人物来源的 Buff 同样不能保证可以加到奇波上。分类使用游戏实际解析的 `affectedEntityTypeData` 和原生类别检查，
-零掩码表示不限制实体类型。通过类别检查仍需满足技能、队伍、概率和事件条件；插件以当前人物作为施加来源，
-不会伪造原技能、原奇波或原队伍上下文，也不会绕过游戏的触发判断。
-
-选中 Buff 后直接显示施加到当前人物，以及关联效果的名称、游戏说明、允许接收的对象、持续时间、属性和变化方式。
-公式使用当前游戏数据与配置参数：固定结果显示数值，战斗属性百分比显示换算值；依赖来源／目标属性、等级或层数的效果显示计算式。
-带条件的属性分支单独标记；未完整解析的条件、专用属性处理或关联效果明确提示不完整，不把配置输出当作无条件的最终加成。
-详情按需分帧读取，界面只使用文本快照。
-
-“展开原生规则详情”可查看条件分支与关联元素数量、概率公式引用、效果函数、持续配置时间（毫秒）、
-事件计数、互斥组、继承、快照、离场暂停以及实际与编辑器目标掩码。
-奇波规则区分出战后与手牌中生效，骑乘规则区分骑手、坐骑和两者；它们保留原生语义，不能据此推断任意跨对象使用都有效。
-世界 Buff、食物／药品包装、家园生产 Buff 是不同的数据体系：例如食物先关联世界 Buff 条目，
-再由其 `buffElementId` 指向原生效果；家园 Buff ID 不能直接当战斗效果 ID。
-
-添加使用游戏配置的默认层数、持续时间和触发条件。已存在的同 ID 效果不会重复添加，
-已启用的效果会保留选择，切换角色时自动应用到新角色，旧角色不会因为切换被主动清除；
-已登记的限时效果结束后会重新应用，每种效果至少间隔两秒，每轮最多处理一种。
-游戏未保留的效果可用“重试未添加项”主动重试，避免反复调用失败的接口。
-“停用”和“停用全部 Buff”取消相应选择，并分批清理所有受跟踪角色上本插件添加的实例；
-插件停用时也会清理实例，游戏原有效果与其他插件添加的效果不属于其移除范围。
-“查看角色实际 Buff”显示已排队／已登记／游戏规则暂停中、层数和剩余秒数或原生无时间限制。
-“已登记”只表示实例存在，不代表每个条件分支、属性变化或技能效果都已触发；界面关闭时已启用效果继续工作。
-
-保存项：已启用效果、收藏、搜索词、选中的效果 ID 和列表选项；下次启用插件时继续应用已保存的效果。
-窗口位置、大小与开合由宿主保存。实际效果 ID 以运行时校验过的 Buff 配置为准，不使用 `buff_info` 显示表 ID 代替。
-游戏名称与描述沿用当前客户端配置，日服接口使用对应 Profile 并在运行时校验。
-
-## 奇波家园（Home Inventory）
-
-启用后导出当前账号的背包物品、种子仓库、家园建筑和奇波资料，可手动刷新或开启定时导出。
-`inventory.json` 与 `pets.json` 按 UID 分目录保存于 `Cabbird/state/plugins/cabbird.home-inventory/<UID>/`，
-实际位置以日志中的导出目录为准。奇波资料包含小屋、牧场、家园驻扎、图鉴、基因、天赋、技能、坐骑和资质等原始数据。
-
-“读取仓库的奇波”按批次扫描，按硬保护、建议保留、狗粮备选和放心放生分类，并显示分类理由。
-可按分类和名字筛选、手动选择或全选当前列表；点击放生后显示名单，再次确认才提交游戏原生放生请求。
-锁定、绑定角色、坐骑轮盘、展示台等状态会在发送前重新核对，服务器拒绝或超时后需重新读取仓库。
-成功回执及仓库移除均确认后才更新列表；放生不可撤销。
-
-自动导出间隔、总评档位、工种和天赋保留数量、坐骑速度、御四家保护、物种保底、同种最快坐骑、分类筛选与搜索词会保存并恢复。
-SS/SSS 资质、双 S+ 资质和对口 Lv.3 天赋分别提供保护开关，列表按选择、名称、分类和理由四列显示。
-未能确认品质或使用状态的个体进入硬保护；单金词条及关闭对口天赋保护后的分类沿用上游规则。
-免检小屋、关键词和物种白名单等规则也保存在同一设置文档的 `release` 对象中。
-游戏数据沿用客户端原文，兼容资料由宿主选择；日服使用完整类型名称解析 LuaManager，不内置日服固定地址。
+移植功能的快捷键在各插件窗口内配置，点击绑定按钮后直接按下组合键，例如 `Ctrl + F6`，按钮显示完整绑定。
+点击清除或在录入时按 `Backspace` / `Delete` 清空绑定，`Esc` 取消。开关可选择按下切换或按住临时启用，
+松开后恢复当前保存设置；操作类快捷键按下执行一次。绑定保存在各插件配置目录的 `config-feature-hotkeys.json`，
+临时按住状态不写入功能设置。
 
 ## Special Kibo Markers
 
 在插件管理器中启用后，插件静默遍历当前地图的怪物刷新区域，陆续补齐特殊奇波的原生引导图标与距离，
-切换地图后自动重新扫描。一次扫描分批完成，无需手动触发。
+切换地图后自动重新扫描。一次扫描分批完成，不添加窗口、按钮或进度提示。
 
 扫描通过游戏原生同步入口连续采样各刷新区域，临时调整发给服务端的位置报告，本地角色位置保持不变；整轮结束后恢复真实位置报告，
 停用或切图时清理扫描。远处目标使用游戏刷新坐标，不要求对应实体已加载，近处也保留同款引导图标。
 捕获与目标失效由游戏原有流程更新，停用时恢复原生距离范围，插件加载开关由宿主保存。
-设置窗口可调整图标距离、单次显示时长、进入大世界时自动显示、默认常驻显示和快捷键；默认按 V 临时显示、按 9 切换常驻显示，整图扫描进行时也会显示图标。设置会保存并在下次启用时恢复。
 
 ## Entity Overlay
 
-显示宿主实体快照中的框和标签，可分别筛选未分类、玩家、怪物、NPC 和世界实体。
+显示实体框、名称、距离、血量、韧性、闪光标识与方向线，可分别筛选未分类、玩家、怪物、NPC 和世界实体。
+地图目标可按宝箱、采集物与传送点等分类，雷达列表提供名称搜索和距离筛选。
 距离以相机为参照，最大距离为 0 时不设上限；相机或实体快照不可用时不绘制无效位置。
 
 保存项：绘制开关、框与标签开关、隐藏无名实体、显示本地玩家、五类实体筛选、距离上下限、
@@ -185,7 +178,7 @@ Lua 清单列出 `Lua/<架构>/src/` 下的 `.lua.bytes` 模块及其模块名�
 帧率每半秒刷新，1% Low 在累计至少 100 帧后显示；硬件指标每秒后台采样，系统或驱动不支持的读数显示 `--`。
 GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显示 `--`。
 
-保存项：六个屏幕位置、间距和各显示项开关。关闭控制器或设置窗口、按 `Insert` 收起菜单、按 `Delete` 隐藏界面后，状态条都继续显示；从插件管理器重新打开设置，停用插件才会停止状态条与硬件采样。
+保存项：六个屏幕位置、间距和各显示项开关。关闭设置窗口后状态条继续显示，从插件管理器重新打开设置；停用插件会停止状态条与硬件采样。
 设置保留 Anomaly 的 `key=value` 编解码，通过宿主配置服务保存为 JSON 字符串，编辑后由 Worker 落盘，停止时补存。
 
 ## 帧率解锁（FPS Unlock）
@@ -212,6 +205,10 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 请求携带坐标和身份，由 Game 线程重新确认当前玩家、场景和目标；相对偏移基于执行时的实际位置。
 结果经后续帧复测，区分位置保持、被游戏移回、身份失效取消和拒绝，提交请求本身不表示传送成功。
 
+追踪目标页可读取游戏当前追踪物、主线与支线目标，以及手动地图标记；跨地图时可交给游戏原生流程切图。
+地图光标页支持贴地传送与传送后关闭地图。自定义点位可保存当前位置、筛选、删除，并导入导出 `.json` 或 `.tp` 文件；
+文件读写在后台执行，点位所属地图不符时不会直接套用当前场景坐标。
+
 ## FakeUID
 
 修改本地水印的 TextMeshPro 文本，不更改账号 UID 或网络数据。显示 UID 接受 1–256 个单行字符，
@@ -222,25 +219,24 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 保存项：替换启用状态、显示 UID、隐藏前缀及窗口尺寸。有效输入和窗口尺寸变化会后台保存。
 停止插件时通过 Game 线程恢复仍由插件替换的水印文字，再释放对象引用。
 
-## 伤害重放（Damage Replay）
+## 倍攻（Damage Multiplier）
 
-通过游戏完整伤害流程重复执行同一个伤害事件，不修改公式算出的伤害数值。次数表示整次游戏事件的执行次数，事件中的副作用也会一起重复。
-界面提供总开关、自己与最多两名在场队友的独立开关和每次命中的事件执行次数：0 抑制已识别的事件，1 保留一次原始执行，2 及以上重复执行。玩家伤害默认 10 次。
-队友开关和执行次数显示游戏内名字与显示 UID，按实际玩家 ID 保存；切换角色或名单重排不改变设置。离线玩家不显示为占位行，最近两名设置过的队友会保留设置；设置新队友时可替换离场玩家的记录。
-日服兼容资料通过运行时实体字段校验后，会显示怪物事件次数和受击对象选项。怪物来源识别只接受经实体元数据确认的 Monster、KiBoBoss、KiBoMonster；受击对象可分别选择自己和两名当前队友。怪物伤害默认 1 次，未识别的来源或目标继续走游戏原始流程。
-队友玩家设置按 player ID 保存；切换角色或名单重排不改变设置。名单尚未识别的玩家不会重放。未配置的旧队友次数沿用旧全局次数，明确保存的 0 会继续保持为 0。
+通过游戏完整伤害流程重放玩家的普通伤害，不修改原始伤害数值。
+界面提供总开关、自己与最多两名在场队友的独立开关，以及每次命中的总调用次数（1–1024，默认 10）；1 只保留原调用。
+队友开关显示游戏内名字和显示 UID，按实际玩家 ID 保存选择；切换角色或名单重排不改变选择。离线玩家不显示为占位行，最近两名设置过开关的队友会保留选择；设置新队友时可替换离场玩家的记录。
+新配置默认选择自己和两名队友，只重放已选择玩家同步到本机伤害流程的命中。名单尚未识别的玩家不会重放，本机未执行的远端命中无法重放。
 队友命中时先通过游戏原生 `WorldHelper.RequestEnterBattle` 请求把本机玩家登记为该目标的战斗参与者，沿用游戏的战斗关系、阵营与冷却检查。额外副本通过游戏 setter 清除复制继承的 `isRemote`，原始命中保留远端属性与来源归属。
 额外副本按目标的实际结算归属处理：本机结算时进入完整伤害流程；远端结算时先恢复复制方法遗漏的原命中战斗记录，再为每份副本通过 `CreateRelatedVerifyInfo` 生成独立的子记录，再交给游戏的 `BuffService.AddRemoteElement` 序列化并排队转发，保留队友的攻击来源。远端队友攻击无法通过常规 `BeforeExecute` 的本机攻击者检查，因此这些已收到的命中直接进入原生转发入口。
 每次启用后只读观察游戏的 `BattleService.AddHurtInfo` 和 `BattleService.AddBuffInfo`，分别记录本机扣血上报和副本远端转发请求的首次缺失、首次匹配，以及目标结算状态和入战请求状态。远端请求进入队列不代表服务器已经确认扣血。
-持续伤害等未校验元素类型和范围外来源只执行原调用。玩家来源对本机当前角色的伤害保留原始流程，怪物来源按受击对象选择处理。
+持续伤害等未校验元素类型、范围外来源和当前受控玩家自身受到的伤害只执行原调用。
 
-执行次数大于 0 时原伤害调用恰好一次；次数为 0 且身份与生命周期校验通过时抑制原事件。每份额外伤害都使用游戏对象池租借、游戏复制方法生成的新 uniqueId 与独立池身份，
+原伤害调用恰好一次。每份额外伤害都使用游戏对象池租借、游戏复制方法生成的新 uniqueId 与独立池身份，
 并保留当前碰撞、暴击随机值和攻击者位置输入；每次消费前先准备下一份，最多同时持有两份未消费副本。
 不会重用已经执行结束的元素，也不通过直接改 HP 或只制造飘字实现效果。受控玩家、接收者或副本生命周期变化时停止额外调用，
 交给伤害流程的副本由游戏回收，远端转发仅保留序列化协议对象，输入副本序列化后回池。兼容资料和元数据任一失配即停止绑定，元数据就绪后自动重试。
 
-设置继续通过 `damage-replay-settings` schema 1 保存，包含总开关、自己的开关与次数、最多两条按玩家 ID 关联的队友开关与次数，以及怪物事件次数和三名玩家各自的受击选择；Worker 落盘、停止补写、加载恢复。
-旧配置的 `replayCount` 作为尚未单独设置倍数的队友默认值，旧配置缺少 `selfReplayCount` 时沿用原倍数；`includeOtherPlayers` 仍作为新队友的开关默认值，自己默认开启。
+设置继续通过 `damage-replay-settings` schema 1 保存，新增 `selfEnabled` 和最多两条 `playerSelections`（玩家 ID、开关），Worker 落盘、停止补写、加载恢复。
+旧配置的 `includeOtherPlayers` 保留为未设置过的队友的默认值；旧配置缺少此字段时默认开启，自己默认开启，已有倍率与总开关继续保留。
 关闭窗口不关闭功能，可从管理页重新打开。窗口不显示说明、状态和统计；正常等待安静，真实故障分类去重写日志。
 停止会撤销 Hook、排空回调并释放 RuntimeType 的 GC handle。原生回归不代表当前游戏或服务器已经接受额外伤害。
 
@@ -282,17 +278,20 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 分支选择、回顾和暂停时不自动跳过。
 自动播放不自动选择分支。
 
+自动选择未锁定选项、跳过动画、关闭教学和跳过引导另有独立开关，也可手动跳过当前剧情、连续跳过、
+解除遮罩或执行剧情脱困。任务页支持推进当前追踪目标、停止请求、救援任务物件、查询和传送到目标位置。
+奖励页按邮件、图鉴、日常周常、成就、探索等类别领取已达标奖励，免费礼包只处理已确认无需货币的条目。
+
 剧情速度有独立开关，默认关闭；开启后使用绝对播放速度，范围 1–9 倍，默认 3 倍。
 原生 setter 同步更新时间轴、轨道和音频。关闭或停止时在 Game 线程恢复游戏配置的速度，
 回顾暂停和音频暂停状态保持不变。
 
-保存项：功能启用、解锁跳过、自动播放、自动跳过、速度开关与播放速度。
+保存项：功能启用、解锁跳过、自动播放、自动跳过、选项与动画处理、教学与引导处理、速度开关与播放速度。
 元数据稍后就绪时自动重试绑定；真实入口或形状不符时停止对应功能，失败原因写入宿主日志。
 
 ## Free Flight
 
 按镜头方向使用 `W/A/S/D` 水平移动，`Space` 上升，`Ctrl` 下降，穿墙开启时无输入悬停。
-窗口直接显示移动按键，左右 `Ctrl` 均可下降；飞行时角色使用站立／行走的支撑判定，避免停留在下坠动作。
 启用自由飞行时，屏蔽空格跳跃和长按空格触发的飞行坐骑自动召唤，空格仍用于上升；从坐骑界面选择指定坐骑上骑不受影响。
 默认关闭，按数字 `1` 左侧的反引号／波浪号键切换启用状态。点击窗口中的“切换快捷键”后按新键可改绑，
 按 `Backspace` 清除快捷键，按 `Esc` 取消改绑。启用状态、穿墙开关、飞行速度和快捷键由宿主持久化；
@@ -305,49 +304,9 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 ## God Mode
 
 通过插件管理器的开关控制，为当前受控英雄应用游戏自身的无敌元素，默认关闭。
-没有独立窗口或第二个启用开关；开关状态保存在宿主的 `plugin-enablement.json`。
+默认加载即启用，可在插件窗口关闭效果或配置快捷键；功能设置独立保存。
 角色或场景尚未就绪时自动等待；角色切换后重新绑定。
 停用时只移除本插件添加的效果，保留游戏已经拥有的同类效果。
-
-## SS_自动石磨（SS_AutoMill）
-
-需要家园里已有石磨。读取石磨自身的生产列表，只处理多品质配方（因此不含盐等矿石粉末），
-同品质的作物做出同品质的产物。两种模式：按作物设定目标份数，或按黑白名单处理允许的作物。
-石磨队列一次下一单，做完的产物自动领取；配方未解锁的作物显示「未解锁」并跳过。
-「家园物品」页列出背包里的家园物品及其 ID，方便查 ID。
-
-物品名称表随插件包提供，由 `tools/gen_home_items.py` 从解包数据生成，普通构建不执行生成器。
-源码来自 `LA-Sakuya/Cabbird` 的 `AzurPlugins/plugins/AutoMill`，作者 Azur，`AGPL-3.0-only`。
-
-## SS_自动捕捉（SS_Capture）
-
-与 SS_路线捕捉共用同一份源码，区别是不带路线定义：只有附近、指定全图、补充图鉴三种模式，
-没有路线规划。捕捉名单和杀戮名单可同时设置，闪光和特殊个体始终捕捉。
-它与 SS_路线捕捉、Kibo 捕捉、RarityScan 捕捉互斥，不能同时启用。
-
-源码来自 `LA-Sakuya/Cabbird` 的 `AzurPlugins/plugins/Capture`，作者 Azur，`AGPL-3.0-only`。
-
-## 角色模型放大（Character Scale）
-
-通过 `UnityEngine.Transform.localScale` 放大或缩小当前受控角色的模型，可用滑块、精确输入或小键盘
-方向键调整，倍率没有上限（只有防止矩阵除零的下限）。可选「相机随模型后退」，让相机跟着模型
-一起后退以保持屏幕上的大小。
-
-每个被缩放的模型各自记住原始尺寸，拍照模式的独立模型与大世界角色互不叠加，不会出现 2× 变 4×。
-窗口快捷键可自行绑定，默认不绑定。关闭或停止插件时恢复原始尺寸。
-
-只写引擎自身的 Transform 方法，按名称解析并校验签名，不携带任何固定游戏偏移。
-源码来自 `CabbirdAP/Cabbird` PR #42，`AGPL-3.0-only`。
-
-## 后台静音（Background Mute）
-
-在插件管理器中启用后生效，默认关闭。游戏窗口不在前台（例如切换到桌面或其他窗口）时，
-把本进程的音频会话静音；回到游戏窗口前台或停用插件时恢复。
-
-只改 Windows 音频会话的静音状态，不修改游戏内音量设置，也不影响存档。
-没有独立窗口或第二个开关；开关状态保存在宿主的 `plugin-enablement.json`。
-游戏尚未产生音频会话时保持待命，会话出现后按前台状态处理。
-启动时会清除上次会话遗留的静音状态，避免游戏下次启动无声。
 
 ## 必定暴击（Always Crit）
 
@@ -363,11 +322,11 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 
 镜头贴近角色或从角色身旁掠过时，游戏会把模型淡出甚至完全隐藏，用于近距离镜头避免遮挡观感。代价是视角切换时角色会突然半透明。
 
-启用后把相机的距离与角度阈值归零，这层淡出条件不再成立，角色始终保持可见。插件只写四个 `float` 阈值字段，不 Hook、不调用游戏方法；字段偏移通过 `cabbird.unity.metadata` 运行时解析，布局变化时报告不兼容而不是写坏内存。
+启用后把相机的距离与角度阈值归零，覆盖角色、NPC 与骑乘组。字段通过运行时元数据校验，布局不兼容时停止功能并记录原因。
 
 阈值在每帧写入，因为游戏会重新读取它们。类的定位与实例指针只解析一次并缓存，之后每帧仅校验缓存实例仍属于该类，避免每帧全场扫描。
 
-无保存项。
+保存项：启用状态。关闭、松开临时快捷键或停用插件时，恢复插件仍持有的原阈值。
 
 ## Collectibles
 
@@ -411,28 +370,26 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 方法或字段形状不匹配时停用对应处理并记录具体原因，不使用备用地址或猜测布局。
 日志会在运行图与命中数量变化时记录节点统计，并记录原生完成调用或状态变化；启动成功本身不代表已经完成谜题。
 
+玩法列表支持刷新、完成最近谜题、启动附近机制和领取奖励，也可指定玩法 ID 或地图对象 ID。
+自动完成与自动领奖分别设置，完成延迟单独保存；取消待结算或清空已尝试记录只影响当前会话。
+
 ## Auto Loot
 
 加载后打开“启用自动拾取”，按距离和分类处理附近可交互目标。
-白名单为 `ChestEnemyAction`、`SimpleCollectionAction`、`PickupAstraxiomAction`、`ChestTipsAction` 和
-`DefaultWorldInteractAction`，分类可分别关闭。距离可设为 1–200 米，默认 200 米，范围限于游戏已加载的交互对象。
+宝箱、采集物、星轴和默认交互分别开关，砍伐采矿另设距离与开关；默认交互可能触发非采集操作，默认关闭。
+拾取距离可设为 1–200 米，默认 200 米，范围限于游戏已加载的交互对象。
 
 交互管理器正常更新后，插件按配置距离筛选目标，经原生物品条件、战斗状态及玩家状态检查后触发原生交互事件，
-每轮最多发起一个目标，保留动画和带生命周期版本检查的交互回调。游戏界面阻止战斗操作时暂停拾取，避免打断材料确认等操作。
+每轮原生交互最多发起一个目标，保留动画和带生命周期版本检查的交互回调。游戏界面阻止战斗操作时暂停拾取，避免打断材料确认等操作。
 
-保存项：功能启用、距离与五类交互开关。
+散落物品按材料料理、奇波、货币、家园建筑、奇波蛋、装备、任务物品和采集工具八类筛选，书本与留声单独开关。
+可调整交互间隔和每次提交数量；探索工具正在执行自动探索或采集巡回时暂停，结束后继续。
+
+保存项：功能启用、两种距离、交互分类、物品分类、书本留声、间隔和每次提交数量。
 
 ## 更好的动作（BetterPose）
 
 可视化 3D 骨骼姿态编辑插件。可绑定当前受控角色或扫描附近角色与场景骨架，在游戏画面叠加绘制关节与三轴旋转环，直接左键拖拽调整姿态；支持双骨 IK（可选腿部锁定平面）、解剖学关节角度限制、左右镜像、撤销/重做、动画暂停与倍速、环绕预览相机，以及姿态 JSON 导入导出与骨架结构导出。
-
-编辑当前角色：打开「选择角色」，点击「选择当前主角」，在设置窗口外按住关节点左键拖动，拖拽开始时自动固定姿态并暂停正在播放的 MMD 动作
-拖动时滚轮控制前后深度，右键拖动关节点用于扭转；选中关节后拖动彩色旋转圈可调整各轴旋转
-点击「移动身体」后拖动三轴箭头可移动整个模型
-Delete 收起界面后仍显示已开启的骨骼点，便于检查姿态；再次按 Delete 显示菜单后继续编辑，隐藏界面时鼠标交还游戏
-固定姿态只控制骨骼与动画速度，攻击、技能、移动输入及特效仍由游戏处理；摆姿时松开游戏操作即可，恢复时取消「固定姿态」或使用「刷新动画」
-
-播放 MMD：先选择当前主角，再打开「MMD 动作」，选择 `.vmd` 动作或 `.vpd` 静态姿态，点击「载入动作」；`.vmd` 载入后点击「播放」。骨骼自动匹配，无需逐根选择；镜头和音乐可分别载入，参考骨架可先用默认预设。
 
 通过兼容资料与元数据校验入口后在 `UpdateSource.RunAfterLateUpdate` 后置写入姿态与环绕相机，停止或卸载插件时在 Game 线程恢复原始动画速度、骨骼姿态与相机控制。
 
@@ -448,56 +405,40 @@ Delete 收起界面后仍显示已开启的骨骼点，便于检查姿态；再�
 
 ## No Skill Cooldown
 
-清除角色、奇波连携、骑乘技能与冲刺的冷却并补满充能，在插件管理器中加载即生效，由宿主开关控制。
-每 100 ms 从游戏 EntityManager 的活体句柄列表重新查找角色、奇波和坐骑，不受宿主实体快照数量限制；无效句柄不参与处理。
+清除当前角色与奇波的技能冷却与充能，默认加载即生效，可在插件窗口开关或配置快捷键。
+关闭后停止后续清除，不回填已经清除的历史冷却。
 
-## 稀有度扫描（Rarity Scan）
+## Kibo 功能插件
 
-读取当前地图的野生奇波，按普通、异色、闪光、闪光异色、星彩和闪光星彩六类显示，可一键切换全部、普通或稀有奇波，并重置筛选。
-支持名字搜索与名字按钮、地图、来源、存活／已捕获状态和图鉴捕捉进度筛选，可优先列出尚未抓满的物种；没有结果的稀有度分类仍保留选项。
+在插件管理器中分别启用所需插件。战斗工具补充能量、隐身、捕捉冷却、脱战、怪物行为、杀戮光环与无限冲刺，
+无敌、暴击、倍攻和技能冷却继续使用各自插件。Buff 管理支持查看原生 Buff 的效果与剩余时间、收藏和单独停用。
 
-“扫描全图奇波”按区块传送并等待区域加载，另有夜间点位扫描、停止和清空当前地图记录。
-传送忙碌时等待当前请求，收到宿主的到达结果后才开始加载等待与扫描；完成或停止走图后请求返回起点，切图后取消旧地图任务。
-普通、夜间和 Boss 点位随包提供，地图记录保存于插件状态目录的 `rarity-scan-cache.json`。
+试用奇波提供本地奇波、因子、属性、皮肤、预设、编队与骑乘。奇波家园用于资料导出和放生：先扫描并筛选，
+确认名单后分批执行，仅将回执与仓库核对均确认移除的奇波计入成功，失败不会抹去此前成功结果。
+外观与角色试用提供主角衣柜、角色与奇波皮肤、宿舍外观和本地角色试用，支持记录保存、恢复、清除和角色属性设置。
 
-列表提供传送与捕捉，捕捉前重新寻找目标个体，使用当前选择的星结卡并走游戏的申请卡、捕捉、结束三段协议。
-只有服务器确认捕捉且结束协议成功才显示成功；捕捉失败、结束协议错误和背包已满分别处理。
-收集物目录扫描独立可选，默认关闭；扫描快捷键默认未绑定，可在插件窗口改绑。
+家园自动化可独立开启浇水、收获、补种、牧场与奖励，或执行一次农田操作、领取家园奖励。
+世界工具提供钓鱼、时间天气、战斗镜头、伤害数字、游戏界面、星脉恢复、迷雾、轮廓与常用界面入口。
+停用时在游戏线程恢复插件仍持有的临时状态。
 
-保存项：关键字、收集物扫描、稀有度与列筛选、名字搜索、地图显示范围、已捕获显示、捕捉进度排序、页码和扫描快捷键。
+路线捕捉提供附近、全图、图鉴和记录点模式，可分别设置捕捉与击杀名单，保存路线和等待参数。
+图像识别放生和制卡通过用户填写的外部命令运行，运行包不包含 Python 助手及其运行环境。
+使用这些操作前需要配置相应命令；原生捕捉和 HomeInventory 的原生放生不依赖 Python。
+执行时需要游戏在前台并关闭捕获鼠标的管理界面，停止任务或停用插件会取消助手进程。
 
-## 地图标记（Map Markers）
+地图标记负责探索点、蛋和每日宝箱的分类与逐个交互；稀有度扫描负责全地图奇波分组巡回、去重和按条件捕捉。
+扫描清单、临时目标与待确认操作不会作为下次启动的任务保存。
+探索工具另外提供十一类官方进度与明细、搜索、完成筛选、小地图最近目标指引和按分类自动探索。
+采集巡回可多选宝箱、谜题、采集物与奇波蛋，按关键词筛选并依次前往最近未访问目标。
+传送确认后等待落地与停留时间，目标消失时提前继续；可跳过当前点、重置访问记录或刷新区域。
+范围拾取和光环可与巡回组合，也可分别选择在空闲时执行。
 
-按分类、当前地图和完成状态筛选地图标记，默认隐藏已完成目标。列表包含探索目标、观景点、奇波蛋及宝箱，可查看世界坐标并传送；跨地图目标先请求游戏切图，场景就绪后再移动玩家。
+## Lua Console
 
-奇波蛋保留全表候选刷新点和当前实际对象，支持单个拾取、按当前筛选逐个拾取及随时停止。宝箱支持单个或批量原生交互，服务器错误码、奖励明细及背包变化写入日志；只有确认奖励回执，或原生交互后完成状态和背包增长同时成立，才计为成功，箱子消失或 code 0 本身不算领取成功。
-
-空闲时复用列表快照，标记每页最多绘制 100 项，拾取状态每秒最多轮询 4 次，背包每秒观察一次。筛选和页码通过宿主保存，扫描诊断在 Worker 写入 `map-markers-dump.json`。
-
-每日宝箱支持全表候选点与当前轮次的动态宝箱；已有动态记录时优先使用实际名单，切图就绪后以该地图本轮名单替换尚未执行的坐标队列。
-跳过空点、已完成目标和宝箱怪，保留已完成进度与其他地图的队列；观景点使用独立分类。
-
-## 试用奇波（Trial Kibo）
-
-在插件管理器中启用后，通过点选或手动输入生成本地试用奇波，可调整等级、好感、源脉、六维资质、特征、因子、特殊外观、皮肤和家园天赋，并保存四组预设。支持装备到当前角色或编队槽、恢复原编队、骑乘与下马、充满连携能量及触发破甲技。
-
-快捷键开关控制 `F6` 骑乘、`F7` 充能、`F8` 破甲，仅在游戏处于前台时响应。试用数据及战斗表现只在本地生效，不产生服务端认可的真实伤害。
-
-插件源码及初始表数据已纳入 `plugins/TrialKibo/`，运行根目录的 `build.cmd` 即可与其他内建插件一起编译和安装，无需另行克隆插件。列表读取随包的 `assets/`，按需导出的表和诊断写入插件目录的 `out/`；“刷新列表”在 Worker 重新读取 `out/` 的表数据，删除覆盖文件后恢复随包数据。
-
-设置和四组预设由宿主配置服务保存，首次使用时导入已有的 `trial-kibo.cfg`。保存预设同时导出插件目录下的 `preset_1.cfg` 至 `preset_4.cfg`；加载时优先重新读取对应旧文件，文件不存在时使用宿主保存的预设，可与原插件交换预设。选择器中的物种、特征、因子和特殊外观会同步到旧文件字段，文件读写在 Worker 执行。
-
-源码来自 `2572769996/TrialKibo` 的 `3ce884df52ed8fc35828cb01aa1c3f9e75392aff`，保留原作者 `W//Z` 与 manifest 中的原始许可证标记。
-
-## SS_路线捕捉（RouteCapture）
-
-在插件管理器启用后选择附近、全图、补充图鉴或记录点模式。捕捉名单和杀戮名单可以同时设置，同名目标优先捕捉；特殊个体不进入杀戮名单，开启“只记录特殊个体”后仅记录位置。
-
-路线页按当前地图的族、进化线、系别或整张地图选取点位，可筛选野生、固定敌人、随机敌人和首领。规划会替换当前地图的记录点并保留其他地图，最多保存 500 个点；可选择把规划的物种同步到捕捉或杀戮名单，超过 40 个名字时保留原名单。支持手动记点、单点传送、删除与清空，以及轮次刷新等待、到点载入等待和停止后保留倒计时。
-
-星结卡可自动选择或指定允许的卡种，另有附近列表、协议诊断、捕捉历史和特殊个体记录。完整点位表及 Lua 已随源码和插件包提供，根目录 `build.cmd` 会一起编译，无需外部数据目录。日服名称优先读取游戏表，未知图鉴只有确认物种且客户端可捕捉时才按对应开关尝试；普通个体已知图鉴为 0 仍可捕捉。
-
-源码来自 `LA-Sakuya/Cabbird` 提交 `097f60f4c5228c42ec6f83b9bbf930ca4fac15ba`，保留作者 Azur 的 `AGPL-3.0-only` 许可。作者此插件不包含自动放生、制卡或挂机挖矿。
+在宿主设置中启用开发者模式后加载 Lua Console，将脚本放到
+`Cabbird/state/plugins/cabbird.lua-console/debug.lua`，点击“运行”。文件由后台读取，
+随后在游戏线程执行，返回值显示在窗口中。取消只作用于读取和排队阶段，不中断已进入游戏 Lua 的同步调用。
+不会自动运行脚本，也不随运行包分发用户脚本。
 
 ## 插件包更新
 

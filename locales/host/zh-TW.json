@@ -128,7 +128,6 @@
     "unity.level.core_only": "僅核心",
     "unity.level.partial": "部分可用",
     "unity.level.supported": "支援",
-    "unity.feature.on_demand": "按需繫結",
     "operation.starting_plugin": "正在啟動插件",
     "operation.stopping_plugin": "正在停止插件",
     "operation.reloading_plugin": "正在重新載入插件",
@@ -560,6 +559,7 @@
     "launcher.section.about": "關於",
     "launcher.about.github": "GitHub",
     "launcher.about.discord": "Discord",
-    "settings.option.traditional_chinese": "繁體中文"
+    "settings.option.traditional_chinese": "繁體中文",
+    "unity.feature.on_demand": "按需繫結"
   }
 }

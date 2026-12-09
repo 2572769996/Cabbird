@@ -19,7 +19,7 @@
       "name": "skipPermission",
       "candidates": [
         {
-          "entry": "48 83 EC 28 80 3D 91 CD 7A 0B 00 75 13 48 8D 0D 74 AB 34 0B E8 77 1D 15",
+          "entry": "48 83 EC 28 80 3D 91 CD 7A 0B 00 75 13 48 8D 0D 74 AB 34 0B E8 77 1D 15 FB C6 05 7C CD 7A 0B 01 48 8B 0D 61 AB 34 0B F6 41 53 20 74 0B 48 8B 41 60 48 83 C4 28 48 FF E0 32 C0 48 83 C4 28 C3 CC",
           "values": {
             "rva": 101063856
           }
@@ -30,7 +30,7 @@
       "name": "pageCanSkip",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D 37 1F C8 0C 00 48 8B D9 75 13 48 8D 0D 27 25 52",
+          "entry": "40 53 48 83 EC 20 80 3D 37 1F C8 0C 00 48 8B D9 75 13 48 8D 0D 27 25 52 0C E8 E2 8A 63 FC C6 05 1F 1F C8 0C 01 48 8B 15 14 25 52 0C F6 42 53 20 74 0F 48 8B 42 60 48 8B CB 48 83 C4 20 5B 48 FF",
           "values": {
             "rva": 79146816
           }
@@ -41,7 +41,7 @@
       "name": "pageCanSkipToPermission",
       "candidates": [
         {
-          "entry": "48 83 EC 28 80 3D 91 CD 7A 0B 00 75 13 48 8D 0D 74 AB 34 0B E8 77 1D 15",
+          "entry": "48 83 EC 28 80 3D 91 CD 7A 0B 00 75 13 48 8D 0D 74 AB 34 0B E8 77 1D 15 FB C6 05 7C CD 7A 0B 01 48 8B 0D 61 AB 34 0B F6 41 53 20 74 0B 48 8B 41 60 48 83 C4 28 48 FF E0 32 C0 48 83 C4 28 C3 CC",
           "values": {
             "rva": 79146816
           },
@@ -53,7 +53,7 @@
       "name": "autoPlay",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D AE 16 7B 0B 00 48 8B D9 75 1F 48 8D 0D 4F F0 1D",
+          "entry": "40 53 48 83 EC 20 80 3D AE 16 7B 0B 00 48 8B D9 75 1F 48 8D 0D 4F F0 1D 0B E8 62 66 15 FB 48 8D 0D 53 C9 33 0B E8 56 66 15 FB C6 05 8A 16 7B 0B 01 48 8B 15 40 C9 33 0B F6 42 53 20 74 0F 48 8B",
           "values": {
             "rva": 101045184
           }
@@ -64,7 +64,7 @@
       "name": "pageCheckAuto",
       "candidates": [
         {
-          "entry": "40 57 48 83 EC 30 80 3D EB C6 C8 0C 00 48 8B F9 75 37 48 8D 0D 2F A8 48",
+          "entry": "40 57 48 83 EC 30 80 3D EB C6 C8 0C 00 48 8B F9 75 37 48 8D 0D 2F A8 48 0C E8 C2 32 64 FC 48 8D 0D 2B 92 50 0C E8 B6 32 64 FC 48 8D 0D 57 2A 50 0C E8 AA 32 64 FC 48 8D 0D 53 54 79 0C E8 9E 32",
           "values": {
             "rva": 79103840
           }
@@ -75,7 +75,7 @@
       "name": "pageCheckAutoToAutoPlay",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D AE 16 7B 0B 00 48 8B D9 75 1F 48 8D 0D 4F F0 1D",
+          "entry": "40 53 48 83 EC 20 80 3D AE 16 7B 0B 00 48 8B D9 75 1F 48 8D 0D 4F F0 1D 0B E8 62 66 15 FB 48 8D 0D 53 C9 33 0B E8 56 66 15 FB C6 05 8A 16 7B 0B 01 48 8B 15 40 C9 33 0B F6 42 53 20 74 0F 48 8B",
           "values": {
             "rva": 79103840
           },
@@ -87,7 +87,7 @@
       "name": "storySpeed",
       "candidates": [
         {
-          "entry": "48 89 54 24 10 53 48 83 EC 20 80 3D B0 1F 7B 0B 00 48 8B D9 75 5B 48 8D",
+          "entry": "48 89 54 24 10 53 48 83 EC 20 80 3D B0 1F 7B 0B 00 48 8B D9 75 5B 48 8D 0D B3 63 02 0B E8 5E 6F 15 FB 48 8D 0D E7 11 33 0B E8 52 6F 15 FB 48 8D 0D 33 F9 1D 0B E8 46 6F 15 FB 48 8D 0D 0F AA 33",
           "values": {
             "rva": 101042880
           }
@@ -98,7 +98,7 @@
       "name": "refreshPlaySpeed",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 30 80 3D 38 FB 79 0B 00 48 8B D9 75 13 48 8D 0D D7 46 03",
+          "entry": "40 53 48 83 EC 30 80 3D 38 FB 79 0B 00 48 8B D9 75 13 48 8D 0D D7 46 03 0B E8 72 4A 14 FB C6 05 20 FB 79 0B 01 48 8B 05 C4 46 03 0B F6 40 53 20 74 0F 48 8B D0 48 8B CB 48 83 C4 30 5B 48 FF 60",
           "values": {
             "rva": 101117872
           }
@@ -109,7 +109,7 @@
       "name": "refreshToStorySpeed",
       "candidates": [
         {
-          "entry": "48 89 54 24 10 53 48 83 EC 20 80 3D B0 1F 7B 0B 00 48 8B D9 75 5B 48 8D",
+          "entry": "48 89 54 24 10 53 48 83 EC 20 80 3D B0 1F 7B 0B 00 48 8B D9 75 5B 48 8D 0D B3 63 02 0B E8 5E 6F 15 FB 48 8D 0D E7 11 33 0B E8 52 6F 15 FB 48 8D 0D 33 F9 1D 0B E8 46 6F 15 FB 48 8D 0D 0F AA 33",
           "values": {
             "rva": 101117872
           },
@@ -121,7 +121,7 @@
       "name": "storyManager",
       "candidates": [
         {
-          "entry": "48 83 EC 28 80 3D 6A AC 4F 0B 00 75 1F 48 8D 0D 1C EB D2 0A E8 C7 D9 E9",
+          "entry": "48 83 EC 28 80 3D 6A AC 4F 0B 00 75 1F 48 8D 0D 1C EB D2 0A E8 C7 D9 E9 FA 48 8D 0D 78 77 E0 0A E8 BB D9 E9 FA C6 05 49 AC 4F 0B 01 48 8B 0D FD EA D2 0A F6 41 53 20 74 0B 48 8B 41 60 48 83 C4",
           "values": {
             "rva": 103899232
           }
@@ -132,7 +132,7 @@
       "name": "storySection",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D D2 C9 7A 0B 00 48 8B D9 75 1F 48 8D 0D 6F 3D FF",
+          "entry": "40 53 48 83 EC 20 80 3D D2 C9 7A 0B 00 48 8B D9 75 1F 48 8D 0D 6F 3D FF 0A E8 B2 19 15 FB 48 8D 0D 53 C4 34 0B E8 A6 19 15 FB C6 05 AE C9 7A 0B 01 48 8B 15 40 C4 34 0B F6 42 53 20 74 0F 48 8B",
           "values": {
             "rva": 101064816
           }
@@ -143,7 +143,7 @@
       "name": "sectionSpeed",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D B4 B8 79 0B 00 48 8B D9 75 13 48 8D 0D 07 EB 03",
+          "entry": "40 53 48 83 EC 20 80 3D B4 B8 79 0B 00 48 8B D9 75 13 48 8D 0D 07 EB 03 0B E8 02 08 14 FB C6 05 9C B8 79 0B 01 48 8B 15 F4 EA 03 0B F6 42 53 20 74 0F 48 8B 42 60 48 8B CB 48 83 C4 20 5B 48 FF",
           "values": {
             "rva": 101134880
           }
@@ -154,7 +154,7 @@
       "name": "setPlaySpeed",
       "candidates": [
         {
-          "entry": "48 89 5C 24 20 44 88 44 24 18 F3 0F 11 4C 24 10 48 89 4C 24 08 56 57 41",
+          "entry": "48 89 5C 24 20 44 88 44 24 18 F3 0F 11 4C 24 10 48 89 4C 24 08 56 57 41 56 48 83 EC 70 0F 29 74 24 60 45 0F B6 F0 0F 28 F1 48 8B F1 80 3D 5C D8 79 0B 00 75 43 48 8D 0D 2C D1 23 0B E8 9F 27 14",
           "values": {
             "rva": 101126752
           }
@@ -165,7 +165,7 @@
       "name": "setAudioSpeed",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 30 80 3D 43 E3 79 0B 00 48 8B D9 0F 29 74 24 20 0F 28 F1",
+          "entry": "40 53 48 83 EC 30 80 3D 43 E3 79 0B 00 48 8B D9 0F 29 74 24 20 0F 28 F1 75 2B 48 8D 0D 07 D6 05 0B E8 7A 32 14 FB 48 8D 0D 7B 68 03 0B E8 6E 32 14 FB 48 8D 0D 2F D9 2A 0B E8 62 32 14 FB C6 05",
           "values": {
             "rva": 101124000
           }
@@ -176,7 +176,7 @@
       "name": "refreshToSetPlaySpeed",
       "candidates": [
         {
-          "entry": "48 89 5C 24 20 44 88 44 24 18 F3 0F 11 4C 24 10 48 89 4C 24 08 56 57 41",
+          "entry": "48 89 5C 24 20 44 88 44 24 18 F3 0F 11 4C 24 10 48 89 4C 24 08 56 57 41 56 48 83 EC 70 0F 29 74 24 60 45 0F B6 F0 0F 28 F1 48 8B F1 80 3D 5C D8 79 0B 00 75 43 48 8D 0D 2C D1 23 0B E8 9F 27 14",
           "values": {
             "rva": 101117872
           },
@@ -188,7 +188,7 @@
       "name": "setPlaySpeedToAudio",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 30 80 3D 43 E3 79 0B 00 48 8B D9 0F 29 74 24 20 0F 28 F1",
+          "entry": "40 53 48 83 EC 30 80 3D 43 E3 79 0B 00 48 8B D9 0F 29 74 24 20 0F 28 F1 75 2B 48 8D 0D 07 D6 05 0B E8 7A 32 14 FB 48 8D 0D 7B 68 03 0B E8 6E 32 14 FB 48 8D 0D 2F D9 2A 0B E8 62 32 14 FB C6 05",
           "values": {
             "rva": 101126752
           },
@@ -200,7 +200,7 @@
       "name": "storyPage",
       "candidates": [
         {
-          "entry": "48 83 EC 28 80 3D 95 1D 7B 0B 00 75 5B 48 8D 0D 8C 61 02 0B E8 37 6D 15",
+          "entry": "48 83 EC 28 80 3D 95 1D 7B 0B 00 75 5B 48 8D 0D 8C 61 02 0B E8 37 6D 15 FB 48 8D 0D E0 20 0A 0B E8 2B 6D 15 FB 48 8D 0D 64 B3 33 0B E8 1F 6D 15 FB 48 8D 0D B8 FA 28 0B E8 13 6D 15 FB 48 8D 0D",
           "values": {
             "rva": 101043440
           }
@@ -211,7 +211,7 @@
       "name": "redirectSkip",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D F5 D1 7A 0B 00 48 8B D9 75 13 48 8D 0D 1F A4 34",
+          "entry": "40 53 48 83 EC 20 80 3D F5 D1 7A 0B 00 48 8B D9 75 13 48 8D 0D 1F A4 34 0B E8 A2 21 15 FB C6 05 DD D1 7A 0B 01 48 8B 15 0C A4 34 0B F6 42 53 20 74 0F 48 8B 42 60 48 8B CB 48 83 C4 20 5B 48 FF",
           "values": {
             "rva": 101062784
           }
@@ -222,7 +222,7 @@
       "name": "skipCurrentStory",
       "candidates": [
         {
-          "entry": "40 53 48 83 EC 20 80 3D B2 2D C8 0C 00 48 8B D9 75 13 48 8D 0D EF F9 51",
+          "entry": "40 53 48 83 EC 20 80 3D B2 2D C8 0C 00 48 8B D9 75 13 48 8D 0D EF F9 51 0C E8 52 99 63 FC C6 05 9A 2D C8 0C 01 48 8B 05 DC F9 51 0C 48 8B CB F6 40 53 20 74 0C 48 8B D0 48 83 C4 20 5B 48 FF 60",
           "values": {
             "rva": 79143120
           }

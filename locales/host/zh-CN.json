@@ -128,7 +128,6 @@
     "unity.level.core_only": "仅核心",
     "unity.level.partial": "部分可用",
     "unity.level.supported": "支持",
-    "unity.feature.on_demand": "按需绑定",
     "operation.starting_plugin": "正在启动插件",
     "operation.stopping_plugin": "正在停止插件",
     "operation.reloading_plugin": "正在重新加载插件",
@@ -327,7 +326,6 @@
     "settings.interface.language_hint": "重启 Cabbird 后生效",
     "settings.option.english": "English",
     "settings.option.simplified_chinese": "简体中文",
-    "settings.option.traditional_chinese": "繁体中文",
     "settings.restart_required": "需要重启",
     "settings.ui_rebuild": "重建界面",
     "settings.updates.channel_hint": "筛选兼容的目录和更新候选项",
@@ -560,6 +558,8 @@
     "launcher.update.baidu": "百度网盘",
     "launcher.section.about": "关于",
     "launcher.about.github": "GitHub",
-    "launcher.about.discord": "Discord"
+    "launcher.about.discord": "Discord",
+    "settings.option.traditional_chinese": "繁体中文",
+    "unity.feature.on_demand": "按需绑定"
   }
 }

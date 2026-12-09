@@ -2,6 +2,8 @@
   "schemaVersion": 1,
   "locale": "zh-TW",
   "messages": {
+    "label.count": "{0} ({1})",
+    "hotkeys.unavailable": "請選擇其他快捷鍵",
     "window.title": "收集物",
     "plugin.description": "掃描當前已準備地圖的靜態目標，再逐個傳送並呼叫已支援的原生收集互動僅本次目標匹配的伺服器完成與獎勵回包計為已收集",
     "settings.chests": "寶箱",
@@ -73,6 +75,17 @@
     "queue.map_invalid": "地圖已變化或掃描尚未完成，請重新掃描後繼續",
     "route.already_complete": "原已完成，已跳過",
     "route.not_spawned": "當前未生成，獎勵未確認",
-    "log.target_result": "收集目標結果：{0}"
+    "log.target_result": "收集目標結果：{0}",
+    "hotkeys.title": "快捷鍵",
+    "hotkeys.listening": "按下按鍵",
+    "hotkeys.clear": "清除",
+    "hotkeys.control": "Ctrl",
+    "hotkeys.shift": "Shift",
+    "hotkeys.alt": "Alt",
+    "hotkeys.super": "Super",
+    "hotkeys.hold": "按住",
+    "hotkeys.unbound": "未綁定",
+    "hotkeys.key-code": "按鍵 {0}",
+    "hotkeys.mouse": "滑鼠 {0}"
   }
 }

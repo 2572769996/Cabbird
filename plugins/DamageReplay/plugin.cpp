@@ -397,7 +397,7 @@ void PrepareCompatibility(const Host& services) {
             Publish("status.monster-profile", "Monster damage controls unavailable: {0}", error.what());
         }
     } else if (has_entity_data || has_entity_type) {
-        Publish("status.monster-profile", "Monster damage controls unavailable: JP entity metadata is incomplete.");
+        Publish("status.monster-profile", "Monster damage controls unavailable: {0}", "JP entity metadata is incomplete");
     }
     std::array<std::uintptr_t, NativeCount> native{};
     const char* symbols[]{"rent", "free", "copy", "collision", "critical", "cache", "performance"};

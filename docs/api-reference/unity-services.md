@@ -330,10 +330,25 @@ Worker 负责。返回失败或超时会隔离该 generation 并保留 DLL/conte
 `NO_CLIP_VELOCITY` 要求零 flags，使用原生 Move 的时间步从当前位置积分请求速度，
 通过原生 SetPosition 同步控制器、刚体与 Transform，不执行碰撞扫掠、移动限制、贴地和穿透修正，
 清除累计外力及碰撞结果，并复用 Hold 的位置回退抑制；无输入时悬停。
-`NO_CLIP_VELOCITY` 和带 `FREE_GROUND` 的速度请求还为当前受控角色的上层移动状态提供地面支撑判定，
-并阻止其 `Fsm.Jump` 发起跳跃，让上升输入不再进入跳跃／下坠动作；原生物理地面结果、网络同步与传送仍按游戏处理。
-这些判定遵循相同的请求优先级和身份校验，释放请求立即恢复。
 其他组件和没有请求时执行原运动逻辑。绝对位置传送仍使用 player-teleport 的严格确认。
 
 场景和受控对象身份变化使旧请求失效。插件必须在动作完成、失败、取消、关闭时 release；Scope 停止会自动撤销遗漏的请求。
 宿主不调用插件回调；原生 Hook 由适配器 generation 持有、排空后移除，临时检查标志在原生回调返回前恢复。
+
+## 13. IL2CPP v2 与方法 Hook
+
+`cabbird.unity.il2cpp` 版本 2 保留版本 1 服务前缀，增加 `with_runtime_v2`。
+回调收到的 `CabbirdIl2CppApiV2` 包含未改动的 `v1` 表和对象分配、字段写入、数组创建、
+类型尺寸与虚方法等运行时导出。调用前检查外层 `struct_size`、`api_version` 和所需函数指针。
+表只在当前同步回调中借用，不能保存在插件 context 或供后续 Hook 回调使用；跨回调对象仍需 GC 根。
+
+[`cabbird.unity.method-hook`](../../include/cabbird/sdk/services/unity_method_hook.h) 要求 `interop-hook`，
+按完整模块、类型和方法形状请求 `create`。宿主在 Lifecycle 加载活动 Unity Profile，
+在 Game 校验入口字节和 dispatch 指令证据。AOT 使用函数 Hook；共享解释器只替换该方法的已验证派发槽位，
+不修改共用解释器函数体。插件不读取 `MethodInfo` 或派发表的内部布局。
+
+创建时提供存活至撤销完成的 `passthrough` 存储，宿主在启用入口前发布原函数地址。
+每次 detour，包括仅透传原函数的路径，都必须按 `begin_callback` / `end_callback` 配对持有 lease。
+需要调用 IL2CPP 时，通过该 lease 调用方法 Hook 服务的 `with_runtime` 借用局部 v2 表；
+后台 detour 不能取得 Game runtime，只能透传。`refresh` 失配后按不可用处理，直到撤销并重新创建。
+`release` 与 Scope 停止均先关闭来源、排空回调，再移除资源；失败保留资源并隔离该代插件。

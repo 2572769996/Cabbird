@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "id": "cabbird.trial-kibo",
+  "id": "wz.trial-kibo",
   "name": "Trial Kibo",
   "author": "W//Z",
   "license": "unspecified",
@@ -33,8 +33,12 @@
       "minVersion": 1
     },
     {
-      "id": "cabbird.unity.il2cpp",
+      "id": "cabbird.input",
       "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
     },
     {
       "id": "cabbird.game-lifecycle",
@@ -59,14 +63,20 @@
     {
       "id": "cabbird.json",
       "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.method-hook",
+      "minVersion": 1
     }
   ],
   "capabilities": [
     "ui",
     "ui-window",
+    "input",
     "unity-il2cpp",
     "configuration",
     "scheduler",
-    "json"
+    "json",
+    "interop-hook"
   ]
 }
