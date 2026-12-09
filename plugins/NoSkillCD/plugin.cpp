@@ -678,7 +678,7 @@ CabbirdStatusV1 CABBIRD_CALL runtime_tick(void* user, const CabbirdIl2CppApiV1* 
             !api->il2cpp_type_get_name || !api->il2cpp_free || !api->il2cpp_object_unbox ||
             !api->il2cpp_field_get_type || !api->il2cpp_method_get_flags ||
             !api->il2cpp_image_get_name || !api->il2cpp_class_is_assignable_from ||
-            !api->il2cpp_field_get_flags)
+            !api->il2cpp_field_get_flags || !api->il2cpp_field_static_get_value)
             return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {}};
 
         if (!ctx->metadata_ok.load(std::memory_order_relaxed)) {
