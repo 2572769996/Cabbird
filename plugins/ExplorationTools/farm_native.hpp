@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <span>
 #include <vector>
 
@@ -36,7 +37,7 @@ class NativeWorkers final {
     static constexpr const char* kMap="Azur.Gameplay.World.Service.Map.MapService";
     static constexpr const char* kObjectType="Lens.Gameplay.Modules.Azur.EWorldObjectType";
     static constexpr const char* kInteractType="Protocal.Cs.WorldObjInteractType";
-    struct Node { std::int32_t id{};Vec3 position{};int tool{},steps{1};bool needActive{}; };
+    struct Node { std::int32_t id{};Vec3 position{};int tool{},steps{1};bool needActive{},dynamic{}; };
     struct BreakMeta { int tool{},steps{1}; };
     struct Pending { Node node;int tool{},config{},steps{1};double at{}; };
     struct Request { std::int32_t id{};double sent{};Inbox reply; };
@@ -56,6 +57,38 @@ public:
     bool AuraNative() const noexcept { return loaded_; }
     bool Owned() const noexcept { return errorSet_||!requests_.empty()||aura_.Owned(); }
     WorkerStats Stats() const noexcept { return stats_; }
+    // Diagnostics for the traversal: why the pickup worker did or did not collect a target.
+    std::string Note(std::int32_t id) const {
+        if(const auto found=notes_.find(id);found!=notes_.end())return found->second;
+        const auto in=[&](const std::vector<Node>& nodes){return std::any_of(nodes.begin(),nodes.end(),[&](const Node& node){return node.id==id;});};
+        if(!cacheReady_)return "pickup cache not built yet";
+        const bool tracked=in(items_)||in(breaks_)||in(chests_)||in(oculi_)||in(live_)||in(liveEggs_);
+        if(!tracked)return "not tracked by the pickup worker";
+        if(pending_.contains(id))return "breaking in progress";
+        if(tried_.contains(id))return "interaction sent, target still present";
+        return "tracked, never attempted (out of range, inactive or option off)";
+    }
+    // The kibo eggs loaded near a point, with what the pickup worker knows about each of them.
+    std::string NearbyEggs(const Vec3& point,double radius=12) const {
+        std::string text;int count{};
+        for(std::size_t i{};i<liveEggs_.size();++i){
+            const auto& node=liveEggs_[i];
+            if(Squared(node.position,point)>radius*radius)continue;
+            if(count++)text+="; ";
+            text+="entity "+std::to_string(i<liveEggEntities_.size()?liveEggEntities_[i]:0)+" id "+std::to_string(node.id)+
+                " at "+std::to_string(static_cast<int>(std::sqrt(Squared(node.position,point))))+"m";
+            if(node.id>0)text+=": "+Note(node.id);
+        }
+        return count?text:"none loaded";
+    }
+    bool Loading(std::int32_t id) const {
+        const auto found=notes_.find(id);
+        return found!=notes_.end()&&found->second.starts_with("world unit not loaded");
+    }
+    bool Hopeless(std::int32_t id) const {
+        const auto found=notes_.find(id);
+        return found!=notes_.end()&&(found->second.starts_with("unsupported")||found->second.starts_with("missing collection tool"));
+    }
     void SetExcluded(std::span<const std::int32_t> ids) { excluded_={ids.begin(),ids.end()}; }
     std::vector<std::int32_t> ActiveIds(std::int32_t currentScene) const {
         if(currentScene!=city_)return {};
@@ -208,10 +241,13 @@ private:
     }
     void BindEnums(Runtime& r) {
         if(enumsReady_)return;
-        for(const char* name:{"Item","KiboEgg","Wumi","BreakableItem","TreasureChest","Chest","ChestWooden","ChestSilver","ChestIron","ChestGold","PuzzleChestItem","ChestEnemies","Oculus"})
-            objectTypes_.emplace(name,r.Enum(kObjectType,name));
+        // Clients differ in which object types they define (the global client has no TreasureChest):
+        // bind the names this client has and skip the rest instead of failing the whole collection.
+        for(const char* name:{"Item","KiboEgg","Wumi","BreakableItem","PlayableBreakableItem","TreasureChest","Chest","ChestWooden","ChestSilver","ChestIron","ChestGold","PuzzleChestItem","ChestEnemies","Oculus"})
+            if(r.TryField(kObjectType,name,kObjectType,true))objectTypes_.emplace(name,r.Enum(kObjectType,name));
         normal_=r.Enum(kInteractType,"InteractNormal");collect_=r.Enum(kInteractType,"InteractCollectTool");attacked_=r.Enum(kInteractType,"InteractAttacked");
-        for(const char* name:{"TreasureChest","Chest","ChestWooden","ChestSilver","ChestIron","ChestGold","PuzzleChestItem","ChestEnemies"})chestTypes_.insert(objectTypes_.at(name));
+        for(const char* name:{"TreasureChest","Chest","ChestWooden","ChestSilver","ChestIron","ChestGold","PuzzleChestItem","ChestEnemies"})
+            if(const auto found=objectTypes_.find(name);found!=objectTypes_.end())chestTypes_.insert(found->second);
         enumsReady_=true;
     }
     void Build(Runtime& r,Object* map,std::int32_t city,double now) {
@@ -219,7 +255,9 @@ private:
         std::vector<Node> items,breaks,chests,oculi;
         std::set<std::int32_t> chestSeen;
         const auto scan=[&](const char* name,std::vector<Node>& output,bool needActive=false,bool resource=false){
-            auto type=objectTypes_.at(name);
+            const auto known=objectTypes_.find(name);
+            if(known==objectTypes_.end())return;
+            auto type=known->second;
             auto* ids=r.Invoke(r.Method(kMap,"GetObjectsIdByType","System.Collections.Generic.List<System.Int32>",{"System.Int32",kObjectType}),map,{&city,&type});
             for(const auto id:r.Ints(ids)){
                 if(id<=0)continue;
@@ -229,14 +267,32 @@ private:
                 Node node{id,Position(r,Get(r,row,"Position","UnityEngine.Vector3")),0,1,needActive};
                 if(resource){
                     const auto meta=Metadata(r,Property<std::int32_t>(r,row,"spawnerId","System.Int32"));
-                    if(!meta)continue;node.tool=meta->tool;node.steps=meta->steps;
+                    if(!meta){notes_[id]="unsupported resource (no breakable template or tool type out of range)";continue;}node.tool=meta->tool;node.steps=meta->steps;
                 }
                 if(&output==&chests&&!chestSeen.insert(id).second)continue;
                 output.push_back(node);
             }
         };
         for(const char* name:{"Item","KiboEgg","Wumi"})scan(name,items);
+        // Respawning kibo eggs stand at reborn positions and are not rows of TDWorldmap, so the scan
+        // above misses them although the traversal visits them: track them for pickup as well.
+        if(const auto egg=objectTypes_.find("KiboEgg");egg!=objectTypes_.end()){
+            auto type=egg->second;
+            const auto* reborn=r.TryMethod(kMap,"GetObjectsIdByTypeFromRebornPos","System.Collections.Generic.List<System.Int32>",{kObjectType});
+            auto* mapManager=r.Invoke(r.Method(kWorld,"get_WorldMapMgr","Azur.Gameplay.World.WorldMapMgr",{},true));
+            const auto* create=mapManager?r.TryMethod(ClassOf(r,mapManager),"GetWorldMapCreatePos","System.Boolean",{"System.Int32","UnityEngine.Vector3&"}):nullptr;
+            std::set<std::int32_t> have;for(const auto& node:items)have.insert(node.id);
+            if(reborn&&create)for(const auto id:r.Ints(r.Invoke(reborn,map,{&type}))){
+                if(id<=0||have.contains(id))continue;
+                std::int32_t wanted=id;Vec3 point{};
+                if(!r.Value<bool>(r.Invoke(create,mapManager,{&wanted,&point}))||!std::isfinite(point.x)||!std::isfinite(point.y)||!std::isfinite(point.z)||
+                   (point.x==0&&point.y==0&&point.z==0))continue;
+                Node node{id,point,0,1,false};node.dynamic=true;items.push_back(node);have.insert(id);
+            }
+        }
         scan("BreakableItem",breaks,false,true);
+        // The traversal visits PlayableBreakableItem (a BreakableItem subclass) under Resources; collect it too.
+        scan("PlayableBreakableItem",breaks,false,true);
         for(const char* name:{"TreasureChest","Chest","ChestWooden","ChestSilver","ChestIron","ChestGold","PuzzleChestItem","ChestEnemies"})
             scan(name,chests,std::string_view(name)=="TreasureChest"||std::string_view(name)=="PuzzleChestItem"||std::string_view(name)=="ChestEnemies");
         auto* manager=r.Invoke(r.Method(kWorld,"get_WorldMapMgr","Azur.Gameplay.World.WorldMapMgr",{},true));
@@ -264,7 +320,9 @@ private:
     }
     void LiveChests(Runtime& r,double now) {
         if(liveReady_&&now-liveAt_<1)return;
-        std::vector<Node> result;
+        std::vector<Node> result,eggs;std::vector<std::int32_t> eggEntities;
+        std::optional<std::int32_t> eggType;
+        if(const auto found=objectTypes_.find("KiboEgg");found!=objectTypes_.end())eggType=found->second;
         auto* all=r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.EntityManager","GetAllEntities","System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>",{},true));
         for(auto* handle:r.Items(all)){
             if(!handle||!r.Value<bool>(r.Invoke(r.Method(ClassOf(r,handle),"IsValid","System.Boolean"),handle)))continue;
@@ -272,12 +330,19 @@ private:
             auto* data=Data(r,entity);
             if(!data)continue;
             const auto* type=r.TryMethod(ClassOf(r,data),"get_worldType",kObjectType);
-            if(!type||!chestTypes_.contains(r.Value<std::int32_t>(r.Invoke(type,data),kObjectType)))continue;
+            if(!type)continue;
+            const auto kind=r.Value<std::int32_t>(r.Invoke(type,data),kObjectType);
+            const bool chest=chestTypes_.contains(kind),egg=eggType&&kind==*eggType;
+            if(!chest&&!egg)continue;
             if(Property<std::int32_t>(r,data,"worldId","System.Int32")!=city_)continue;
             const auto id=Property<std::int32_t>(r,data,"worldMapId","System.Int32");
-            if(id>0)result.push_back({id,Position(r,r.Invoke(r.Method(ClassOf(r,data),"GetPosition","UnityEngine.Vector3"),data)),0,1,false});
+            const auto point=Position(r,r.Invoke(r.Method(ClassOf(r,data),"GetPosition","UnityEngine.Vector3"),data));
+            if(chest){if(id>0)result.push_back({id,point,0,1,false});continue;}
+            // Kibo eggs standing in the world: picked up by their world map id like the game does.
+            Node node{id,point,0,1,false};node.dynamic=true;eggs.push_back(node);
+            eggEntities.push_back(Property<std::int32_t>(r,data,"entityId","System.Int32"));
         }
-        live_=std::move(result);liveAt_=now;liveReady_=true;
+        live_=std::move(result);liveEggs_=std::move(eggs);liveEggEntities_=std::move(eggEntities);liveAt_=now;liveReady_=true;
     }
     static int Cell(float value) { return static_cast<int>(std::floor(static_cast<double>(value)/12)); }
     bool Ready(const Node& node,double now) const {
@@ -295,14 +360,26 @@ private:
         requests_.push_back(std::move(request));
         // The retained BCL inbox also makes a synchronous response safe. Once
         // dispatch begins, an exception cannot make a late delegate call C++.
-        r.Invoke(method,map,{&id,&zero,&no,&kind,&no,callback,&tool,&config,nullptr,&zero32,&zero32});
+        // The game can throw for one object (e.g. a NullReferenceException when its world unit
+        // is not loaded on this client). Cool that object down and keep collecting instead of
+        // letting one failure stop the whole run; the retained request expires in Poll.
+        try{r.Invoke(method,map,{&id,&zero,&no,&kind,&no,callback,&tool,&config,nullptr,&zero32,&zero32});}
+        catch(const std::exception& error){
+            // A NullReferenceException means the object's world unit has not streamed in yet
+            // (typical right after a long teleport): retry shortly instead of giving up for a minute.
+            const std::string what=error.what();
+            if(what.find("NullReferenceException")!=std::string::npos){notes_[id]="world unit not loaded yet";tried_[id]=now+1;}
+            else{notes_[id]="game rejected interaction: "+what.substr(0,160);tried_[id]=now+60;}
+            return;
+        }
+        notes_.erase(id);
         ++stats_.pickSent;
     }
     void Poll(Runtime& r,double now) {
         for(auto it=requests_.begin();it!=requests_.end();){
             auto& request=**it;
             const auto reply=request.reply.Poll(r);
-            if(reply){tried_[request.id]=now+(reply->code==0?60:8);request.reply.Reset(r);it=requests_.erase(it);}
+            if(reply){notes_[request.id]=reply->code!=0?"server replied code "+std::to_string(reply->code):std::string("server accepted the interaction");tried_[request.id]=now+(reply->code==0?60:8);request.reply.Reset(r);it=requests_.erase(it);}
             else if(now-request.sent>60){request.reply.Reset(r);it=requests_.erase(it);}
             else ++it;
         }
@@ -368,8 +445,15 @@ private:
                     if(!room())break;const auto& node=items_[index];
                     if(!Ready(node,now)||Squared(node.position,position)>range2)continue;
                     if(State(r,map,node.id).complete){tried_[node.id]=now+60;continue;}
-                    if(Active(r,map,node.id)){tried_[node.id]=now+10;Interact(r,map,node.id,normal_,0,0,now);}
+                    if(node.dynamic||Active(r,map,node.id)){tried_[node.id]=now+10;Interact(r,map,node.id,normal_,0,0,now);}
                 }
+            }
+            LiveChests(r,now);
+            for(const auto& node:liveEggs_){
+                if(!room())break;
+                if(node.id<=0||!Ready(node,now)||Squared(node.position,position)>range2)continue;
+                if(State(r,map,node.id).complete){tried_[node.id]=now+60;continue;}
+                tried_[node.id]=now+10;Interact(r,map,node.id,normal_,0,0,now);
             }
         }
         if(options.pickBreakable&&room()){
@@ -381,7 +465,7 @@ private:
                 if(!Ready(node,now)||Squared(node.position,position)>range2||!Active(r,map,node.id))continue;
                 const auto state=State(r,map,node.id);if(state.complete){tried_[node.id]=now+60;continue;}
                 const auto config=tools[static_cast<std::size_t>(node.tool)];
-                if(node.tool&&config<=0){tried_[node.id]=now+10;continue;}
+                if(node.tool&&config<=0){notes_[node.id]="missing collection tool type "+std::to_string(node.tool);tried_[node.id]=now+10;continue;}
                 if(node.tool&&!(state.present&&state.step>=static_cast<std::uint32_t>(node.steps)&&state.hp==0)){
                     StateZero(r,node,node.tool,config,node.steps);tried_[node.id]=now+12;pending_[node.id]={node,node.tool,config,node.steps,now+.35};
                 }else{tried_[node.id]=now+12;Interact(r,map,node.id,node.tool==0?attacked_:collect_,node.tool,config,now);}
@@ -416,7 +500,7 @@ private:
         r.Api().v1.il2cpp_gchandle_free(errorSet_);errorSet_=nullptr;
     }
     void ClearPickup() {
-        tried_.clear();pending_.clear();metadata_.clear();items_.clear();breaks_.clear();chests_.clear();oculi_.clear();live_.clear();grid_.clear();
+        tried_.clear();pending_.clear();metadata_.clear();notes_.clear();items_.clear();breaks_.clear();chests_.clear();oculi_.clear();live_.clear();liveEggs_.clear();liveEggEntities_.clear();grid_.clear();
         city_=0;cacheReady_=liveReady_=false;cacheAt_=liveAt_=lastTime_=nextPick_=nextPrune_=0;
     }
     void ResetPickup(Runtime& r) {
@@ -434,9 +518,10 @@ private:
     std::set<std::int32_t> chestTypes_,excluded_,ownedErrors_;
     std::map<std::int32_t,std::optional<BreakMeta>> metadata_;
     std::map<std::int32_t,double> tried_;
+    std::map<std::int32_t,std::string> notes_;
     std::map<std::int32_t,Pending> pending_;
     std::vector<std::unique_ptr<Request>> requests_;
-    std::vector<Node> items_,breaks_,chests_,oculi_,live_;
+    std::vector<Node> items_,breaks_,chests_,oculi_,live_,liveEggs_;std::vector<std::int32_t> liveEggEntities_;
     std::map<std::pair<int,int>,std::vector<std::size_t>> grid_;
     CabbirdIl2CppGCHandleV1 errorSet_{};
 };

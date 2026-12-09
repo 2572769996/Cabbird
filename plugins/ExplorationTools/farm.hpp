@@ -5,6 +5,7 @@
 #include "farm_native.hpp"
 #include "cabbird/sdk/profile.hpp"
 #include "cabbird/sdk/services/player_motion.h"
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -123,12 +124,14 @@ public:
             command=action_.exchange(Action::None);
             if(!configured_){if(command!=Action::None||(effective_.pick&&effective_.pickIdle)||(effective_.aura&&effective_.auraIdle))Require(false,profileError_);return;}
             const auto now=GetTickCount64();
+            if(suspendedSince_){Log("Automatic collection: resumed after "+std::to_string((now-suspendedSince_)/1000)+"s");suspendedSince_=0;resumeAt_=now+1500;}
             if(area_.active&&now>=area_.backAt)RestoreArea(a);
-            if(command==Action::Start){Halt(a);Require(effective_.groups!=0,"Select at least one automatic collection group");runGroups_=effective_.groups;runKeyword_=effective_.keyword;running_=true;phase_=Phase::Seek;scene_=a.Scene();failed_.store(false);}
+            if(command==Action::Start){Halt(a);Require(effective_.groups!=0,"Select at least one automatic collection group");runGroups_=effective_.groups;runKeyword_=effective_.keyword;running_=true;popupLogged_.fill(false);popupCheck_=0;phase_=Phase::Seek;emptyRevision_=0;seekSince_=0;travelFailures_=0;resumeAt_=0;moveRetryUntil_=0;hopPending_=false;scene_=a.Scene();failed_.store(false);}
             else if(command==Action::Stop)Halt(a);
             else if(command==Action::Skip&&running_){CancelTravel();phase_=Phase::Seek;current_.reset();}
             else if(command==Action::Reset){visited_[a.Scene()].clear();done_=gone_=0;targets.Refresh();effects_.Reset(runtime,extended);failed_.store(false);}
             else if(command==Action::Area)RefreshArea(a,targets);
+            if(running_)ClosePopups(a,now);
             const auto player=ReadPlayer(player_);
             if(running_&&a.Scene()!=scene_){Halt(a);throw std::runtime_error("The world changed during automatic collection");}
             if(hold_.id){
@@ -151,7 +154,38 @@ public:
             if(command!=Action::Area&&command!=Action::Reset){try{Halt(a);}catch(...){}try{effects_.Stop(runtime,extended);}catch(...){}}
         }catch(...){Failure("Automatic collection Game callback failed");try{Halt(a);}catch(...){}try{effects_.Stop(runtime,extended);}catch(...){}}
     }
+    void ClosePopups(exploration::Access& a,ULONGLONG now)noexcept{
+        if(now<popupCheck_)return;popupCheck_=now+250;
+        static constexpr const char* kPopups[]{"pageGetPetEgg","pageCommonReward","pageCommonRewardsTip"};
+        try{
+            auto* ui=a.Global("L_UI");if(!ui||!a.Get(ui,"checkPageOpen")||!a.Get(ui,"close"))return;
+            for(std::size_t i{};i<std::size(kPopups);++i){
+                try{
+                    if(!a.Boolean(a.Call(ui,"checkPageOpen",{a.String(kPopups[i])})))continue;
+                    a.Call(ui,"close",{a.String(kPopups[i])});
+                    if(!popupLogged_[i]){popupLogged_[i]=true;Log(std::string("Automatic collection: closed reward popup ")+kPopups[i]+" (further closes are silent)");}
+                }catch(...){}
+            }
+        }catch(...){}
+    }
+    bool Suspend(exploration::Access& a)noexcept{
+        const auto now=GetTickCount64();
+        try{
+            if(!suspendedSince_){
+                suspendedSince_=now;Log("Automatic collection: paused, the scene is not prepared (at "+Describe()+")");
+                CancelTravel();
+                try{effects_.Stop(a.r.View(),a.r.Api());}catch(...){}
+                // Re-seek from where we are once the scene is back; a target we never reached may be chosen again.
+                if(current_&&(phase_==Phase::Ground||phase_==Phase::Travel))visited_[scene_].erase(current_->id);
+                phase_=Phase::Seek;current_.reset();seekSince_=0;seekLogged_=false;
+            }
+            if(now-suspendedSince_<=120000)return true;
+            Log("Automatic collection: stopped, the scene stayed unavailable for 2 minutes");
+        }catch(...){}
+        suspendedSince_=0;return Cleanup(a);
+    }
     void Halt(exploration::Access& a){
+        suspendedSince_=0;
         action_.store(Action::None);running_=false;phase_=Phase::Idle;current_.reset();waitSince_=0;
         std::exception_ptr first;
         try{CancelTravel();}catch(...){first=std::current_exception();}
@@ -236,55 +270,98 @@ private:
     static std::string Fold(std::string value){for(auto& ch:value)if(ch>='A'&&ch<='Z')ch=static_cast<char>(ch-'A'+'a');return value;}
     void Traverse(exploration::Access& a,exploration::Targets& targets,const CabbirdUnityPlayerSnapshotV1& player,ULONGLONG now){
         if(phase_==Phase::Seek){
-            if(!targets.Ready()||targets.Scene()!=scene_)return;
+            // Give an interrupted teleport time to settle before sending a new one.
+            if(now<resumeAt_)return;
+            if(!seekSince_)seekSince_=now;
+            if(!targets.Ready()||targets.Scene()!=scene_){
+                if(now-seekSince_>=5000&&!seekLogged_){seekLogged_=true;Log("Automatic collection: waiting for the target scan (ready="+std::to_string(targets.Ready())+", scan scene="+std::to_string(targets.Scene())+", run scene="+std::to_string(scene_)+")");}
+                return;
+            }
             const Vec3 origin{static_cast<float>(player.position[0]),static_cast<float>(player.position[1]),static_cast<float>(player.position[2])};
             const auto candidates=targets.FarmRows(a);const auto keyword=Fold(runKeyword_);
             const auto active=effects_.ActiveIds(scene_);
             const exploration::Target* selected{};double nearest=std::numeric_limits<double>::infinity();int remaining{};
+            int skipGroup{},skipVisited{},skipComplete{},skipWorker{},skipInactive{},skipSpot{},skipKeyword{};
             for(const auto& target:candidates){
-                if(target.group<1||target.group>4||!(runGroups_&(1<<target.group))||visited_[scene_].contains(target.id)||target.complete||std::find(active.begin(),active.end(),target.id)!=active.end())continue;
+                if(target.group<1||target.group>4||!(runGroups_&(1<<target.group))){++skipGroup;continue;}
+                if(visited_[scene_].contains(target.id)){++skipVisited;continue;}
+                if(target.complete){++skipComplete;continue;}
+                if(std::find(active.begin(),active.end(),target.id)!=active.end()){++skipWorker;continue;}
                 const auto distance=exploration::Distance(target.position,origin);
-                if((!target.active&&distance<=1600)||(target.spot&&distance<=1600))continue;
-                if(!target.spot&&target.id>0&&(exploration::Complete(a,target.id)||(!exploration::Active(a,target.id)&&distance<=1600)))continue;
-                if(!keyword.empty()&&Fold(target.name).find(keyword)==std::string::npos&&std::to_string(target.id).find(keyword)==std::string::npos)continue;
+                if(target.spot&&distance<=1600){++skipSpot;continue;}
+                if(!target.active&&distance<=1600){++skipInactive;continue;}
+                if(!target.spot&&target.id>0&&exploration::Complete(a,target.id)){++skipComplete;continue;}
+                if(!target.spot&&target.id>0&&!exploration::Active(a,target.id)&&distance<=1600){++skipInactive;continue;}
+                if(!keyword.empty()&&Fold(target.name).find(keyword)==std::string::npos&&std::to_string(target.id).find(keyword)==std::string::npos){++skipKeyword;continue;}
                 ++remaining;if(distance<nearest){selected=&target;nearest=distance;}
             }
             if(!selected){
                 if(!emptyRevision_){emptyRevision_=targets.Revision()+1;targets.Refresh();return;}
-                if(targets.Scanning()||targets.Revision()<emptyRevision_)return;
-                running_=false;phase_=Phase::Idle;remaining_=0;return;
+                if(targets.Scanning()||targets.Revision()<emptyRevision_){
+                    if(now-seekSince_>=5000&&!seekLogged_){seekLogged_=true;Log("Automatic collection: no target found yet, waiting for a rescan (scanning="+std::to_string(targets.Scanning())+", revision "+std::to_string(targets.Revision())+"/"+std::to_string(emptyRevision_)+")");}
+                    return;
+                }
+                Log("Automatic collection: finished, no remaining targets (candidates "+std::to_string(candidates.size())+", group off "+std::to_string(skipGroup)+
+                    ", visited "+std::to_string(skipVisited)+", complete "+std::to_string(skipComplete)+", being picked "+std::to_string(skipWorker)+
+                    ", inactive within 40m "+std::to_string(skipInactive)+", egg spot within 40m "+std::to_string(skipSpot)+", keyword "+std::to_string(skipKeyword)+")");
+                running_=false;phase_=Phase::Idle;remaining_=0;seekSince_=0;seekLogged_=false;return;
             }
-            emptyRevision_=0;remaining_=remaining-1;current_=*selected;groundAt_=now;phase_=Phase::Ground;
+            emptyRevision_=0;seekSince_=0;seekLogged_=false;remaining_=remaining-1;current_=*selected;groundAt_=now;phase_=Phase::Ground;hopPending_=true;moveRetryUntil_=0;
             MoveToTarget(a,player,true);visited_[scene_].insert(selected->id);return;
         }
         if(!current_)return;
-        if(phase_==Phase::Ground){MoveToTarget(a,player,false);return;}
-        if(phase_==Phase::Settle&&now>=phaseUntil_){phase_=Phase::Stay;phaseUntil_=now+static_cast<ULONGLONG>(effective_.stay*1000);nextCheck_=now;return;}
+        if(phase_==Phase::Ground){MoveToTarget(a,player,hopPending_);return;}
+        if(phase_==Phase::Settle&&now>=phaseUntil_){phase_=Phase::Stay;phaseUntil_=now+static_cast<ULONGLONG>(effective_.stay*1000);stayStart_=now;stayCap_=phaseUntil_+8000;nextCheck_=now;return;}
         if(phase_==Phase::Stay){
-            if(now>=phaseUntil_){phase_=Phase::Seek;current_.reset();return;}
+            if(now>=phaseUntil_){
+                // Keep waiting (up to 8 extra seconds) while the target's world unit is still streaming in.
+                if(current_->id>0&&effects_.Loading(current_->id)&&now<stayCap_){phaseUntil_=now+500;return;}
+                Trace("timed out",now);phase_=Phase::Seek;current_.reset();return;
+            }
             if(now<nextCheck_)return;
             const auto presence=targets.Present(a,*current_);
             nextCheck_=now+(presence==exploration::Targets::Presence::Waiting?300:1000);
-            if(presence==exploration::Targets::Presence::Gone){++gone_;phase_=Phase::Seek;current_.reset();}
+            if(presence==exploration::Targets::Presence::Gone){++gone_;Trace("cleared",now);phase_=Phase::Seek;current_.reset();return;}
+            if(presence==exploration::Targets::Presence::Empty){Trace("no egg at",now);phase_=Phase::Seek;current_.reset();return;}
+            // Leave early when the pickup worker already knows it cannot collect this target.
+            if(current_->id>0&&effects_.Hopeless(current_->id)){Trace("skipped",now);phase_=Phase::Seek;current_.reset();}
         }
     }
     void MoveToTarget(exploration::Access& a,const CabbirdUnityPlayerSnapshotV1& player,bool first){
         Vec3 ground{};bool landing=Ground(a.r.View(),a.r.Api(),current_->position,ground);Vec3 point=current_->position;
         if(landing)point.y=ground.y<point.y-.5f?point.y+.55f:ground.y+.35f;
-        else if(GetTickCount64()-groundAt_>=3500){landing=true;point.y+=.55f;}
+        else if(GetTickCount64()-groundAt_>=3500){landing=true;point.y+=.55f;Log("Automatic collection: no ground found near "+Describe()+", landing at target height");}
         else if(first)point.y+=1.2f;else return;
         Json move{{"x",point.x},{"y",point.y},{"z",point.z},{"landing",landing}};
-        RequestMove(move,player);if(landing)phase_=Phase::Travel;
+        if(!RequestMove(move,player)){
+            // The game refuses a teleport while an earlier one is still settling: retry for a few seconds,
+            // then skip this target instead of ending the whole run.
+            const auto now=GetTickCount64();
+            if(!moveRetryUntil_)moveRetryUntil_=now+8000;
+            if(now>=moveRetryUntil_)SkipTarget("teleport request refused for 8s");
+            return;
+        }
+        moveRetryUntil_=0;if(first)hopPending_=false;
+        if(landing)phase_=Phase::Travel;
+    }
+    void SkipTarget(const std::string& reason){
+        Log("Automatic collection: skipped "+Describe()+" ("+reason+")");
+        CancelTravel();phase_=Phase::Seek;current_.reset();hopPending_=false;moveRetryUntil_=0;
+        if(++travelFailures_>=5){travelFailures_=0;throw std::runtime_error("Five collection targets in a row could not be reached ("+reason+")");}
     }
     void CheckArrival(ULONGLONG now){
         CabbirdUnityPlayerWriteResultV1 state{sizeof(state)};
         if(sdk::Succeeded(teleport_->state(teleport_->user,&state))&&state.request_sequence!=baseline_){
             const bool ours=state.entity_id==entity_&&std::equal(target_.begin(),target_.end(),state.applied_position)&&(!observed_||state.request_sequence==sequence_);
-            Require(ours&&state.result_code<=CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_OK,"Automatic collection teleport was refused, reverted or superseded");
-            sequence_=state.request_sequence;observed_=true;
-            if(state.result_code==CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_OK){pending_=false;if(landing_){++done_;phase_=Phase::Settle;phaseUntil_=now+static_cast<ULONGLONG>(effective_.settle*1000);ReleaseHold();}return;}
+            // A result for an earlier (interrupted) request: ignore it and keep waiting for ours.
+            if(!ours&&!observed_)baseline_=state.request_sequence;
+            else{
+                if(!ours||state.result_code>CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_OK){SkipTarget("teleport was refused, reverted or superseded");return;}
+                sequence_=state.request_sequence;observed_=true;
+                if(state.result_code==CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_OK){pending_=false;if(landing_){++done_;travelFailures_=0;phase_=Phase::Settle;phaseUntil_=now+static_cast<ULONGLONG>(effective_.settle*1000);ReleaseHold();}return;}
+            }
         }
-        Require(now<deadline_,"Automatic collection teleport verification timed out");
+        if(now>=deadline_)SkipTarget("teleport verification timed out");
     }
     void RefreshArea(exploration::Access& a,exploration::Targets& targets){
         if(area_.active)return;
@@ -342,6 +419,21 @@ private:
         }
         return false;
     }
+    std::string Describe()const{
+        if(!current_)return "-";
+        return current_->kind+" #"+std::to_string(current_->id)+(current_->name.empty()?std::string{}:" "+current_->name);
+    }
+    void Log(const std::string& message)noexcept{
+        try{if(core_&&core_->log)core_->log(core_->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,sdk::StringView(message));}catch(...){}
+    }
+    void Trace(const char* outcome,ULONGLONG now){
+        if(!current_)return;
+        const auto spent=now>stayStart_?now-stayStart_:0;
+        std::string message="Automatic collection: "+std::string(outcome)+" "+Describe()+" after "+std::to_string(spent/1000)+"."+std::to_string(spent%1000/100)+"s";
+        if(current_->id>0&&current_->source!="candidate"&&std::string_view(outcome)!="cleared")message+=" (pickup: "+effects_.Note(current_->id)+")";
+        if(current_->kind=="KiboEgg"&&std::string_view(outcome)!="cleared")message+=" [eggs within 12m: "+effects_.NearbyEggs(current_->position)+"]";
+        Log(message);
+    }
     void Failure(std::string_view error) noexcept {
         failed_.store(true);
         try {
@@ -357,7 +449,7 @@ private:
         hold_ = {};
     }
     void CancelTravel() { pending_ = false; ReleaseHold(); }
-    void RequestMove(const Json& model, const CabbirdUnityPlayerSnapshotV1& player) {
+    bool RequestMove(const Json& model, const CabbirdUnityPlayerSnapshotV1& player) {
         CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)}; request.entity_id = player.entity_id;
         const char* names[]{"x", "y", "z"};
         for (int i{}; i < 3; ++i) {
@@ -371,9 +463,10 @@ private:
         }
         CabbirdUnityPlayerWriteResultV1 previous{sizeof(previous)};
         baseline_ = sdk::Succeeded(teleport_->state(teleport_->user, &previous)) ? previous.request_sequence : 0;
-        Require(sdk::Succeeded(teleport_->teleport(teleport_->user, &request)), "Automatic collection teleport request was refused");
+        if (!sdk::Succeeded(teleport_->teleport(teleport_->user, &request))) return false;
         std::copy(std::begin(request.position), std::end(request.position), target_.begin());
         pending_ = true; observed_ = false; landing_ = model.at("landing").get<bool>(); deadline_ = GetTickCount64() + 5000;
+        return true;
     }
 
     sdk::Localizer* text_{};
@@ -393,7 +486,7 @@ private:
     CabbirdGenerationHandleV1 hold_{};std::array<double,3> target_{};
     std::uint64_t entity_{},generation_{},done_{},gone_{};
     std::uint32_t baseline_{},sequence_{},emptyRevision_{};
-    ULONGLONG deadline_{},phaseUntil_{},nextCheck_{},groundAt_{},waitSince_{};
+    ULONGLONG deadline_{},phaseUntil_{},nextCheck_{},groundAt_{},waitSince_{},stayStart_{},stayCap_{},seekSince_{},suspendedSince_{},resumeAt_{},moveRetryUntil_{};bool seekLogged_{},hopPending_{};std::array<bool,3> popupLogged_{};ULONGLONG popupCheck_{};int travelFailures_{};
     bool configured_{},running_{},pending_{},observed_{},landing_{};
     Phase phase_{};int scene_{},runGroups_{},remaining_{};std::string runKeyword_;
     std::optional<exploration::Target> current_;std::map<int,std::set<int>> visited_;

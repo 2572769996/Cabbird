@@ -268,7 +268,10 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
             else if (intent != nullptr || c.farm.StartRequested() || automaticWork) c.sceneUnavailable.store(true);
             if (intent && (intent->command == Command::Start || intent->command == Command::Waypoints)) c.automaticFailed.store(true);
             if (c.explorer.Running() || c.explorer.Owned()) c.explorer.Stop(access, true);
-            if (c.farm.Owned()) Require(c.farm.Cleanup(access), "Collection cleanup failed while leaving the scene");
+            // A long teleport can leave the map briefly unprepared (or the player briefly unreadable):
+            // pause automatic collection and resume when the scene is back instead of silently ending the run.
+            if (c.farm.Running() && !stop) Require(c.farm.Suspend(access), "Collection could not be paused while the scene was unavailable");
+            else if (c.farm.Owned()) Require(c.farm.Cleanup(access), "Collection cleanup failed while leaving the scene");
             else c.farm.Halt(access);
             if (c.radar.Owned()) c.radar.Stop(runtime);
             if (c.targets.Owned()) c.targets.Reset(runtime);
