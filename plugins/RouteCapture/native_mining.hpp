@@ -71,9 +71,11 @@ public:
         auto* manager = r.Invoke(r.Method(kWorld, "get_InteractMgr",
             "Azur.Gameplay.World.WorldInteract.WorldInteractManager", {}, true));
         cabbird::plugins::native::Require(manager != nullptr, "World interactions are unavailable");
-        Object* list{};
-        r.Invoke(r.Method("Azur.Gameplay.World.WorldInteract.WorldInteractManager", "GetAllWorldInteracts", "System.Void",
-            {"System.Collections.Generic.List<Azur.Gameplay.World.WorldInteract.WorldInteractObject>&"}), manager, {&list});
+        const auto* get_all = r.Method("Azur.Gameplay.World.WorldInteract.WorldInteractManager", "GetAllWorldInteracts", "System.Void",
+            {"System.Collections.Generic.List<Azur.Gameplay.World.WorldInteract.WorldInteractObject>&"});
+        // The game clears and fills this ref list; it does not allocate it, so a null list throws inside the game.
+        Object* list = r.New(r.Api().il2cpp_class_from_type(r.Api().v1.il2cpp_method_get_param(get_all, 0)));
+        r.Invoke(get_all, manager, {&list});
         r.Keep(list);
         for (auto* object : r.Items(list)) {
             auto* action = object ? r.Invoke(r.Method(kInteract, "GetAction",
