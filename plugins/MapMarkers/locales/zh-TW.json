@@ -16,7 +16,7 @@
     "state.picking_chests": "正在開啟寶箱 {0}/{1}，已開啟 {2}",
     "table.position": "世界座標",
     "kind.starbound": "星結奇波",
-    "action.refresh": "重新整理",
+    "action.refresh": "刷新",
     "table.name": "名稱",
     "kind.challenge": "探索挑戰",
     "action.teleport": "傳送",

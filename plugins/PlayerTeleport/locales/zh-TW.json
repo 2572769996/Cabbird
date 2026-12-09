@@ -22,7 +22,7 @@
     "action.teleport": "傳送受控玩家",
     "roles.title": "其他玩家與角色實體",
     "settings.track_roles": "每 5 秒更新角色清單",
-    "roles.rescan": "重新整理角色清單",
+    "roles.rescan": "刷新角色清單",
     "settings.page_size": "每頁筆數",
     "roles.page": "第 {0}/{1} 頁；共 {2} 個角色實體",
     "roles.move": "移動此角色",
