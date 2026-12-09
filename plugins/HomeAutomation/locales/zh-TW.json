@@ -38,7 +38,7 @@
     "mill.action.fill": "按庫存填滿",
     "mill.action.clear_targets": "清空目標",
     "mill.action.clear_list": "清空名單",
-    "mill.action.refresh": "重新整理",
+    "mill.action.refresh": "刷新",
     "mill.status.running": "執行中，已下單 {0} 份，領取 {1} 次",
     "mill.status.mill": "石磨佇列 {0}/{1}，製作中 {2} 份，待領取 {3} 份",
     "mill.status.error": "錯誤：{0}",

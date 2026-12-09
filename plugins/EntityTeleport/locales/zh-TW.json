@@ -9,7 +9,7 @@
     "result.invalid": "座標必須是有效數字且位於正負一百萬以內",
     "window.title": "實體傳送",
     "settings.track": "每秒更新實體清單",
-    "action.refresh": "重新整理實體清單",
+    "action.refresh": "刷新實體清單",
     "kind.unknown": "未分類",
     "kind.player": "玩家與角色",
     "kind.monster": "怪物",
