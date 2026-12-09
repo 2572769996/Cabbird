@@ -135,6 +135,7 @@ struct Context {
     std::set<std::size_t> dirtyPages;
     Clock::time_point resultPublished{};
     bool scanLogPending{};
+    bool scanPlayerWaitLogged{};
     std::string lastFailure;
     Model game;
     std::uint64_t scene{}, playerId{};
@@ -696,6 +697,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             Publish(c); return;
         }
         if (command == Command::Scan) {
+            if (!c.scanLogPending) {
+                c.scanPlayerWaitLogged = false;
+                if (c.core && c.core->log) {
+                    const auto message = c.text.Text("log.scan_requested", "Collectibles scan requested");
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+                }
+            }
             c.hold.End();
             if (!c.collector.CancelScan(c.il2cpp)) { Fail(c, Failure::Binding, "il2cpp.release_handles failed"); Publish(c); return; }
             c.queue.clear(); ClearResults(c); c.game = {}; c.viewDirty = true; ++c.queueRevision;
@@ -708,6 +716,14 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
         const auto playerStatus = c.player->snapshot(c.player->user, &player);
         if (!Succeeded(playerStatus) || !PlayerValid(player)) {
+            if (command == Command::Scan && !c.scanPlayerWaitLogged && c.core && c.core->log) {
+                const auto detail = StatusDetail("player.snapshot", playerStatus) +
+                    " flags=" + std::to_string(player.flags) + " entityId=" + std::to_string(player.entity_id);
+                const std::string_view args[]{detail};
+                const auto message = c.text.Format("log.scan_waiting_player", "Collectibles scan waiting for player: {0}", args);
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+                c.scanPlayerWaitLogged = true;
+            }
             // The player entity is briefly unavailable around a teleport and while the scene streams.
             // Only a phase that already ran past its own deadline ends the route; otherwise retry.
             const auto now = Clock::now();
@@ -752,8 +768,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
         }
         Work work{&c, player, command};
-        if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, RuntimeEntry, &work)) &&
-            c.game.failure == Failure::None) Fail(c, Failure::Binding);
+        const auto runtimeStatus = c.il2cpp->with_runtime(c.il2cpp->user, RuntimeEntry, &work);
+        if (!Succeeded(runtimeStatus) && c.game.failure == Failure::None)
+            Fail(c, Failure::Binding, StatusDetail("il2cpp.with_runtime", runtimeStatus));
+        if (command == Command::Scan && c.game.phase == Phase::Scanning && c.core && c.core->log) {
+            const auto message = c.text.Text("log.scan_started", "Collectibles scan started for current map");
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+        }
         if (c.game.phase == Phase::Unavailable) c.collector.CancelScan(c.il2cpp);
         ScanLog(c); Publish(c);
     } catch (...) {
