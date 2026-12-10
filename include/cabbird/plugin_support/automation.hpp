@@ -13,6 +13,7 @@
 #include <vector>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 // Game-domain helpers for built-in automation. No game layout or borrowed API
@@ -254,8 +255,17 @@ public:
             Root action(r, m.Invoke(r, m.Member(r, object, "GetAction", kAction), object));
             if (!action.get()) continue;
             const auto actionName = m.Name(r, action.get());
-            if (!accept(actionName)) continue;
+            if constexpr (std::is_invocable_r_v<bool, Accept, Object*, std::string_view>) {
+                if (!accept(object, actionName)) continue;
+            } else {
+                if (!accept(actionName)) continue;
+            }
             const auto name = m.Name(r, action.get());
+            // Wait for a dispatched interaction to settle before opening it again.
+            const auto objectSid = m.Value<std::int32_t>(r, object, "GetSID", "System.Int32");
+            const auto dispatchCooldown = name.ends_with(".HitCollectionAction") ? 300 : 3000;
+            if (objectSid == lastDispatchSid_ && GetTickCount64() - lastDispatchTick_ < dispatchCooldown)
+                continue;
             if (name == "Azur.Gameplay.World.WorldInteract.DefaultWorldInteractAction") {
                 if (!m.Value<bool>(r, object, "get_HasInteractionAction", "System.Boolean")) continue;
                 // Only a chest is taken from the default class; everything else it carries (a puzzle
@@ -312,6 +322,8 @@ public:
                 if (!hit) continue;
                 lastHitSid_ = sid;
                 lastHitTick_ = now;
+                lastDispatchSid_ = sid;
+                lastDispatchTick_ = GetTickCount64();
                 // The rotation stays where it is: the same node is wanted again as soon as its
                 // cooldown allows, while the cooldown itself lets the other objects be seen.
                 if (dispatchedSid) *dispatchedSid = sid;
@@ -330,12 +342,16 @@ public:
                 // lifecycle-version checks and the graph's interaction callback.
                 m.Invoke(r, click_, object, args);
                 nextObject_ = (index + 1) % objects.size();
+                lastDispatchSid_ = sid;
+                lastDispatchTick_ = GetTickCount64();
                 if (dispatchedSid) *dispatchedSid = sid;
                 return true;
             }
             void* args[]{&sid};
             if (m.Value<bool>(r, manager.get(), "TryTriggerButtonClick", "System.Boolean", {"System.Int32"}, args)) {
                 nextObject_ = (index + 1) % objects.size();
+                lastDispatchSid_ = sid;
+                lastDispatchTick_ = GetTickCount64();
                 if (dispatchedSid) *dispatchedSid = sid;
                 return true;
             }
@@ -408,6 +424,8 @@ private:
     // One hit per node per moment: the same node would otherwise be asked on every tick.
     std::int32_t lastHitSid_{};
     std::uint64_t lastHitTick_{};
+    std::int32_t lastDispatchSid_{};
+    std::uint64_t lastDispatchTick_{};
 };
 
 struct Hook final {

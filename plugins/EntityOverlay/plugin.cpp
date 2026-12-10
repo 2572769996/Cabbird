@@ -90,6 +90,8 @@ struct Context {
     FeatureHotkeys hotkeys;
     const CabbirdCoreServiceV1* core{};
     const CabbirdUiServiceV1* ui{};
+    const CabbirdWindowServiceV1* windows{};
+    CabbirdGenerationHandleV1 window{}, radarWindow{};
     const CabbirdUnityEntitiesServiceV1* entities{};
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
@@ -107,7 +109,6 @@ struct Context {
     std::atomic<std::shared_ptr<const Settings>> display;
     std::atomic<std::shared_ptr<const Snapshot>> snapshot;
     std::array<LabelMeasure, kRowLimit> measurements;
-    bool windowInitialized{}, radarInitialized{};
     std::size_t radarPage{};
     std::array<char, 128> radarSearch{};
     std::uint32_t readFailure{};
@@ -405,7 +406,11 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 std::memcpy(row.label.data(), row.entity.label, copied);
             row.entity.label = nullptr;
             row.entity.label_size = static_cast<std::uint32_t>(copied);
-            if (!next->cameraValid) row.entity.distance_meters = std::numeric_limits<double>::quiet_NaN();
+            row.entity.distance_meters = next->cameraValid
+                ? std::hypot(row.entity.bounds_center[0] - camera[0],
+                             row.entity.bounds_center[1] - camera[1],
+                             row.entity.bounds_center[2] - camera[2])
+                : std::numeric_limits<double>::quiet_NaN();
             next->rows.push_back(row);
         }
         if (c.il2cpp && (settings->health || settings->toughness || settings->shiny || settings->mapMarkers ||
@@ -430,8 +435,9 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
 void DrawContent(Context& c) {
     auto& s = c.settings;
     const auto* ui = c.ui;
-    Window window(ui, c.text.Label("window.title", "Entity Overlay", "entity-overlay"), s.width, s.height,
-                  c.windowInitialized);
+    CabbirdWindowStateV1 state{sizeof(state)};
+    if (!c.window.id || !Succeeded(c.windows->state(c.windows->user, c.window, &state)) || !state.open) return;
+    const cabbird::plugins::automation::WindowFrame window(c.windows, c.window);
     if (!window) {
         c.hotkeys.CancelCapture();
         return;
@@ -448,7 +454,10 @@ void DrawContent(Context& c) {
     check("settings.toughness", "Draw toughness", s.toughness);
     check("settings.shiny", "Highlight shiny kibo", s.shiny);
     check("settings.map", "Draw map objects", s.mapMarkers);
+    const int oldRadar = s.radar;
     check("settings.radar", "Show radar list", s.radar);
+    if (s.radar != oldRadar && c.radarWindow.id)
+        static_cast<void>(c.windows->set_open(c.windows->user, c.radarWindow, s.radar));
     check("settings.hide_unnamed", "Hide unnamed entities", s.hideUnnamed);
     check("settings.show_local", "Show controlled player", s.showLocal);
     ui->separator(ui->user);
@@ -488,10 +497,15 @@ void DrawContent(Context& c) {
 void DrawRadar(Context& c) {
     auto& s = c.settings;
     const auto effective = c.display.load();
-    if (!effective || !effective->radar) return;
     const auto* ui = c.ui;
-    Window window(ui, c.text.Label("radar.title", "Entity Radar", "entity-radar"), s.radarWidth, s.radarHeight,
-                  c.radarInitialized);
+    CabbirdWindowStateV1 state{sizeof(state)};
+    if (!c.radarWindow.id || !Succeeded(c.windows->state(c.windows->user, c.radarWindow, &state))) return;
+    if (!effective || !effective->radar) {
+        if (state.open) static_cast<void>(c.windows->set_open(c.windows->user, c.radarWindow, 0));
+        return;
+    }
+    if (!state.open) return;
+    const cabbird::plugins::automation::WindowFrame window(c.windows, c.radarWindow);
     if (!window) return;
     if (ui->input_text && ui->input_text(ui->user, StringView(c.text.Text("radar.search", "Search")),
         c.radarSearch.data(), c.radarSearch.size(), 0)) {
@@ -549,8 +563,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
         c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         if (!UiAvailable(c->ui) || !c->ui->overlay_viewport_size || !c->ui->overlay_line ||
-            !c->ui->overlay_measure_text || !c->ui->overlay_text)
+            !c->ui->overlay_measure_text || !c->ui->overlay_text || !c->windows ||
+            !c->windows->register_window || !c->windows->release_window ||
+            !c->windows->begin || !c->windows->end || !c->windows->set_open || !c->windows->state)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto bound = c->config.Bind(host, "entity-overlay-settings", Schema());
         if (!Succeeded(bound))
@@ -591,6 +608,29 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
             LogFailure(c, c.text.Text("error.services", "Entity overlay services unavailable"));
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         }
+        const auto registerWindow = [&](const char* id, const char* key, const char* fallback,
+                                        float width, float height, CabbirdGenerationHandleV1& handle) {
+            const auto title = c.text.Text(key, fallback);
+            CabbirdWindowSpecV1 spec{sizeof(spec)};
+            spec.id = StringView(id); spec.title = StringView(title);
+            spec.initial_width = width; spec.initial_height = height;
+            spec.minimum_width = spec.minimum_height = 100;
+            spec.maximum_width = spec.maximum_height = 8192;
+            spec.default_open = 1;
+            return c.windows->register_window(c.windows->user, &spec, &handle);
+        };
+        auto status = registerWindow("entity-overlay", "window.title", "Entity Overlay",
+                                     c.settings.width, c.settings.height, c.window);
+        if (!Succeeded(status)) return status;
+        status = registerWindow("entity-radar", "radar.title", "Entity Radar",
+                                 c.settings.radarWidth, c.settings.radarHeight, c.radarWindow);
+        if (!Succeeded(status)) {
+            static_cast<void>(c.windows->release_window(c.windows->user, c.window));
+            c.window = {};
+            return status;
+        }
+        if (!c.settings.radar)
+            static_cast<void>(c.windows->set_open(c.windows->user, c.radarWindow, 0));
         return cabbird::sdk::Ok();
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
@@ -599,6 +639,12 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
+        for (auto* handle : {&c.radarWindow, &c.window}) {
+            if (!handle->id) continue;
+            const auto status = c.windows->release_window(c.windows->user, *handle);
+            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
+            *handle = {};
+        }
         const bool hotkeysSaved = c.hotkeys.Stop();
         const bool saved = c.config.Stop();
         if (!saved)

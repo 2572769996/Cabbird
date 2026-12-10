@@ -474,7 +474,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor) || descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     descriptor->id = StringView("cabbird.free-flight"); descriptor->name = StringView("Free Flight");
-    descriptor->author = StringView("Cabbird"); descriptor->version = StringView("1.0.0");
+    descriptor->author = StringView("Cabbird / CarolBicsi"); descriptor->version = StringView("1.0.0");
     descriptor->on_load = Load; descriptor->on_start = Start; descriptor->on_stop = Stop;
     descriptor->on_unload = Unload; descriptor->on_update = Update; descriptor->on_draw = Draw;
     return Ok();

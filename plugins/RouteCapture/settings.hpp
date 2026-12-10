@@ -1,12 +1,26 @@
 #pragma once
 #include "azur/kibo_points.hpp"
 #include <nlohmann/json.hpp>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace route_capture {
 using Json = nlohmann::json;
+// The WorkKibo plugin is built from these sources too.
+#if defined(AZUR_WORK_KIBO)
+inline constexpr bool kWorkKibo = true;
+#else
+inline constexpr bool kWorkKibo = false;
+#endif
+// The BossKibo plugin is built from these sources too: it visits the boss spawn points of the catalog.
+#if defined(AZUR_BOSS_KIBO)
+inline constexpr bool kBossKibo = true;
+#else
+inline constexpr bool kBossKibo = false;
+#endif
 struct Spot {
     std::int32_t scene{};
     double x{}, y{}, z{};
@@ -14,13 +28,30 @@ struct Spot {
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Spot, scene, x, y, z)
 
+// Deposits a pickaxe breaks, by the world item of their spawner. The last bit is every other deposit.
+struct Ore { const char* key; const char* english; std::array<std::int32_t, 4> items; };
+inline constexpr std::array<Ore, 10> kOres{{
+    {"ore.windcopper", "Windcopper", {650290, 650291, 650292}},
+    {"ore.flashtin", "Flashtin", {650340, 650341}},
+    {"ore.dust", "Dust stone", {650560}},
+    {"ore.bluefire", "Bluefire yellow ore", {650998, 650999}},
+    {"ore.skyiron", "Skyiron", {650281, 650282}},
+    {"ore.nitre", "Flashnitre", {651000, 651001}},
+    {"ore.mirroriron", "Mirror iron", {650280, 651002}},
+    {"ore.hardrock", "Hard rock / white quartz", {651003, 650996, 650997}},
+    {"ore.flamestone", "Flamelight stone", {650930, 650931, 650932}},
+    {"ore.starglow", "Starglow ore", {650310, 650311, 650320, 650321}},
+}};
+inline constexpr std::size_t kOtherOre = kOres.size();
+inline constexpr std::uint32_t kAllOres = (1u << (kOtherOre + 1)) - 1;
+
 struct Settings {
     int mode{0};
     int purpose{0};  // 0 capture only, 1 kill (specials are still captured unless recorded only)
     float radius{35.f};
     int waitSeconds{12};
     float mapRadius{35.f}, dexRadius{35.f}, spotKillRadius{25.f};
-    int mapWait{12}, dexWait{12}, spotKillHits{3};
+    int mapWait{12}, dexWait{12}, spotKillHits{kBossKibo ? 10 : 3};
     std::string ballList;
     std::uint32_t catalogPetId{};
     int weakenBoss{1};
@@ -36,7 +67,7 @@ struct Settings {
     int smallWindow{0};        // windowed 800 x 600 while capturing, the previous mode back afterwards
     float capDelay{3.f};
     int skipAir{0};
-    int skipBoss{1};
+    int skipBoss{kBossKibo ? 0 : 1};
     int pointOnce{1};
     int livePoints{1};
     int killNonSpecial{0};
@@ -47,14 +78,14 @@ struct Settings {
     int killOthers{0};
     int killSkipUnfilled{1};
     int skipSpecial{0};
-    int skipSpecialTypes{};
-    std::uint32_t specialMask{31};
+    int skipSpecialTypes{kBossKibo ? 1 : 0};
+    std::uint32_t specialMask{kBossKibo ? 0u : 31u};
     int killHits{3};
     float killRadius{20.f};
     int killOnFull{0};
     int respawnSeconds{600};
     int spotSettleSeconds{10};
-    int spotRadius{30};
+    int spotRadius{kBossKibo ? 40 : 30};
     int resumeTimer{1};
     int autoEnter{}, autoRelease{}, autoCraft{}, idleMine{}, idleMineReturn{10};
     int releaseThreshold{550}, craftThreshold{200};
@@ -69,6 +100,33 @@ struct Settings {
     int releaseCaught{0};       // release this run's ordinary captures with the game's own request
     int craftQuick{1};          // card crafting uses the game's quick production
     std::uint32_t craftItem{0}; // card to craft, 0 = the card in use
+    int dualMap{kBossKibo ? 1 : 0};  // stops: rounds alternate between the two large maps
+    int mineMap{0};             // mining while waiting: 0 = the current map, else the map to go to
+    std::uint32_t mineOres{kAllOres};  // bit i = kOres[i]
+    int minePause{2};           // after a deposit breaks, stay this long (s): the drops fly to the player
+    int mapTrip{25};            // seconds set aside for one change of map when planning the mining time
+    // Going to the mining map and back has its own three; the map* ones are for the two-map rotation.
+    int mineSettle{3}, mineTimeout{90}, mineArrive{1};
+    int mapSettle{3};           // the new map must be ready this long before anything is done on it
+    int mapArrive{1};           // after a change of map the first stop is not given up before mapTimeout
+    // The WorkKibo plugin only: it captures the ticked work kibo instead of the lists.
+    int workWorld{0};           // the highest unlocked world level: 0 read from the game, 1, 2, 3, 4 = 4 to 7
+    std::vector<int> workPicks; // ticked work kibo, WorkPick(job, species)
+    int workMinScore{65};       // a capture below this work score misses the mark
+    int workRelease{0};         // release the captures that miss it (off: they are only listed)
+    int mapTimeout{90};         // a change of map not finished after this many seconds stops capturing
+    // The BossKibo plugin only.
+    int bossRounds{5};          // passes over every planned boss before stopping
+    int bossKill{1};            // kill the bosses that are not special
+    int bossStall{20};          // seconds a boss's HP may stay unchanged before its kill or weakening is given up
+    int bossLinger{8};          // seconds to stay at a stop after a boss kill, for the next HP bar of a multi-bar boss
+    int bossSearch{80};         // metres from a stop within which a boss that wandered off is followed
+    int bossDaily{1};           // also visit the bosses of the day (AffixBoss, once-a-day spawns) the game lists
+    int bossGod{1};             // the hero takes no damage while patrolling
+    std::vector<int> bossSkip;  // boss species left out of the plan
+    // The species of the planned boss points, set at every start. Many of them spawn as ordinary
+    // monsters (EEntityType KiBoMonster), so the species is what marks them as the boss of a stop.
+    std::vector<int> bossSpecies;
     std::vector<std::string> targets;      // capture list
     std::vector<std::string> killTargets;  // kill list (specials are never killed)
     std::vector<Spot> spots;
@@ -86,6 +144,12 @@ struct Settings {
     int routeAction{0};   // 0: planned kibo go to the capture list, 1: to the kill list
     bool operator==(const Settings&) const = default;
 };
+inline constexpr int kWorkPickStep = 1000000;  // species have six digits
+inline constexpr int WorkPick(int job, int species) { return job * kWorkPickStep + species; }
+inline bool WorkPicked(const Settings& s, int species) {
+    for (const auto pick : s.workPicks) if (pick % kWorkPickStep == species) return true;
+    return false;
+}
 // Cards are made by quick production when chosen, and always when no external command is set.
 inline bool QuickCraft(const Settings& s) {
     return s.craftQuick || s.craftCommand.find_first_not_of(" \t\r\n") == std::string::npos;
@@ -176,6 +240,34 @@ void VisitSettings(Self& settings, Visitor&& field) {
     field("releaseCaught", settings.releaseCaught);
     field("craftQuick", settings.craftQuick);
     field("craftItem", settings.craftItem);
+    field("dualMap", settings.dualMap);
+    field("mineMap", settings.mineMap);
+    field("mineOres", settings.mineOres);
+    field("minePause", settings.minePause);
+    field("mapTrip", settings.mapTrip);
+    field("mineSettle", settings.mineSettle);
+    field("mineTimeout", settings.mineTimeout);
+    field("mineArrive", settings.mineArrive);
+    field("mapSettle", settings.mapSettle);
+    field("mapTimeout", settings.mapTimeout);
+    field("mapArrive", settings.mapArrive);
+    if constexpr (kWorkKibo) {
+        field("workPicks", settings.workPicks);
+        field("workWorld", settings.workWorld);
+        field("workMinScore", settings.workMinScore);
+        field("workRelease", settings.workRelease);
+    }
+    if constexpr (kBossKibo) {
+        field("bossRounds", settings.bossRounds);
+        field("bossKill", settings.bossKill);
+        field("bossLinger", settings.bossLinger);
+        field("bossStall", settings.bossStall);
+        field("bossSearch", settings.bossSearch);
+        field("bossDaily", settings.bossDaily);
+        field("bossGod", settings.bossGod);
+        field("bossSkip", settings.bossSkip);
+        field("bossSpecies", settings.bossSpecies);
+    }
 }
 
 void to_json(Json& document, const Settings& settings) {

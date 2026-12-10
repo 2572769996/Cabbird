@@ -29,6 +29,10 @@
       "minVersion": 1
     },
     {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    {
       "id": "cabbird.config",
       "minVersion": 1
     },
@@ -59,7 +63,9 @@
   ],
   "capabilities": [
     "ui",
+    "ui-window",
     "ui-overlay",
+    "ui-overlay-persistent",
     "configuration",
     "unity-entities",
     "unity-il2cpp",

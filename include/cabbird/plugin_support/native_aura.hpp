@@ -73,9 +73,9 @@ public:
         return PassSelected(api,options,{});
     }
     Result HitTarget(const CabbirdIl2CppApiV2& api,std::int32_t entityId,std::uint64_t expectedUuid,
-                     bool includeRare=false,std::uint32_t maxHits=1) {
+                     bool includeRare=false,std::uint32_t maxHits=1,bool keepHp=false) {
         native::Require(entityId>0,"Native aura target identity is invalid");
-        return PassSelected(api,{200,1,maxHits,includeRare,includeRare,true},SelectedTarget{entityId,expectedUuid});
+        return PassSelected(api,{200,1,maxHits,includeRare,includeRare,true,keepHp},SelectedTarget{entityId,expectedUuid});
     }
     void Stop(const CabbirdIl2CppApiV2& api) {
         if (pendingReturns_.empty() && locks_.empty()) { recent_.clear(); return; }

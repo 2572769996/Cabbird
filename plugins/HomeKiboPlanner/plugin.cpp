@@ -84,7 +84,7 @@ struct Context {
     std::atomic<std::shared_ptr<const Snapshot>> snapshot;
     std::mutex raw_mutex;
     std::string raw;
-    std::string directory;
+    std::filesystem::path directory;
     std::atomic<std::shared_ptr<const std::string>> failure;
     struct Diagnostic {
         const char* name;
@@ -457,6 +457,20 @@ CabbirdStatusV1 CABBIRD_CALL RanchTask(void* user, const CabbirdIl2CppApiV2* api
     }
     std::string text;
     std::string error;
+    bool alreadyPlaced = false;
+    if (step.preserveRanch &&
+        !home_kibo::RanchPlacementPreflight(*api, c.native, step, alreadyPlaced, error)) {
+        {
+            std::lock_guard lock(c.dispatch_mutex);
+            c.dispatch_error = error.empty() ? "ranch-read" : error;
+        }
+        QueueDiagnostic(c, "ranch-error.txt", error);
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+    if (alreadyPlaced) {
+        c.dispatch_verified = true;
+        return cabbird::sdk::Ok();
+    }
     if (!home_kibo::RanchPlace(*api, c.native, static_cast<unsigned>(step.ranchBlock), step.ranchSlot,
                                step.petGuid, text, error)) {
         {
@@ -657,7 +671,18 @@ CabbirdStatusV1 CABBIRD_CALL PlacementPreflightTask(void* user,
             std::lock_guard lock(c.dispatch_mutex);
             place = c.dispatch_steps.at(c.dispatch_current.placementIndex);
         }
-        if (api && ReadTarget(c, *api, place, true)) return cabbird::sdk::Ok();
+        if (!api || !ReadTarget(c, *api, place, true)) return Status(CABBIRD_STATUS_V1_FAILED);
+        if (place.ranch && place.preserveRanch && !c.dispatch_verified) {
+            std::string error;
+            bool alreadyPlaced = false;
+            if (!home_kibo::RanchPlacementPreflight(*api, c.native, place, alreadyPlaced, error)) {
+                std::lock_guard lock(c.dispatch_mutex);
+                c.dispatch_error = error.empty() ? "ranch-read" : error;
+                return Status(CABBIRD_STATUS_V1_FAILED);
+            }
+            c.dispatch_verified = alreadyPlaced;
+        }
+        return cabbird::sdk::Ok();
     } catch (...) {
     }
     return Status(CABBIRD_STATUS_V1_FAILED);
@@ -1173,6 +1198,10 @@ std::string DispatchReason(Context& c, const std::string& raw) {
         return std::string(c.text.Text("dispatch.hub", "the Kibo could not be stationed in the home hub"));
     if (raw == "ranch" || raw == "ranch-release" || raw == "no-ranch")
         return std::string(c.text.Text("dispatch.ranch", "the Kibo could not be placed on the ranch"));
+    if (raw == "already-grazing")
+        return std::string(c.text.Text("dispatch.already-grazing", "the Kibo is already grazing in another slot"));
+    if (raw == "ranch-read")
+        return std::string(c.text.Text("dispatch.ranch-read", "current grazing assignments could not be read"));
     if (raw == "crop")
         return std::string(c.text.Text("dispatch.crop", "the Kibo could not be assigned to the planting hut"));
     if (raw == "crop-no-method" || raw == "crop-no-store-class" ||
@@ -1248,7 +1277,7 @@ bool SetPlanOptions(Context& c, PlanOptions options) {
     if (!CanRequestAction(c)) return false;
     if (c.options == options) return true;
     if (!c.config.Queue(Json{{"lean", options.lean}, {"mill", options.mill}, {"hatch", options.hatch},
-                             {"preferRefund", options.preferRefund}}))
+                             {"preferRefund", options.preferRefund}, {"preserveRanch", options.preserveRanch}}))
         return false;
     c.options = options;
     c.action.store(Action::Refresh);
@@ -1391,11 +1420,13 @@ void DrawContent(Context& c) {
         return;
     }
     if (phase != kReady || !snapshot || !snapshot->ok) return;
+    const auto visibleRows = std::count_if(snapshot->rows.begin(), snapshot->rows.end(),
+                                           [](const auto& row) { return !row.preserved; });
     ui->text(ui->user,
              StringView(Format(c.text, "status.summary", "Kibo {0} · buildings {1} · stations {2}",
                                {Number(static_cast<double>(snapshot->pets.size()), 0),
                                 Number(static_cast<double>(snapshot->matchedBuilds), 0),
-                                Number(static_cast<double>(snapshot->rows.size()), 0)})));
+                                Number(static_cast<double>(visibleRows), 0)})));
     const int dispatch = c.dispatch_state.load();
     if (dispatch != 2 && snapshot->stationed >= 0 && snapshot->limit > 0) {
         ui->text(ui->user,
@@ -1405,7 +1436,14 @@ void DrawContent(Context& c) {
     }
     const bool clearing = c.clearing.load();
     if (canAct) {
-        if ((!snapshot->rows.empty() || !snapshot->withdrawals.empty()) && snapshot->limit > 0 &&
+        if (ui->checkbox) {
+            auto next = options;
+            ui->checkbox(ui->user,
+                         StringView(c.text.Text("mode.preserve-ranch", "Keep current grazing Kibo")),
+                         &next.preserveRanch);
+            if (next != options && SetPlanOptions(c, next)) return;
+        }
+        if ((visibleRows > 0 || !snapshot->withdrawals.empty()) && snapshot->limit > 0 &&
             ui->button(ui->user, StringView(c.text.Text("action.dispatch", "Apply recommendations")), 0.0F,
                        0.0F))
             RequestAction(c, Action::Apply);
@@ -1481,6 +1519,7 @@ void DrawContent(Context& c) {
         ui->text(ui->user, StringView(c.text.Text("status.empty", "No station could be ranked")));
         return;
     }
+    if (visibleRows == 0) return;
     if (!ui->begin_table || !ui->end_table || !ui->table_next_row || !ui->table_next_column) return;
     if (!ui->begin_table(ui->user, StringView("home-kibo-planner-table"), 5,
                          CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0.0F, 0.0F)) return;
@@ -1500,6 +1539,7 @@ void DrawContent(Context& c) {
     cell(c.text.Text("column.best", "Best"));
     cell(c.text.Text("column.gain", "Gain"));
     for (const auto& row : snapshot->rows) {
+        if (row.preserved) continue;
         ui->table_next_row(ui->user);
         std::string label;
         if (!row.buildName.empty())
@@ -1567,6 +1607,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         auto schema = ObjectSchema({{"lean", ToggleSchema()}, {"mill", ToggleSchema()}, {"hatch", ToggleSchema()}});
         schema["properties"]["preferRefund"] = ToggleSchema();
+        schema["properties"]["preserveRanch"] = ToggleSchema();
         const auto bound = c->config.Bind(host, "home-kibo-planner-settings", schema);
         if (!Succeeded(bound)) return bound;
         try {
@@ -1575,7 +1616,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                     const auto value = saved->find(key);
                     return value != saved->end() && value->is_number_integer() && *value == 1;
                 };
-                c->options = {flag("lean"), flag("mill"), flag("hatch"), flag("preferRefund")};
+                c->options = {flag("lean"), flag("mill"), flag("hatch"), flag("preferRefund"),
+                              !saved->contains("preserveRanch") || flag("preserveRanch")};
             }
         } catch (...) {
             if (c->core && c->core->log)
@@ -1593,7 +1635,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                 size <= sizeof(buffer)) {
                 // The host reports the required size including the trailing NUL.
                 const auto length = buffer[size - 1] == '\0' ? size - 1 : size;
-                c->directory.assign(buffer, length);
+                // Plugin state paths are UTF-8. Construct the native path once so
+                // filesystem APIs do not reinterpret Japanese text via the ACP.
+                c->directory = std::u8string(reinterpret_cast<const char8_t*>(buffer), length);
             }
         }
         c->next_auto_scan = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1717,7 +1761,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
           CABBIRD_PLUGIN_API_V1_MINOR,
           cabbird::sdk::StringView("cabbird.home-kibo-planner"),
           cabbird::sdk::StringView("Home Kibo Planner"),
-          cabbird::sdk::StringView("\u5E15\u9C81"),
+          cabbird::sdk::StringView("\u5E15\u9C81 / CarolBicsi"),
           cabbird::sdk::StringView("1.1.1"),
           Load,
           Start,

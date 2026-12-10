@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "sakuya.route-capture",
   "name": "RouteCapture",
-  "author": "Sakuya",
+  "author": "Sakuya / CarolBicsi",
   "license": "AGPL-3.0-only",
   "version": "0.4.4",
   "description": "Kibo auto capture (near, whole map, unfilled dex and route modes) with a capture list and a kill list; plans route stops from the kibo spawn catalog (family, evolution line, element or whole map).",

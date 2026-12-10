@@ -27,6 +27,50 @@ add_custom_command(OUTPUT "${route_header}"
     VERBATIM)
 target_sources(RouteCapture PRIVATE "${route_header}")
 
+# The RouteCapture sources with the work kibo tabs instead of the lists, as a plugin of its own.
+cabbird_add_plugin(WorkKibo
+    SOURCES plugins/WorkKibo/plugin.cpp
+        plugins/RouteCapture/common/src/kibo_points.cpp
+        plugins/RouteCapture/common/src/managed.cpp
+        plugins/RouteCapture/common/src/teleport.cpp
+    MANIFEST plugins/WorkKibo/manifest.json
+    PACKAGE_NAME WorkKibo)
+target_include_directories(WorkKibo PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/RouteCapture"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/WorkKibo")
+target_link_libraries(WorkKibo PRIVATE nlohmann_json::nlohmann_json advapi32)
+target_compile_options(WorkKibo PRIVATE /utf-8)
+set(work_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/WorkKibo/assets/data")
+file(GLOB work_assets CONFIGURE_DEPENDS "${work_directory}/*.tsv")
+set(work_header "${CMAKE_CURRENT_BINARY_DIR}/generated/WorkKibo/azur/work_data.hpp")
+add_custom_command(OUTPUT "${work_header}"
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${work_directory}"
+        "-DOUTPUT=${work_header}" "-DNAMESPACE=work_sources"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+    DEPENDS ${work_assets} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+    VERBATIM)
+target_sources(WorkKibo PRIVATE "${work_header}")
+# One target generates the shared header; the other waits for it.
+add_dependencies(WorkKibo RouteCapture)
+
+# The RouteCapture sources with a patrol of the boss spawn points instead of the route planner.
+cabbird_add_plugin(BossKibo
+    SOURCES plugins/BossKibo/plugin.cpp
+        plugins/RouteCapture/common/src/kibo_points.cpp
+        plugins/RouteCapture/common/src/managed.cpp
+        plugins/RouteCapture/common/src/teleport.cpp
+    MANIFEST plugins/BossKibo/manifest.json
+    PACKAGE_NAME BossKibo)
+target_include_directories(BossKibo PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/RouteCapture")
+target_link_libraries(BossKibo PRIVATE nlohmann_json::nlohmann_json advapi32)
+target_compile_options(BossKibo PRIVATE /utf-8)
+add_dependencies(BossKibo RouteCapture)
+
 cabbird_add_plugin(HomeInventory
     SOURCES plugins/HomeInventory/plugin.cpp plugins/HomeInventory/release_assist.cpp
         plugins/HomeInventory/release_scan.cpp
@@ -212,7 +256,14 @@ cabbird_add_plugin(MapMarkers
     MANIFEST plugins/MapMarkers/manifest.json
     PACKAGE_NAME MapMarkers)
 target_link_libraries(MapMarkers PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(MapMarkers PRIVATE /utf-8)
+# Guarded map reads may fault inside nested IL2CPP calls while holding GC roots.
+# Use asynchronous exception unwinding so those roots release on access violations.
+get_target_property(map_markers_compile_options MapMarkers COMPILE_OPTIONS)
+list(REMOVE_ITEM map_markers_compile_options /EHsc)
+set_property(TARGET MapMarkers PROPERTY COMPILE_OPTIONS "${map_markers_compile_options}")
+target_compile_options(MapMarkers PRIVATE /utf-8 /EHa)
+# The shared plugin PCH uses /EHsc and cannot share this exception model.
+set_property(TARGET MapMarkers PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 
 cabbird_add_plugin(RarityScan
     SOURCES plugins/RarityScan/plugin.cpp plugins/RarityScan/pet_catch.cpp
@@ -249,6 +300,12 @@ cabbird_add_plugin(CameraTools
     PACKAGE_NAME CameraTools)
 target_link_libraries(CameraTools PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(CameraTools PRIVATE /utf-8)
+
+cabbird_add_plugin(FirstPerson
+    SOURCES plugins/FirstPerson/plugin.cpp
+    MANIFEST plugins/FirstPerson/manifest.json
+    PACKAGE_NAME FirstPerson)
+target_link_libraries(FirstPerson PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(NoSkillCD
     SOURCES plugins/NoSkillCD/plugin.cpp
@@ -298,6 +355,11 @@ cabbird_add_plugin(KeepOneHp
     MANIFEST plugins/KeepOneHp/manifest.json
     PACKAGE_NAME KeepOneHp)
 target_link_libraries(KeepOneHp PRIVATE nlohmann_json::nlohmann_json)
+
+cabbird_add_plugin(PerformanceTuning
+    SOURCES plugins/PerformanceTuning/plugin.cpp
+    MANIFEST plugins/PerformanceTuning/manifest.json
+    PACKAGE_NAME PerformanceTuning)
 
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>

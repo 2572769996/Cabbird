@@ -170,7 +170,7 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
     // GUIDs are removed from `available` while this list is being built.
     for (const auto* rowPointer : orderedRows) {
         const auto& row = *rowPointer;
-        if (row.labor <= 0 || row.bestGuid.empty() || IsOptimal(row)) continue;
+        if (row.preserved || row.labor <= 0 || row.bestGuid.empty() || IsOptimal(row)) continue;
         const bool ranch = row.slot == "ranch-manager" || row.slot == "pasture";
         const bool gather = row.slot == "collect" && HasGatherPlacement(row.buildId);
         const bool crop = row.slot == "plant" || row.slot == "water" || row.slot == "harvest";
@@ -240,6 +240,7 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
         step.sourceRanchBlock = sourceRanchBlock;
         step.sourceRanchSlot = sourceRanchSlot;
         step.ranchSlot = row.ranchSlot;
+        step.preserveRanch = snapshot.preserveRanch;
         step.ranchBlock = row.block;
         step.replace = replace;
         step.cropLabor = row.slot == "plant" ? 1001 : row.slot == "water" ? 1002
@@ -427,6 +428,53 @@ bool RanchPlace(const CabbirdIl2CppApiV2& api, NativeState& state, unsigned bloc
         game::Reply(r, state, result);
         return result;
     });
+}
+
+bool RanchPlacementPreflight(const CabbirdIl2CppApiV2& api, NativeState& state,
+                             const DispatchStep& step, bool& alreadyPlaced,
+                             std::string& error) {
+    std::string output;
+    alreadyPlaced = false;
+    const bool read = game::Run(api, state, output, error, [&](game::Runtime& r) {
+        const auto pet = game::Guid(step.petGuid);
+        game::Require(step.ranchBlock > 0 && step.ranchSlot >= 0, "step");
+        auto* store = game::Store(r);
+        auto* ranches = game::Call(r, store, "get_HomeRanchDataDic",
+            "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchData>");
+        game::Require(ranches != nullptr, "ranch-read");
+
+        std::string target;
+        bool targetRanchFound = false;
+        bool grazingElsewhere = false;
+        for (auto* ranch : r.Items(ranches, 4096)) {
+            const auto block = r.Read<std::uint32_t>(ranch, "blockId", "System.UInt32");
+            if (block == static_cast<unsigned>(step.ranchBlock)) {
+                targetRanchFound = true;
+                target = "0";
+            }
+            const auto slots = game::RanchSlots(r, ranch);
+            game::Require(slots.has_value(), "ranch-read");
+            for (const auto& entry : *slots) {
+                const auto index = entry["i"].get<int>();
+                const auto occupant = entry["pet"].get<std::string>();
+                if (block == static_cast<unsigned>(step.ranchBlock) && index == step.ranchSlot)
+                    target = occupant;
+                else if (occupant == step.petGuid)
+                    grazingElsewhere = true;
+            }
+        }
+
+        game::Require(targetRanchFound, "ranch-read");
+        if (step.ranchSlot > 0 && target == step.petGuid) {
+            alreadyPlaced = true;
+            return game::Json{{"ok", true}, {"alreadyPlaced", true}};
+        }
+        game::Require(!grazingElsewhere, "already-grazing");
+        if (step.ranchSlot > 0)
+            game::Require(target == "0" || target == step.expectedGuid, "vacancy");
+        return game::Json{{"ok", true}};
+    });
+    return read;
 }
 
 bool RanchVerify(const CabbirdIl2CppApiV2& api, NativeState& state, unsigned block, int slot,

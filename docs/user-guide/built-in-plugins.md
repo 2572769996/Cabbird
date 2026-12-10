@@ -30,20 +30,24 @@
 | Auto Loot | `cabbird.auto-loot` | Cabbird | 分类拾取、砍伐采矿、宝箱、书本与留声 |
 | 更好的动作（BetterPose） | `cabbird.better-pose` | Cabbird / CarolBicsi | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | Cabbird | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
+| 第一人称视角（First Person） | `cabbird.first-person` | Cabbird | 自动跟随角色双眼、手动眼高与前后偏移、FOV 和自身模型隐藏 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | NEKONIKO | 清除当前角色与奇波的技能冷却与充能 |
 | 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环（可保留一滴血、保护稀有种）、无限冲刺和奇波擂台（对战 NPC） |
 | Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
 | 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
-| 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
+| 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya / CarolBicsi | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
 | 家园奇波排班（Home Kibo Planner） | `cabbird.home-kibo-planner` | 帕鲁 | 扫描家园岗位、推荐并执行派驻、一键撤回在岗奇波 |
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
-| 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
+| 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya / CarolBicsi | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
+| 抓工作奇波（Work Kibo） | `lienchu.work-kibo` | Sakuya / Lienchu / CarolBicsi | 按工种勾选奇波并规划路线捕捉，检查工种评分，可选放生未达标的个体 |
+| 首领巡回（Boss Kibo） | `sakuya.boss-kibo` | Sakuya / CarolBicsi | 两张大地图的首领点轮流传送，捕捉勾选的特殊个体首领，击杀其余首领，按轮数重复 |
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
 | 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
 | 保留一滴血（Keep One HP） | `laoyb114514.keep-one-hp` | laoyb114514 | 用游戏自带血量锁把敌对怪物压在一滴血，含快捷键、刷新间隔与 BOSS/变体筛选 |
+| 性能调整（Performance Tuning） | `laoyb114514.performance-tuning` | laoyb114514 / CarolBicsi | 追帧上限、阴影与 LOD、游戏日志、内存清理和卡顿统计 |
 
 ## 作者与移植来源
 
@@ -114,13 +118,16 @@
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
+| 第一人称视角（First Person） | `config-first-person-settings.json` |
 | 家园奇波排班 | `config-home-kibo-planner-settings.json` |
+| 抓工作奇波 | `config-work-kibo-settings.json` |
+| 首领巡回 | `config-boss-kibo-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
 例如 Move Speed 的完整路径为
 `Cabbird/config/plugins/cabbird.move-speed/config-movement-settings.json`。
-Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools、帧率解锁（FPS Unlock）、全局速度（Global Speed）、角色模型放大（Character Scale）和必定暴击（Always Crit）使用宿主管理的窗口，其位置、尺寸与开合状态另存于
+Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools、First Person、帧率解锁（FPS Unlock）、全局速度（Global Speed）、角色模型放大（Character Scale）和必定暴击（Always Crit）使用宿主管理的窗口，其位置、尺寸与开合状态另存于
 `Cabbird/state/ui-window-state.json`。
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
@@ -488,6 +495,16 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 保存项：额外视距、视角 FOV、自由相机开关、场景跟随加载、移动速度、激活键与传送快捷键。
 
+## 第一人称视角（First Person）
+
+加载后默认启用第一人称视角和“自动定位视点”，保留游戏原有的鼠标转向与角色操作。自动模式读取当前角色实际使用的双眼关节，以双眼中点定位，逐帧跟随位置、动作和模型缩放，切换角色或更换骨架时重新绑定。双眼关节不完整时回退到头部骨骼。关闭自动定位后可调整相对角色根位置的手动眼高（0.1–5 m，默认 1.6 m）；头部骨骼不可用时也使用这一眼高并在开关处提示。前后偏移沿镜头水平朝向微调（−0.5–0.5 m，默认 0.05 m），低头时保持视点高度，视角 FOV 为 40–120°（默认 75°）。缩短近裁剪距离以减少近处遮挡，默认隐藏自身模型，可在窗口关闭此选项；关闭后阻止游戏按距离或视角淡出当前角色。
+
+切换角色或场景时重新绑定目标；关闭视角或停用插件时恢复仍由插件持有的相机参数与模型显示。取消“隐藏自身模型”时，清除当前角色残留的相机淡出，并在渲染代理的相机层拦截后续淡出写入；其他角色与其他渲染层保持游戏原有行为。离开第一人称后恢复最近一次游戏请求的相机淡出值。可配置按下切换或按住生效的快捷键，默认未绑定。重置设置保留当前视角开关。
+
+镜头覆盖在游戏主相机提交最终状态后应用，不占用更好的动作和角色模型放大的 LateUpdate 后入口，可与姿态编辑同时使用。相机工具的视距、FOV、自由相机与更好的动作的环绕相机仍应与第一人称视角分开启用。入口暂时被占用时插件会自动重新尝试；启动后从未收到主相机更新时会报告错误。正常工作后的相机暂停会在连续两帧未更新后恢复插件持有的状态，继续更新时自动重新应用。
+
+保存项：视角开关、自动定位开关、手动眼高、前后偏移、FOV、隐藏自身模型与快捷键。升级到双眼定位时，旧配置的前后偏移重置为默认值一次；之后调整的偏移正常持久化。其余设置保留，旧配置默认开启自动定位。
+
 ## No Skill Cooldown
 
 清除当前角色与奇波的技能冷却与充能，默认加载即生效，可在插件窗口开关或配置快捷键。
@@ -505,6 +522,8 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 家园自动化可独立开启浇水、收获、补种、牧场与奖励，或执行一次农田操作、领取家园奖励。
 石磨页读取石磨自己的配方，同品质作物做出同品质产物；可按每种作物的目标份数或黑白名单逐单下单，
 设置每种作物保留数量，整台石磨做完后一次领取，并列出背包中的家园物品及其 ID。
+石磨与工坊页可勾选“重新上线后继续正在运行的任务”（默认开启）：关游戏时仍在运行的任务连同剩余目标一起保存，
+下次上线自动接续，已下的订单不会重复；重新登录期间家园尚未加载时等待而不是停止。
 世界工具提供钓鱼、时间天气、战斗镜头、伤害数字、游戏界面、星脉恢复、迷雾、轮廓与常用界面入口。
 停用时在游戏线程恢复插件仍持有的临时状态。
 
@@ -514,6 +533,14 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 图像识别放生和制卡通过用户填写的外部命令运行，运行包不包含 Python 助手及其运行环境。
 使用这些操作前需要配置相应命令；原生捕捉和 HomeInventory 的原生放生不依赖 Python。
 执行时需要游戏在前台并关闭捕获鼠标的管理界面，停止任务或停用插件会取消助手进程。
+
+抓工作奇波与路线捕捉共用捕捉流程，设置互相独立，两者不要同时运行。在工种页勾选奇波（或用一键配置勾好所有工种）后按开始，按点位资料规划路线；
+捕捉后读取工种评分，达标的保留，未达标的默认只列出，开启放生后才放生。特殊个体、稀有种、S 资质、上锁或工作中的奇波不会被放生。
+
+首领巡回同样共用路线捕捉的流程，设置互相独立，不要和路线捕捉、抓工作奇波同时运行。按开始后依次传送萌芽谷、芙丽斯城的首领点：
+异色、闪光、星彩等勾选的特殊类型先削弱再捕捉，其余首领（含稀有首领）击杀，两张地图都跑完算一轮，跑满设定轮数后停止。
+每张地图开跑前向游戏确认在场的首领，等刷新的点跳过；目录外的首领点（如凶兽首领）和当日刷新的首领也会加入。
+多条血的首领倒下后在原地等下一条血，血量长时间不降才放弃；可选巡回期间开启游戏原生无敌，停止后恢复原状态。
 
 地图标记负责探索点、蛋和每日宝箱的分类与逐个交互；稀有度扫描负责全地图奇波分组巡回、去重和按条件捕捉。
 扫描清单、临时目标与待确认操作不会作为下次启动的任务保存。
@@ -553,3 +580,31 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 
 > [!WARNING]
 > 被锁住的敌人无法被击杀，击杀类任务、掉落结算与击杀统计不会推进；需要击杀的敌人应先关闭该功能。
+
+## 性能调整（Performance Tuning）
+
+四组运行时调整可独立开关，另有统计页。追帧、阴影/LOD 和日志设置在第一次写入前读取引擎原值，
+关闭开关或停用插件时恢复；内存清理执行后不能撤销。插件每 500 ms 同步一次所选设置，以应对游戏在切换场景或画质时重设参数。
+
+**追帧**：通过 `UnityEngine.Time.maximumDeltaTime` 限制单帧最多补多少个固定步进（0.034–0.3333 秒，默认 0.0667 秒，
+按 30 Hz 固定步长即最多 2 次）。它不改变平均帧率，只缩短一次卡顿之后连续补步进造成的尾巴；
+代价是长卡顿时游戏内时间比墙钟慢，战斗节奏会显得迟滞。
+
+**阴影/LOD**：`QualitySettings` 的 `shadowDistance`、`shadowCascades`、`shadowResolution`、`lodBias` 与 `shadows`。
+面板里的“引擎当前”显示每轮读回的参数；实际画面效果取决于游戏渲染管线。
+
+**日志**：`Application.SetStackTraceLogType` 关闭五种 `LogType` 的调用栈采集，`Debug.unityLogger.logEnabled` 可整体静音。
+静音同时去掉日志的格式化、抓栈与落盘，但不会阻止异常继续抛出，也不影响游戏自身的崩溃上报。
+
+**内存**：按间隔或手动执行 `Resources.UnloadUnusedAssets` 与 `GC.Collect`，并可在设定分钟数后提示重启。
+清理只针对已无引用的资源，不保证进程占用立即下降；频繁执行会带来可见卡顿。
+
+**统计**：每帧用墙钟计时，超过 50 ms 的卡顿帧另外读一次 `Time.deltaTime`，面板把同一帧的墙钟与 Unity 实际推进并排显示，
+差值用于观察游戏时间推进与实际耗时的差异，游戏速度调整也会影响这项统计。统计行写入插件状态目录下的 `logs\performance-<启动时间>.log`，
+每次启动一个文件，只保留最近三次，写盘在 Worker 线程完成，停止插件时同步补写最后一行。
+
+保存项：四组开关与各自的数值。设置文件为宿主配置目录中的 `config-performance-tuning-settings.json`；
+所有方法按名称从活体 IL2CPP metadata 解析，不需要兼容 profile。
+
+> [!WARNING]
+> 静音会连同游戏自己的错误提示一起消失；要复现并排查崩溃时，应先关闭该开关。

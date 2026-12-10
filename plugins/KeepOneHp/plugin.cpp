@@ -684,7 +684,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor))
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("laoyb114514.keep-one-hp"), StringView("Keep One HP"), StringView("laoyb114514"),
+        StringView("laoyb114514.keep-one-hp"), StringView("Keep One HP"), StringView("laoyb114514 / CarolBicsi"),
         StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
     return Success();
 }

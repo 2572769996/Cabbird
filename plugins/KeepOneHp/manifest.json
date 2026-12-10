@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "laoyb114514.keep-one-hp",
   "name": "Keep One HP",
-  "author": "laoyb114514",
+  "author": "laoyb114514 / CarolBicsi",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "description": "Holds hostile monsters at one drop of HP through the game's own HP lock, with a hotkey, a configurable refresh interval and boss/variant filters.",

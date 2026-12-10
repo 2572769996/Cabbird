@@ -6,6 +6,8 @@
 
 **稳定、灵活、开放的《蓝色星原: 旅谣》插件平台**
 
+<a href="https://discord.gg/tfeh8QQ9Vy"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Cabbird Discord" /></a>
+
 <p align="center">
   <a href="docs/user-guide/README.md">用户文档</a> ·
   <a href="docs/developer-guide/README.md">开发者文档</a> ·
@@ -85,6 +87,8 @@
 | **自动拾取** | 按分类拾取物品、砍伐采矿、宝箱、书本与留声 |
 | **更好的动作** | 可视化 3D 骨骼姿态编辑，支持骨骼拖拽、双骨 IK、对称镜像、环绕相机与姿态导入导出 |
 | **相机工具** | 调整额外视距与 FOV、自由相机及场景跟随加载，开发者模式下支持传送到相机位置 |
+| **第一人称视角** | 按角色双眼自动定位，保留鼠标转向，可调整眼高、前后偏移与 FOV，控制自身模型显示 |
+| **性能调整** | 追帧上限、阴影与 LOD、游戏日志、内存清理和卡顿统计 |
 | **IL2CPP 导出** | 导出类型、方法、元数据与资源清单，仅在开发者模式下显示 |
 
 ### 🌐 第三方插件

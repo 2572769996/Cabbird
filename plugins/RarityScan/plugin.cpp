@@ -177,7 +177,10 @@ constexpr auto kEntityType = "Lens.Gameplay.Modules.BigWorld.Entity";
 // needs a moment to travel and to load the area the pet stands in.
 constexpr ULONGLONG kCatchTravelMs = 800;
 
-// How long the answer of the server is waited for, in milliseconds.
+// Searching or travelling to an unloaded target must not stall a whole attempt.
+constexpr ULONGLONG kCatchSearchMs = 3000;
+
+// An owned capture transaction keeps its full server response window.
 constexpr ULONGLONG kCatchAnswerMs = 20000;
 
 // How many times a catch is tried at the place of a row before the plugin
@@ -7440,7 +7443,7 @@ void TryCatchAgain(Context& c) {
     c.catchPollUntil_.store(0);
     c.catchAsked_.store(false);
     c.catchEarliest_.store(GetTickCount64() + kCatchRetryMs);
-    c.catchDeadline_.store(GetTickCount64() + kCatchAnswerMs);
+    c.catchDeadline_.store(GetTickCount64() + kCatchSearchMs);
 }
 
 // Counts a try of the catch.
@@ -9590,7 +9593,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 c.catchEntityId_.store(catchRow.kind == "entity" ? catchRow.objectId : 0);
                 c.catchConfigId_.store(catchRow.enemyId);
                 c.catchRarity_.store(catchRow.specialType);
-                c.catchDeadline_.store(GetTickCount64() + kCatchAnswerMs);
+                c.catchDeadline_.store(GetTickCount64() + kCatchSearchMs);
                 c.catchEarliest_.store(GetTickCount64() + kCatchTravelMs);
                 c.catchAsked_.store(false);
                 c.catchTries_.store(0);

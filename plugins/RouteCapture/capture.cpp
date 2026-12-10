@@ -11,8 +11,12 @@
 #include "automation.hpp"
 #include "route_files.hpp"
 #include "settings.hpp"
+#if defined(AZUR_WORK_KIBO)
+#include "../WorkKibo/work_kibo.hpp"
+#endif
 #include "native_route.hpp"
 #include "native_mining.hpp"
+#include "native_transfer.hpp"
 #include "toast_filter.hpp"
 
 #include <windows.h>
@@ -27,8 +31,12 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <memory>
+#include <ctime>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,22 +54,45 @@ constexpr bool kRoute = true;
 constexpr std::string_view kContract = "sakuya.route-capture.v1", kId = "sakuya.route-capture",
                            kName = "RouteCapture", kConfigId = "route-capture-settings",
                            kWindowId = "azur-route-capture";
+#elif defined(AZUR_WORK_KIBO)
+constexpr bool kRoute = true;
+constexpr std::string_view kContract = "lienchu.work-kibo.v1", kId = "lienchu.work-kibo",
+                           kName = "WorkKibo", kConfigId = "work-kibo-settings",
+                           kWindowId = "lienchu-work-kibo";
+#elif defined(AZUR_BOSS_KIBO)
+constexpr bool kRoute = true;
+constexpr std::string_view kContract = "sakuya.boss-kibo.v1", kId = "sakuya.boss-kibo", kName = "BossKibo",
+                           kConfigId = "boss-kibo-settings", kWindowId = "sakuya-boss-kibo";
 #else
 constexpr bool kRoute = false;
 constexpr std::string_view kContract = "sakuya.capture.v1", kId = "sakuya.capture", kName = "Capture",
                            kConfigId = "capture-settings", kWindowId = "azur-capture";
 #endif
-constexpr std::string_view kVersion = "0.4.4";
+constexpr std::string_view kVersion = route_capture::kWorkKibo || route_capture::kBossKibo ? "0.1.0" : "0.4.4";
+// The builds whose stops come from a fixed choice instead of the route planner and the name lists.
+constexpr bool kFixedRoute = route_capture::kWorkKibo || route_capture::kBossKibo;
+constexpr std::string_view kAuthor = route_capture::kWorkKibo ? "Sakuya, Lienchu / CarolBicsi" : "Sakuya / CarolBicsi";
 constexpr int kSpotMode = 5;
 constexpr std::size_t kMaximumTargets = 40;
 constexpr std::size_t kNameBytes = 64;
 constexpr std::size_t kMaximumSpots = 500;
+constexpr std::size_t kMaximumWorkPicks = 300;
+constexpr int kMaximumWorkPick = 99 * route_capture::kWorkPickStep;
 constexpr std::size_t kMaximumRouteFamilies = 64;
+constexpr std::size_t kMaximumBossSkip = 64;
 constexpr double kCoordinateLimit = 1000000.0;
 constexpr auto kTickInterval = 200ms;
+constexpr auto kScanInterval = 100ms;  // between the parts of a scan for deposits; a map has thousands of objects
 constexpr double kArriveRadius = 6.0;
 // smallWindow: the window used while capturing (UnityEngine.FullScreenMode.Windowed = 3).
 constexpr std::int32_t kSmallWidth = 800, kSmallHeight = 600, kWindowedMode = 3;
+
+// The maps of the two-map rotation, and the maps a transfer may start from (not from instances).
+constexpr std::array<std::int32_t, 2> kRotation{100, 101};
+bool Transferable(std::int32_t world) { return world == 100 || world == 101 || world == 200; }
+constexpr auto kMiningTrip = 60s;   // a transfer to mine needs at least this much mining time
+constexpr auto kTransferRetry = 15s;  // asks again when the game has not begun to leave the map by then
+constexpr int kTransferTries = 3;
 
 // Star knot cards on the JP client (common_item type 410). Names come from the locale.
 constexpr std::array<std::uint32_t, 10> kCardIds{1000001, 1000002, 1000003, 1000004, 1000005,
@@ -140,7 +171,32 @@ Json Schema() {
         {"hideDamageText", ToggleSchema()}, {"spotLandSeconds", NumberSchema(0, 15)},
         {"scanGapSeconds", NumberSchema(0.2, 10)}, {"scanBatch", IntegerSchema(1, 32)},
         {"captureLimit", IntegerSchema(0, 9999)}, {"releaseCaught", ToggleSchema()},
-        {"craftQuick", ToggleSchema()}, {"craftItem", IntegerSchema(0, 99999999)}});
+        {"craftQuick", ToggleSchema()}, {"craftItem", IntegerSchema(0, 99999999)},
+        {"dualMap", ToggleSchema()}, {"mineMap", {{"type", "integer"}, {"enum", {0, kRotation[0], kRotation[1]}}}},
+        {"mineOres", IntegerSchema(0, route_capture::kAllOres)}, {"minePause", IntegerSchema(0, 10)},
+        {"mapTrip", IntegerSchema(10, 120)},
+        {"mineSettle", IntegerSchema(1, 30)}, {"mineTimeout", IntegerSchema(30, 300)}, {"mineArrive", ToggleSchema()},
+        {"mapSettle", IntegerSchema(1, 30)}, {"mapTimeout", IntegerSchema(30, 300)},
+        {"mapArrive", ToggleSchema()}});
+    if constexpr (route_capture::kWorkKibo) {
+        auto& properties = schema["properties"];
+        properties["workWorld"] = IntegerSchema(0, 4);
+        properties["workMinScore"] = IntegerSchema(0, 100);
+        properties["workRelease"] = ToggleSchema();
+        properties["workPicks"] = {{"type", "array"}, {"maxItems", kMaximumWorkPicks}, {"items", IntegerSchema(1, kMaximumWorkPick)}};
+    }
+    if constexpr (route_capture::kBossKibo) {
+        auto& properties = schema["properties"];
+        properties["bossRounds"] = IntegerSchema(1, 99);
+        properties["bossKill"] = ToggleSchema();
+        properties["bossLinger"] = IntegerSchema(0, 60);
+        properties["bossStall"] = IntegerSchema(5, 300);
+        properties["bossSearch"] = IntegerSchema(20, 150);
+        properties["bossDaily"] = ToggleSchema();
+        properties["bossGod"] = ToggleSchema();
+        properties["bossSkip"] = {{"type", "array"}, {"maxItems", kMaximumBossSkip}, {"items", IntegerSchema(1, 2147483647)}};
+        properties["bossSpecies"] = {{"type", "array"}, {"maxItems", kMaximumBossSkip}, {"items", IntegerSchema(1, 2147483647)}};
+    }
     // Existing 0.3 settings predate these fields; Settings supplies their defaults on read.
     constexpr std::string_view added[] = {"autoEnter", "autoRelease", "autoCraft", "idleMine", "idleMineReturn",
         "releaseThreshold", "craftThreshold", "releaseCommand", "craftCommand", "releaseTalents", "dexLimit",
@@ -148,7 +204,9 @@ Json Schema() {
         "routeFilter", "addToKill", "skipSpecialTypes", "specialMask", "mapRadius", "dexRadius", "mapWait",
         "dexWait", "spotKillRadius", "spotKillHits", "ballList", "catalogPetId", "hideDamageText", "spotLandSeconds",
         "scanGapSeconds", "scanBatch", "captureLimit", "releaseCaught", "craftQuick", "craftItem", "tpLoadSeconds", "shinyPrismatic",
-        "tpRetries", "tpRetryGap", "smallWindow"};
+        "tpRetries", "tpRetryGap", "smallWindow", "dualMap", "mineMap", "mineOres",
+        "minePause", "mapTrip", "mapSettle", "mapTimeout", "mapArrive",
+        "mineSettle", "mineTimeout", "mineArrive"};
     auto& required = schema["required"];
     std::erase_if(required.get_ref<Json::array_t&>(), [&](const Json& key) {
         return std::find(std::begin(added), std::end(added), key.get<std::string>()) != std::end(added);
@@ -162,7 +220,8 @@ bool Valid(const Settings& s) {
                           s.killOthers, s.killSkipUnfilled, s.skipSpecial, s.killOnFull, s.resumeTimer,
                           s.routeLine, s.routeTargets, s.autoEnter, s.autoRelease, s.autoCraft,
                           s.idleMine, s.verifyCapture, s.spotBatch, s.groupKill, s.addToKill, s.skipSpecialTypes,
-                          s.hideDamageText, s.releaseCaught, s.craftQuick};
+                          s.hideDamageText, s.releaseCaught, s.craftQuick, s.dualMap, s.mapArrive, s.mineArrive, s.workRelease,
+                          s.bossKill, s.bossDaily, s.bossGod};
     if (!std::all_of(toggles.begin(), toggles.end(), Toggle)) return false;
     if (std::find(kModes.begin(), kModes.end(), s.mode) == kModes.end()) return false;
     if (!Range(s.radius, 5, 120) || s.waitSeconds < 1 || s.waitSeconds > 30 || !Range(s.hpPercent, 5, 60) ||
@@ -184,10 +243,20 @@ bool Valid(const Settings& s) {
         !Range(s.spotKillRadius, 5, 120) || s.mapWait < 1 || s.mapWait > 30 || s.dexWait < 1 || s.dexWait > 30 ||
         s.spotKillHits < 1 || s.spotKillHits > 64 || s.ballList.size() > 512 || s.catalogPetId > 2147483647u ||
         !Range(s.spotLandSeconds, 0, 15) || !Range(s.scanGapSeconds, 0.2, 10) || s.scanBatch < 1 || s.scanBatch > 32 ||
-        s.captureLimit < 0 || s.captureLimit > 9999 || s.craftItem > 99999999)
+        s.captureLimit < 0 || s.captureLimit > 9999 || s.craftItem > 99999999 ||
+        (s.mineMap != 0 && s.mineMap != kRotation[0] && s.mineMap != kRotation[1]) || s.mineOres > route_capture::kAllOres ||
+        s.minePause < 0 || s.minePause > 10 || s.mapTrip < 10 || s.mapTrip > 120 || s.mapSettle < 1 || s.mapSettle > 30 || s.mapTimeout < 30 || s.mapTimeout > 300 ||
+        s.mineSettle < 1 || s.mineSettle > 30 || s.mineTimeout < 30 || s.mineTimeout > 300 ||
+        s.workWorld < 0 || s.workWorld > 4 || s.workMinScore < 0 || s.workMinScore > 100 || s.workPicks.size() > kMaximumWorkPicks ||
+        s.bossRounds < 1 || s.bossRounds > 99 || s.bossLinger < 0 || s.bossLinger > 60 || s.bossStall < 5 || s.bossStall > 300 || s.bossSearch < 20 || s.bossSearch > 150 || s.bossSkip.size() > kMaximumBossSkip || s.bossSpecies.size() > kMaximumBossSkip)
         return false;
     for (const auto family : s.routeFamilies)
         if (family < 0 || family > 100000) return false;
+    for (const auto pick : s.workPicks)
+        if (pick < 1 || pick > kMaximumWorkPick) return false;
+    for (const auto* list : {&s.bossSkip, &s.bossSpecies})
+        for (const auto species : *list)
+            if (species < 1) return false;
     for (const auto* list : {&s.targets, &s.killTargets})
         for (const auto& name : *list)
             if (name.empty() || name.size() > kNameBytes) return false;
@@ -248,6 +317,7 @@ struct SettingsEdits {
     std::vector<std::pair<int Settings::*, int>> scalars;
     std::optional<std::vector<Spot>> spots, wait_points;
     std::optional<std::vector<std::string>> targets, kill_targets;
+    std::optional<std::vector<int>> boss_species;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -295,9 +365,11 @@ private:
     void Take() {
         azur::Require(player && motion, "Player motion service is unavailable");
         CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
-        azur::Require(Succeeded(player->snapshot(player->user, &snapshot)) &&
-                          (snapshot.flags & CABBIRD_UNITY_PLAYER_V1_VALID) && snapshot.entity_id != 0,
-                      "No live player for the position hold");
+        if (!Succeeded(player->snapshot(player->user, &snapshot)) ||
+            !(snapshot.flags & CABBIRD_UNITY_PLAYER_V1_VALID) || snapshot.entity_id == 0) {
+            snapshot.reason[sizeof(snapshot.reason) - 1] = 0;
+            azur::Fail(std::string("No live player for the position hold: ") + snapshot.reason);
+        }
         CabbirdUnityPlayerMotionRequestV1 request{sizeof(request)};
         request.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_HOLD_POSITION;
         request.entity_id = snapshot.entity_id;
@@ -321,7 +393,9 @@ struct Command {
 
 // Game -> render.
 struct View {
-    bool world_ready{}, has_position{}, running{}, automation_waiting{}, automation_active{};
+    bool world_ready{}, has_position{}, running{}, automation_waiting{}, automation_active{}, waiting{};
+    int trip_seconds{};  // what the last change of map took, 0 = none yet
+    int boss_pass{};     // BossKibo: passes over every planned boss finished this run
     std::int32_t world{};
     azur::Vec3 position{};
     std::string phase{"idle"}, status, error;
@@ -344,16 +418,24 @@ struct Context {
     const CabbirdSchedulerServiceV1* scheduler{};
     const CabbirdInputServiceV1* input{};
     const CabbirdTextureServiceV1* textures{};
-    std::array<CabbirdGenerationHandleV1, 3> hotkeys{};
+    std::array<CabbirdGenerationHandleV1, 2> hotkeys{};  // record a stop, record the standby point
+    CabbirdGenerationHandleV1 stop_key{};                // only while there is something to stop
+    Clock::time_point next_stop_key{};
     std::array<CabbirdGenerationHandleV1, kCardIds.size()> cards{};
     CabbirdGenerationHandleV1 window{}, cleanup{}, registry_task{};
     std::atomic<int> registry_ball{};
     std::int32_t collision_mask{-1};
     azur::KiboCatalog catalog;                              // immutable after Load
     std::unordered_map<std::string, std::string> zh_of_ja;  // immutable after Load
+#if defined(AZUR_WORK_KIBO)
+    std::vector<route_capture::WorkKibo> work;              // immutable after Load
+#endif
     std::string title;
 
     // Render-owned.
+    int work_all{};
+    int work_job{};  // the job shown in the work kibo tab
+    std::vector<int> work_without{};  // the jobs the one-click choice found nothing for
     Settings settings;
     View shown;
     bool enabled_ui{};
@@ -395,6 +477,14 @@ struct Context {
     route_capture::Mining mining;
     route_capture::ToastFilter toasts;
     route_capture::RewardFilter rewards;
+    // The error log: what went wrong since the game started, newest first. Written by any thread.
+    struct Problem { std::string time, text, detail; int count{1}; };
+    std::mutex problem_lock;
+    std::vector<Problem> problems;
+    std::string shown_error;
+#if defined(AZUR_BOSS_KIBO)
+    std::optional<bool> god_before;  // the game's no-damage state before the patrol turned it on
+#endif
     std::optional<bool> damage_shown;  // the game's damage number state before capturing hid it
     MotionHold hold;
     Settings s;
@@ -405,17 +495,40 @@ struct Context {
     bool task_active{}, task_craft{}, task_retry{}, task_waiting{};
     Clock::time_point task_started{}, task_retry_at{}, next_enter{};
     bool mining_active{}, mining_target{}, mining_returning{}, mining_exhausted{}, wait_position_valid{}, mining_manual{};
+    bool mining_scan{};  // looking for deposits
+    int mined{}, unmined{};  // since the last return from mining
+    // The maps mined out, until the deposits are back. Only for the deposits ticked then.
+    struct MinedOut { Clock::time_point until{}; std::uint32_t ores{}; };
+    std::map<std::int32_t, MinedOut> mined_out;
+    std::optional<std::map<std::int32_t, std::int32_t>> bag_before;  // the bag when the mining started
+    bool mine_rest{};        // a deposit broke: staying minePause seconds for its drops
     azur::Vec3 wait_position{};
     std::int32_t wait_world{};
     Clock::time_point next_mine{}, mine_timeout{};
     Clock::time_point next_bind{}, next_tick{}, next_retry{}, next_points{}, next_snapshot{}, next_position{};
     Clock::time_point pending_since{}, goto_deadline{};
     bool goto_pending{}, arrived{}, kill_switch{}, hold_lost{};
+    bool goto_again{};  // the teleport to goto_target could not start yet
+    Clock::time_point jump_failing{}, jump_failed{};  // the first and the last failure of one teleport
     // The screen mode taken before switching to the small capture window; restored when capture ends.
     struct Screen { bool saved{}; std::int32_t width{}, height{}, mode{}; Clock::time_point retry{}; } screen;
     Clock::time_point round_wait_until{};  // a finished round waits here for the respawn
     azur::Vec3 goto_target{};
+    // Between rounds: `home` is the map whose round ended (0 = a round is running), `due` the next round of each map.
+    // mining: the wait has gone to another map to mine, so the way back is part of the mining.
+    struct Plan { std::int32_t home{}; bool mining{}; std::map<std::int32_t, Clock::time_point> due; } plan;
+    // A transfer to another map on the way to a round or to mining. Only while capturing is on.
+    struct Journey {
+        std::int32_t target{};
+        bool requested{}, kill{}, leaving{};  // leaving: the game has begun to load
+        bool mining{};  // to the mining map or back from it, not the two-map rotation
+        int tries{};
+        Clock::time_point started{}, asked{}, deadline{}, stable{};
+    } journey;
+    bool work_planned{};  // WorkKibo, BossKibo: the stops of this run are planned
     int slow_ticks{};
+    // BossKibo: the maps whose boss round is done in the current pass.
+    std::set<std::int32_t> boss_done;
     std::int32_t points_world{-1};
     int points_skip_boss{-1};
     std::string static_points, live_points, points_text, points_error;
@@ -427,11 +540,12 @@ void AddScalarEdit(Context& c, int Settings::* member, int value) {
     c.edits.scalars.emplace_back(member, value);
 }
 
+void Log(Context& c, std::uint32_t level, std::string_view message, bool problem = true) noexcept;
+
 void PersistDesired(Context& c) {
     ++c.revision;
-    if (!c.config.Queue(Json(c.published)) && c.core && c.core->log)
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                    StringView("RouteCapture settings could not be queued for saving"));
+    if (!c.config.Queue(Json(c.published)))
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "RouteCapture settings could not be queued for saving");
 }
 
 void SetDesiredScalar(Context& c, int Settings::* member, int value) {
@@ -463,6 +577,7 @@ CabbirdStatusV1 BindFeatureHotkeys(Context& c, const CabbirdHostApiV1* host) {
             c.enabled.store(value);
             if (!transient) c.desired_enabled.store(value);
         }, {}, {}});
+    if constexpr (!kFixedRoute) {
     for (const auto& spec : kToggleHotkeys) {
         const auto member = spec.member;
         entries.push_back({spec.id, spec.key, spec.english,
@@ -527,12 +642,74 @@ CabbirdStatusV1 BindFeatureHotkeys(Context& c, const CabbirdHostApiV1* host) {
         static_cast<void>(c.route_files.Queue(false, document.dump(2), "catch-targets.json"));
     });
     action("import-targets", "targets.import", "Import target lists", [&c] { static_cast<void>(c.route_files.Queue(true, {}, "catch-targets.json")); });
+    }
     return c.feature_hotkeys.Bind(host, c.text, std::move(entries));
 }
 
-void Log(Context& c, std::uint32_t level, std::string_view message) noexcept {
-    if (!c.core || !c.core->log) return;
-    try { c.core->log(c.core->user, level, StringView(message)); } catch (...) {}
+constexpr std::size_t kMaximumProblems = 60;
+
+// What a message of the code means to the player. It goes by the words of the message: one that is
+// reworded has to be reworded here too, or it only reads as another problem.
+std::string ProblemText(const Context& c, std::string_view message) {
+    const auto has = [&](std::string_view part) { return message.find(part) != std::string_view::npos; };
+    if (has("teleport is tried again"))
+        return c.w.Text("problem.teleport_again", "A teleport could not start; it is tried again");
+    if (has("character changed during"))
+        return c.w.Text("problem.character", "The character changed during a teleport; capturing stopped");
+    if (has("No live player") || has("Controlled ") || has("Position hold was refused") || has("osition component is unavailable"))
+        return c.w.Text("problem.player", "Your character could not be read; the game may have hung or be loading");
+    if (has("transfer to mine was refused"))
+        return c.w.Text("problem.mine_trip", "The game did not let you travel to the map to mine");
+    if (has("settlement or refund"))
+        return c.w.Text("problem.settlement", "The last capture is not settled yet");
+    if (has("No allowed capture card"))
+        return c.w.Text("problem.card", "No capture card that may be used is left");
+    if (has("Bag before mining") || has("Bag after mining"))
+        return c.w.Text("problem.bag", "The bag could not be read; the mining log lacks what was gained");
+    if (has("sakuya.capture ") || has("compatibility profile"))
+        return c.w.Text("problem.files", "Files of the plugin are missing or damaged; install it again");
+    if (has("could not be queued for saving"))
+        return c.w.Text("problem.save", "The settings could not be saved");
+    if (has("world is not loaded") || has("is unavailable") || has("NullReference"))
+        return c.w.Text("problem.loading", "Data of the game could not be read; the game may be loading");
+    if (has("Missing ") || has("Managed ") || has("metadata"))
+        return c.w.Text("problem.version", "The plugin does not match the game; it may need an update");
+    return c.w.Text("problem.other", "Something else went wrong");
+}
+
+void AddProblem(Context& c, std::string text, std::string_view detail = {}) {
+    char clock[16]{};
+    std::tm local{};
+    const auto now = std::time(nullptr);
+    if (localtime_s(&local, &now) == 0) std::strftime(clock, sizeof(clock), "%H:%M:%S", &local);
+    Context::Problem problem{clock, std::move(text), std::string(detail)};
+    std::scoped_lock guard(c.problem_lock);
+    auto& list = c.problems;
+    // The same one again only counts up.
+    const auto same = std::ranges::find_if(list, [&](const auto& p) { return p.text == problem.text && p.detail == problem.detail; });
+    if (same != list.end()) {
+        problem.count = same->count + 1;
+        list.erase(same);
+    }
+    list.insert(list.begin(), std::move(problem));
+    if (list.size() > kMaximumProblems) list.pop_back();
+}
+
+// Warnings also go to the error log, unless `problem` is off.
+void Log(Context& c, std::uint32_t level, std::string_view message, bool problem) noexcept {
+    try {
+        if (problem && level >= CABBIRD_CORE_LOG_LEVEL_V1_WARNING) AddProblem(c, ProblemText(c, message), message);
+        if (c.core && c.core->log) c.core->log(c.core->user, level, StringView(message));
+    } catch (...) {}
+}
+
+// Errors shown in the window go to the error log too. Those that only point to it are there already.
+void LogShownError(Context& c) {
+    if (c.local.error == c.shown_error) return;
+    c.shown_error = c.local.error;
+    if (c.shown_error.empty() || c.shown_error == c.w.Text("error.runtime", "Capture is unavailable; see the error log in the Records tab") ||
+        c.shown_error == c.w.Text("mining.failed", "Mining is unavailable; see the error log in the Records tab")) return;
+    AddProblem(c, c.shown_error);
 }
 
 std::int64_t NowMs() {
@@ -678,9 +855,9 @@ void SetError(Context& c, std::string text, Clock::time_point now) {
     c.next_retry = now + 1s;
 }
 
-void RuntimeFailure(Context& c, std::string_view detail, Clock::time_point now) {
-    if (now >= c.next_retry) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, detail);
-    SetError(c, c.w.Text("error.runtime", "Capture is unavailable; check the runtime log"), now);
+void RuntimeFailure(Context& c, std::string_view detail, Clock::time_point now, bool problem = true) {
+    if (now >= c.next_retry) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, detail, problem);
+    SetError(c, c.w.Text("error.runtime", "Capture is unavailable; see the error log in the Records tab"), now);
 }
 
 void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r);
@@ -787,6 +964,18 @@ void DamageNumbers(Context& c, native::Runtime& r, bool hide) {
     c.damage_shown.reset();
 }
 
+// Mining ends here without going back; what it had counted so far goes with it.
+void ResetMining(Context& c) noexcept {
+    c.mining.Cancel();
+    c.mining_active = c.mining_target = c.mining_returning = c.mining_manual = c.mining_scan = c.mine_rest = false;
+    c.mined = c.unmined = 0;
+    c.bag_before.reset();
+}
+
+#if defined(AZUR_BOSS_KIBO)
+void Invincible(Context& c, native::Runtime& r, bool on);  // BossKibo/boss_plan.hpp
+#endif
+
 void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r) {
     c.stop_pending = true;
     c.running = false;
@@ -800,14 +989,19 @@ void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r) {
         c.task_active = c.task_retry = c.task_waiting = false;
     }
     attempt([&] { azur::Require(c.engine.Stop(r, c.s), "Capture settlement or refund is still pending"); });
-    c.mining.Cancel();
-    c.mining_active = c.mining_target = c.mining_returning = c.mining_manual = false;
+    ResetMining(c);
     attempt([&] { azur::Require(c.toasts.Stop(), "Native toast restoration failed"); });
     attempt([&] { azur::Require(c.rewards.Stop(), "Native reward window restoration failed"); });
     attempt([&] { DamageNumbers(c, r, false); });
-    c.goto_pending = c.arrived = c.kill_switch = false;
+#if defined(AZUR_BOSS_KIBO)
+    attempt([&] { Invincible(c, r, false); });
+#endif
+    c.goto_pending = c.goto_again = c.arrived = c.kill_switch = false;
     c.slow_ticks = 0;
-    if (!c.s.resumeTimer) c.round_wait_until = {};
+    if (!c.s.resumeTimer) {
+        c.round_wait_until = {};
+        if (!c.journey.target) c.plan = {};
+    }
     if (c.ground.Bound()) attempt([&] { c.ground.Cancel(m, c.hold); });
     if (failure) std::rethrow_exception(failure);
     c.local.phase = "idle";
@@ -846,11 +1040,44 @@ void Goto(Context& c, const azur::Managed& m, azur::Vec3 target, Clock::time_poi
     if (!c.ground.Bound()) c.ground.Bind(m, c.collision_mask);
     if (c.ground.Active()) c.ground.Cancel(m, c.hold);
     c.ground.Start(m, c.mover, c.hold, target, true, 200.f, c.s.tpLoadSeconds);
+    c.jump_failed = {};
     c.goto_pending = true;
     c.arrived = false;
     c.goto_target = target;
     // Landing may take the whole load wait; the arrival check gets a few seconds more on top.
     c.goto_deadline = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(c.s.tpLoadSeconds + 5.f));
+}
+
+// True while a teleport that could not start is to be tried again: after a hitch of the game the controlled
+// character is unknown for a moment. For 3 s at most.
+bool JumpAgain(Context& c, const std::exception& error, Clock::time_point now) {
+    if (now - c.jump_failed > 2s) {
+        c.jump_failing = now;
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string(kName) + ": the teleport is tried again: " + error.what());
+    }
+    const bool again = now - c.jump_failing < 3s;
+    c.jump_failed = again ? now : Clock::time_point{};
+    return again;
+}
+
+void Travel(Context& c, const azur::Managed& m, native::Runtime& r, azur::Vec3 target, Clock::time_point now) {
+    c.goto_again = false;
+    try {
+        Goto(c, m, target, now);
+    } catch (const std::exception& error) {
+        if (!JumpAgain(c, error, now)) {
+            DisableCapture(c);
+            StopCapture(c, m, r);
+            AddProblem(c, c.w.Text("problem.stopped", "The teleport kept failing; capturing stopped"), error.what());
+            return RuntimeFailure(c, error.what(), now, false);
+        }
+        c.goto_again = true;
+        c.arrived = false;
+        c.goto_target = target;
+    }
+    c.local.phase = "travel";
+    c.local.status = c.w.Format("status.goto", "Going to {0}, {1}, {2}",
+                                {Fixed(target.x, 1), Fixed(target.y, 1), Fixed(target.z, 1)});
 }
 
 void PollArrival(Context& c, const azur::Managed& m, Clock::time_point now) {
@@ -893,10 +1120,83 @@ bool ParseGoto(std::string_view text, azur::Vec3& out) {
     return true;
 }
 
-void ReturnFromMining(Context& c, const azur::Managed& m) {
+std::string MapName(const Context& c, std::int32_t map);
+
+// Everything in the bag: item and amount.
+std::map<std::int32_t, std::int32_t> BagItems(native::Runtime& r) {
+    auto* bag = r.Invoke(r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_BagMgr", "Azur.Gameplay.PlayerModule.BagManager", {}, true));
+    native::Require(bag != nullptr, "The bag is unavailable");
+    auto* type = r.Api().v1.il2cpp_object_get_class(bag);
+    auto* all = r.Invoke(r.Method(type, "getAllItem",
+        "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.PlayerModule.BagManager.BagItemData>"), bag);
+    std::map<std::int32_t, std::int32_t> items;
+    for (auto* key : r.Keys(all, 4096))
+        if (const auto id = r.Value<std::int32_t>(key); id > 0) items[id] = 0;
+    const auto* amount = r.Method(type, "getItemNumByItemId", "System.Int32", {"System.Int32"});
+    for (auto& [id, count] : items) {
+        auto item = id;
+        count = r.Value<std::int32_t>(r.Invoke(amount, bag, {&item}));
+    }
+    return items;
+}
+
+std::string ItemName(native::Runtime& r, std::int32_t id) {
+    constexpr auto kRow = "Azur.Gameplay.Table.TDCommonItem";
+    constexpr auto kText = "Lens.Gameplay.Modules.BigWorld.Config.LangString";
+    bool errors{};
+    auto* row = r.Invoke(r.Method("Azur.Gameplay.Table.TDCommonItemTable", "GetData", kRow, {"System.Int32", "System.Boolean"}, true),
+        nullptr, {&id, &errors});
+    std::string name;
+    if (row && r.Read<std::int32_t>(row, "rowOffset", "System.Int32") > 0) {
+        const auto& api = r.Api().v1;
+        auto* text = r.Invoke(r.Method(api.il2cpp_object_get_class(row), "get_name", kText), row);
+        auto* value = text ? r.Invoke(r.Method(api.il2cpp_object_get_class(text), "get_value", "System.String"), text) : nullptr;
+        if (value) name = r.View().ReadString(value).value_or(std::string{});
+    }
+    return name.empty() ? "#" + std::to_string(id) : name;
+}
+
+void StartMineLog(Context& c, native::Runtime& r) {
+    c.mined = c.unmined = 0;
+    c.mining.Begin();
+    c.bag_before.reset();
+    try { c.bag_before = BagItems(r); }
+    catch (const std::exception& error) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("Bag before mining: ") + error.what()); }
+}
+
+// What the mining brought: what is in the bag now that was not there before it.
+void LogMined(Context& c, native::Runtime& r) {
+    if (c.mined || c.unmined) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": mined " + std::to_string(c.mined) +
+            " deposits on map " + std::to_string(c.local.world) + ", gave up on " + std::to_string(c.unmined));
+        const auto map = MapName(c, c.local.world), mined = std::to_string(c.mined);
+        try {
+            if (!c.bag_before) c.engine.AddMineNote(c.w.Format("log.mine_done", "Mined {0} deposits on {1}", {mined, map}));
+            else {
+                std::string gained;
+                for (const auto& [id, count] : BagItems(r)) {
+                    const auto found = c.bag_before->find(id);
+                    const auto more = count - (found == c.bag_before->end() ? 0 : found->second);
+                    if (more > 0) gained += (gained.empty() ? "" : ", ") + ItemName(r, id) + " x" + std::to_string(more);
+                }
+                c.engine.AddMineNote(gained.empty()
+                    ? c.w.Format("log.mine_bag_none", "Mined {0} deposits on {1}; nothing new in the bag", {mined, map})
+                    : c.w.Format("log.mine_bag", "Mined {0} deposits on {1}; new in the bag: {2}", {mined, map, gained}));
+            }
+        } catch (const std::exception& error) {
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("Bag after mining: ") + error.what());
+        }
+    }
+    c.mined = c.unmined = 0;
+    c.bag_before.reset();
+    c.mine_rest = false;
+}
+
+void ReturnFromMining(Context& c, const azur::Managed& m, native::Runtime& r) {
+    LogMined(c, r);
     c.mining.Cancel();
     if (c.ground.Active()) c.ground.Cancel(m, c.hold);
-    c.mining_target = false;
+    c.mining_target = c.mining_scan = false;
     c.mining_exhausted = true;
     if (c.mining_active && c.wait_position_valid && c.local.world == c.wait_world) {
         if (!c.ground.Bound()) c.ground.Bind(m, c.collision_mask);
@@ -907,9 +1207,45 @@ void ReturnFromMining(Context& c, const azur::Managed& m) {
     c.mining_manual = false;
 }
 
+// The maps to mine on, best first: the chosen one (or the current one), then the other large map.
+// A map mined out is left out until its deposits are back.
+std::vector<std::int32_t> OreMaps(Context& c, std::int32_t world, Clock::time_point now) {
+    std::vector<std::int32_t> maps{c.s.mineMap && Transferable(world) ? c.s.mineMap : world};
+    if (Transferable(world)) for (const auto map : kRotation) if (map != maps.front()) maps.push_back(map);
+    std::erase_if(maps, [&](auto map) {
+        const auto out = c.mined_out.find(map);
+        if (out == c.mined_out.end()) return false;
+        if (now < out->second.until && out->second.ores == c.s.mineOres) return true;
+        if (now >= out->second.until) c.mining.Reset();
+        c.mined_out.erase(out);
+        return false;
+    });
+    return maps;
+}
+
+// Nothing left to mine on this map: the next one is taken, or the rest of the wait is for waiting only.
+void MinedOutHere(Context& c, const azur::Managed& m, native::Runtime& r, bool verified, Clock::time_point now) {
+    std::chrono::seconds left = 10min;  // the game did not say it, so it is looked at again soon
+    if (verified) {
+        try { left = route_capture::Mining::UntilReset(r); }
+        catch (const std::exception& error) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what()); left = 1h; }
+    }
+    const auto world = c.local.world;
+    const bool manual = c.mining_manual;
+    c.mined_out[world] = {now + left, c.s.mineOres};
+    LogMined(c, r);
+    c.engine.AddMineNote(c.w.Format("log.mine_empty", "No deposit is left on {0}; it is skipped for {1} h {2} min",
+        {MapName(c, world), std::to_string(left / 1h), std::to_string(left % 1h / 1min)}));
+    ReturnFromMining(c, m, r);
+    if (manual) return;
+    c.mining_exhausted = false;
+    if (OreMaps(c, world, now).empty())
+        c.engine.AddMineNote(c.w.Text("log.mine_all_empty", "No deposit is left to mine; waiting for the respawn"));
+}
+
 void TickMining(Context& c, const azur::Managed& m, native::Runtime& r, Clock::time_point now) {
     if (c.local.world != c.wait_world) {
-        ReturnFromMining(c, m);
+        ReturnFromMining(c, m, r);
         c.round_wait_until = now;
         c.wait_position_valid = false;
         return;
@@ -919,15 +1255,27 @@ void TickMining(Context& c, const azur::Managed& m, native::Runtime& r, Clock::t
         return;
     }
     if (!c.mining_manual && (!c.s.idleMine || c.round_wait_until - now <= std::chrono::seconds(c.s.idleMineReturn))) {
-        if (c.mining_active) ReturnFromMining(c, m);
+        if (c.mining_active) ReturnFromMining(c, m, r);
         return;
     }
+    // The stay is on the ground: a transfer still landing does not count.
+    if (c.mine_rest && c.ground.Active()) c.next_mine = now + std::chrono::seconds(c.s.minePause);
     if (c.mining_exhausted || now < c.next_mine) return;
+    c.mine_rest = false;
     c.next_mine = now + 500ms;
     const native::CapturePosition origin{c.local.position.x, c.local.position.y, c.local.position.z};
     if (c.mining_target) {
-        if (c.mining.Complete(r, c.local.world, origin) || now >= c.mine_timeout) {
+        using State = route_capture::Mining::State;
+        const auto state = c.mining.Complete(r, c.local.world, origin);
+        if (state != State::Waiting || now >= c.mine_timeout) {
+            if (state == State::Waiting) { c.mining.Fail(); ++c.unmined; }
+            else if (state == State::Mined) ++c.mined;
             c.mining_target = false;
+            if (state == State::Gone) return;  // nothing was mined here
+            if (state == State::Mined && c.s.minePause) {
+                c.mine_rest = true;
+                c.next_mine = now + std::chrono::seconds(c.s.minePause);
+            }
             if (c.mining_manual) {
                 c.mining_manual = c.mining_active = false;
                 c.local.status = c.w.Text("mining.complete", "Mining finished");
@@ -935,15 +1283,197 @@ void TickMining(Context& c, const azur::Managed& m, native::Runtime& r, Clock::t
         }
         return;
     }
-    const auto result = c.mining.Advance(r, c.local.world, origin);
-    if (result.scanning) return;
-    if (!result.position) { ReturnFromMining(c, m); return; }
+    if (!c.mining_active && !c.mining_scan) StartMineLog(c, r);
+    const auto result = c.mining.Advance(r, c.local.world, origin, c.s.mineOres);
+    const bool scanned = c.mining_scan && !result.scanning;
+    c.mining_scan = result.scanning;
+    if (result.scanning) { c.next_mine = now + kScanInterval; return; }
+    if (scanned && result.found) c.engine.AddMineNote(
+        c.w.Format("log.mine_found", "Found {0} deposits on {1}; mining them", {std::to_string(result.found), MapName(c, c.local.world)}));
+    if (!result.position) {
+        // All of them are done: one more look before the map counts as mined out.
+        if (result.found) { c.mining_scan = true; c.next_mine = now + kScanInterval; }
+        else MinedOutHere(c, m, r, result.verified, now);
+        return;
+    }
     const auto p = *result.position;
     if (!c.ground.Bound()) c.ground.Bind(m, c.collision_mask);
-    c.ground.Start(m, c.mover, c.hold, {p.x, p.y, p.z}, true, 200.f, c.s.tpLoadSeconds);
+    try {
+        c.ground.Start(m, c.mover, c.hold, {p.x, p.y, p.z}, true, 200.f, c.s.tpLoadSeconds);
+    } catch (const std::exception& error) {
+        if (!JumpAgain(c, error, now)) throw;
+        c.mining.Again();
+        return;
+    }
+    c.jump_failed = {};
     c.mining_active = c.mining_target = true;
     c.mine_timeout = now + 20s;
 }
+
+std::string MapName(const Context& c, std::int32_t map) {
+    switch (map) {
+    case 100: return c.w.Text("map.sprout", "Sprout Valley");
+    case 101: return c.w.Text("map.flis", "Flis City");
+    case 200: return c.w.Text("map.halo", "Halo Village");
+    default: return c.w.Format("map.number", "Map {0}", {std::to_string(map)});
+    }
+}
+
+std::int64_t StopCount(const Settings& s, std::int32_t map) {
+    return std::count_if(s.spots.begin(), s.spots.end(), [&](const Spot& spot) { return spot.scene == map; });
+}
+
+// The map of the next round: the rotation goes to a map not done yet, then to the one that respawns first.
+std::int32_t NextMap(const Context& c) {
+    if (!c.s.dualMap || !SpotLike(Mode(c)) || !Transferable(c.plan.home) ||
+        std::any_of(kRotation.begin(), kRotation.end(), [&](auto map) { return StopCount(c.s, map) == 0; }))
+        return c.plan.home;
+    std::int32_t next{};
+    Clock::time_point first{};
+    for (const auto map : kRotation) {
+        const auto due = c.plan.due.find(map);
+        if (due == c.plan.due.end()) return map;
+        if (!next || due->second < first) { next = map; first = due->second; }
+    }
+    return next;
+}
+
+// The map to mine on now, 0 when the time left is for waiting only.
+std::int32_t MineMap(Context& c, std::int32_t world, std::int32_t next, Clock::duration left, Clock::time_point now) {
+    if (!c.s.idleMine || !c.s.mineOres || c.mining_exhausted) return 0;
+    const auto maps = OreMaps(c, world, now);
+    if (maps.empty()) return 0;
+    const auto map = maps.front();
+    Clock::duration needed = std::chrono::seconds(c.s.idleMineReturn);
+    const auto trip = std::chrono::seconds(c.s.mapTrip);
+    if (next != map) needed += trip;
+    if (world != map) needed += trip + kMiningTrip;
+    return left > needed ? map : 0;
+}
+
+void StartJourney(Context& c, const azur::Managed& m, native::Runtime& r, std::int32_t map, bool mining, Clock::time_point now) {
+    LogMined(c, r);
+    c.mining.Cancel();
+    c.mining_active = c.mining_target = c.mining_returning = c.mining_scan = false;
+    if (c.ground.Bound()) c.ground.Cancel(m, c.hold);
+    c.journey = {};
+    c.journey.target = map;
+    c.journey.kill = c.kill_switch;
+    c.journey.mining = mining;
+    c.journey.started = now;
+    c.journey.deadline = now + std::chrono::seconds(mining ? c.s.mineTimeout : c.s.mapTimeout);
+    if (mining) c.engine.AddMineNote(c.w.Format("log.mine_go", "Leaving for {0}", {MapName(c, map)}));
+    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": going to map " + std::to_string(map));
+}
+
+void AskForMap(Context& c, native::Runtime& r, Clock::time_point now) {
+    ++c.journey.tries;
+    c.journey.asked = now;
+    try { route_capture::RequestMap(r, c.journey.target); }
+    catch (const std::exception& error) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what()); }
+}
+
+void JourneyTick(Context& c, native::Runtime& r, std::int32_t world, Clock::time_point now) {
+    auto& journey = c.journey;
+    c.local.phase = "travel";
+    c.local.status = c.w.Format("status.travel_map", "Going to {0}", {MapName(c, journey.target)});
+    if (!journey.requested) {
+        // Everything the engine holds on this map is settled before leaving it.
+        if (c.ground.Active() || !c.engine.Stop(r, c.s)) return;
+        journey.requested = true;
+        AskForMap(c, r, now);
+        return;
+    }
+    bool ready{};
+    try { ready = c.local.has_position && route_capture::Mining::Ready(r); }
+    catch (const std::exception&) {}  // still loading
+    if (!ready || world == journey.target) journey.leaving = true;
+    // Still on the old map and nothing loads: the game turned the request down (in battle, for example).
+    if (!journey.leaving && journey.tries < kTransferTries && now - journey.asked >= kTransferRetry) {
+        AskForMap(c, r, now);
+        return;
+    }
+    ready = ready && world == journey.target;
+    if (!ready) {
+        journey.stable = {};
+        return;
+    }
+    if (journey.stable == Clock::time_point{}) journey.stable = now;
+    if (now - journey.stable < std::chrono::seconds(journey.mining ? c.s.mineSettle : c.s.mapSettle)) return;
+    c.local.trip_seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - journey.started).count());
+    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": arrived on map " + std::to_string(world) + " after " +
+        std::to_string(c.local.trip_seconds) + " s, at " + Fixed(c.local.position.x, 0) + ", " +
+        Fixed(c.local.position.y, 0) + ", " + Fixed(c.local.position.z, 0));
+    c.kill_switch = journey.kill;
+    const bool mining = journey.mining;
+    journey = {};
+    if (mining) c.engine.AddMineNote(c.w.Format("log.mine_there", "Arrived on {0} after {1} s", {MapName(c, world), std::to_string(c.local.trip_seconds)}));
+    if (mining ? c.s.mineArrive : c.s.mapArrive) c.engine.MapChanged(mining ? c.s.mineTimeout : c.s.mapTimeout);
+    c.wait_world = world;
+    c.wait_position = c.local.position;
+    c.wait_position_valid = true;
+    c.next_mine = now;
+}
+
+// Between rounds: waits for the next one, mines meanwhile and changes maps. False when a round can run.
+bool WaitTick(Context& c, const azur::Managed& m, native::Runtime& r, std::int32_t world, Clock::time_point now) {
+    if (c.journey.target) {
+        JourneyTick(c, r, world, now);
+        return true;
+    }
+    if (!c.plan.home && c.s.dualMap && SpotLike(Mode(c)) && Transferable(world) && StopCount(c.s, world) == 0)
+        for (const auto map : kRotation)
+            if (!c.plan.home && StopCount(c.s, map)) c.plan.home = map;
+    if (!c.plan.home) return false;
+    const auto next = NextMap(c);
+    const auto due = c.plan.due.find(next);
+    c.round_wait_until = due == c.plan.due.end() ? now : due->second;
+    const auto mine = MineMap(c, world, next, c.round_wait_until - now, now);
+    if (const auto place = mine ? mine : next; place != world) {
+        if (!mine) c.mining_exhausted = true;  // the mining of this wait is over
+        StartJourney(c, m, r, place, mine || c.plan.mining, now);
+        c.plan.mining = mine != 0;
+        return true;
+    }
+    if (now < c.round_wait_until) {
+        const auto left = std::chrono::duration_cast<std::chrono::seconds>(c.round_wait_until - now).count();
+        const auto minutes = std::to_string(left / 60), seconds = (left % 60 < 10 ? "0" : "") + std::to_string(left % 60);
+        c.local.phase = "wait";
+        c.local.status = next == world
+            ? c.w.Format("status.round_wait", "Round finished; next round in {0}:{1}", {minutes, seconds})
+            : c.w.Format("status.round_wait_map", "Round finished; next round on {0} in {1}:{2}", {MapName(c, next), minutes, seconds});
+        c.next_tick = now + 1s;
+        try {
+            if (mine || c.mining_returning) TickMining(c, m, r, now);
+            else if (c.mining_active) ReturnFromMining(c, m, r);
+            else c.mining_scan = false;
+            if (c.mining_scan || c.mining_target || c.mine_rest)
+                c.local.status = c.mining_scan
+                    ? c.w.Format("status.mine_scan", "Looking for deposits on {0}; next round in {1}:{2}", {MapName(c, world), minutes, seconds})
+                    : c.w.Format("status.mine", "Mining on {0}; next round in {1}:{2}", {MapName(c, world), minutes, seconds});
+            else if (!mine && c.s.idleMine && c.s.mineOres && next == world && OreMaps(c, world, now).empty())
+                c.local.status = c.w.Format("status.mine_empty", "No deposit is left to mine; next round in {0}:{1}", {minutes, seconds});
+            if (c.mining_scan) c.next_tick = now + kScanInterval;
+        } catch (const std::exception& error) {
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what());
+            c.local.error = c.w.Text("mining.failed", "Mining is unavailable; see the error log in the Records tab");
+            ReturnFromMining(c, m, r);
+        }
+        return true;
+    }
+    if (c.mining_active) ReturnFromMining(c, m, r);
+    if (c.ground.Active()) return true;
+    c.plan.home = 0;
+    c.plan.due.erase(world);
+    c.round_wait_until = {};
+    c.mining_returning = false;
+    c.engine.Resume();
+    return false;
+}
+
+#if defined(AZUR_BOSS_KIBO)
+void BossRoundDone(Context& c, const azur::Managed& m, native::Runtime& r);  // BossKibo/boss_plan.hpp
+#endif
 
 void Directive(Context& c, const azur::Managed& m, native::Runtime& r, const std::string& directive, Clock::time_point now) {
     c.local.error.clear();
@@ -957,17 +1487,7 @@ void Directive(Context& c, const azur::Managed& m, native::Runtime& r, const std
     if (d.starts_with("goto|")) {
         azur::Vec3 target{};
         if (!ParseGoto(d, target)) return SetError(c, c.w.Text("error.bad_target", "The target coordinates are invalid"), now);
-        try {
-            Goto(c, m, target, now);
-        } catch (const std::exception& error) {
-            DisableCapture(c);
-            StopCapture(c, m, r);
-            return RuntimeFailure(c, error.what(), now);
-        }
-        c.local.phase = "travel";
-        c.local.status = c.w.Format("status.goto", "Going to {0}, {1}, {2}",
-                                    {Fixed(target.x, 1), Fixed(target.y, 1), Fixed(target.z, 1)});
-        return;
+        return Travel(c, m, r, target, now);
     }
     c.arrived = false;
     const auto after = [&](std::size_t prefix) { return std::string(d.substr(std::min(prefix, d.size()))); };
@@ -990,6 +1510,9 @@ void Directive(Context& c, const azur::Managed& m, native::Runtime& r, const std
         std::from_chars(digits.data(), digits.data() + digits.size(), seconds);
         seconds = std::clamp(seconds, 0, 7200);
         c.round_wait_until = now + std::chrono::seconds(seconds);
+        c.plan.home = c.local.world;
+        c.plan.mining = false;
+        c.plan.due[c.local.world] = c.round_wait_until;
         c.wait_position = c.local.position;
         c.wait_world = c.local.world;
         c.wait_position_valid = c.local.has_position;
@@ -998,6 +1521,9 @@ void Directive(Context& c, const azur::Managed& m, native::Runtime& r, const std
         c.local.status = bar == std::string::npos ? rest : rest.substr(bar + 1);
         c.local.phase = "wait";
         c.next_tick = now + 1s;
+#if defined(AZUR_BOSS_KIBO)
+        BossRoundDone(c, m, r);
+#endif
         return;
     }
     if (d.starts_with("rescan")) {
@@ -1051,27 +1577,7 @@ void CaptureTick(Context& c, const azur::Managed& m, native::Runtime& r, std::in
     }
     if (now < c.next_retry || now < c.next_tick) return;
     c.next_tick = now + kTickInterval;
-    if (now < c.round_wait_until) {
-        const auto left = std::chrono::duration_cast<std::chrono::seconds>(c.round_wait_until - now).count();
-        c.local.phase = "wait";
-        c.local.status = c.w.Format("status.round_wait", "Round finished; next round in {0}:{1}",
-                                    {std::to_string(left / 60), (left % 60 < 10 ? "0" : "") + std::to_string(left % 60)});
-        c.next_tick = now + 1s;
-        try { TickMining(c, m, r, now); }
-        catch (const std::exception& error) {
-            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what());
-            c.local.error = c.w.Text("mining.failed", "Mining is unavailable; check the runtime log");
-            ReturnFromMining(c, m);
-        }
-        return;
-    }
-    if (c.round_wait_until != Clock::time_point{}) {
-        if (c.mining_active) ReturnFromMining(c, m);
-        if (c.ground.Active()) return;
-        c.round_wait_until = {};
-        c.mining_returning = false;
-        c.engine.Resume();
-    }
+    if (WaitTick(c, m, r, world, now)) return;
     // Held in the air until landing: arrival only counts on the ground.
     if (!c.ground.Active()) PollArrival(c, m, now);
     if (!c.running) return;
@@ -1079,6 +1585,7 @@ void CaptureTick(Context& c, const azur::Managed& m, native::Runtime& r, std::in
         c.local.phase = "travel";
         return;
     }
+    if (c.goto_again) return Travel(c, m, r, c.goto_target, now);
     if (!SpotLike(Mode(c))) RefreshPoints(c, r, world, now);
     const auto started = Clock::now();
     const auto directive = c.engine.Tick(r, c.s, c.arrived);
@@ -1199,6 +1706,12 @@ void Execute(Context& c, const azur::Managed& m, native::Runtime& r, const Comma
     if (!error.empty()) c.local.error = error;
 }
 
+#if defined(AZUR_WORK_KIBO)
+bool PlanRun(Context& c, std::int32_t world);  // WorkKibo/work_plan.hpp
+#elif defined(AZUR_BOSS_KIBO)
+bool BossRun(Context& c, std::int32_t world);  // BossKibo/boss_plan.hpp
+#endif
+
 CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
@@ -1214,6 +1727,8 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         const azur::Runtime runtime(api->v1);
         const azur::Managed m(runtime);
         const auto now = Clock::now();
+        // Before any stop: a map change still under way would keep the plan of the rounds.
+        if (!c.enabled.load() || c.cancel_task.load()) c.journey = {};
         if (c.stop_pending) StopCapture(c, m, r);
         const auto recording = c.record_requests.exchange(0);
         const bool cancelled = c.cancel_task.exchange(false);
@@ -1221,11 +1736,33 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             DisableCapture(c);
         }
         if ((mode_changed && (c.running || c.task_active)) || cancelled) StopCapture(c, m, r);
-        if (mode_changed) { c.round_wait_until = {}; c.engine.Resume(); }
+        if (mode_changed) { c.round_wait_until = {}; c.plan = {}; c.journey = {}; c.engine.Resume(); }
+        if (c.journey.target && now >= c.journey.deadline) {
+            const auto map = MapName(c, c.journey.target);
+            const bool mining = c.journey.mining;
+            if (mining && !c.journey.leaving && c.journey.target != c.plan.home && c.local.world == c.plan.home) {
+                // The game does not let the player go there to mine: capturing goes on here without it.
+                c.mined_out[c.journey.target] = {now + 1h, c.s.mineOres};
+                c.kill_switch = c.journey.kill;
+                c.journey = {};
+                c.plan.mining = false;
+                c.engine.AddMineNote(c.w.Format("log.mine_no_trip", "{0} cannot be reached; it is skipped for 1 h", {map}));
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string(kName) + ": the map transfer to mine was refused");
+                return Ok();
+            }
+            c.journey = {};
+            DisableCapture(c);
+            StopCapture(c, m, r);
+            c.local.error = c.w.Format("error.travel_map", "{0} was not reached; capturing stopped", {map});
+            if (mining) c.engine.AddMineNote(c.local.error);
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string(kName) + ": the map transfer did not finish", false);
+            return Ok();
+        }
         if (c.hold_lost) {
             DisableCapture(c);
             StopCapture(c, m, r);
             c.hold_lost = false;
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string(kName) + ": the character changed during a teleport");
             return Ok();
         }
         if (!c.mover.Bound()) {
@@ -1234,8 +1771,14 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
                 c.mover.Bind(m);
             } catch (const std::exception& error) {
                 c.next_bind = now + 1s;
-                RuntimeFailure(c, error.what(), now);
+                // Before the world is loaded the first time this is no error.
+                RuntimeFailure(c, error.what(), now, c.enabled.load());
                 return Ok();
+            }
+            if (c.next_bind != Clock::time_point{}) {
+                c.next_bind = {};
+                c.local.error.clear();
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "RouteCapture: movement metadata binding recovered");
             }
         }
         if (c.ground.Active()) {
@@ -1246,7 +1789,9 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         c.local.world_ready = c.mover.WorldReady(m);
         if (!c.local.world_ready) {
             if (c.running) StopCapture(c, m, r);
-            if (c.s.autoEnter && now >= c.next_enter) {
+            c.journey.stable = {};
+            if (c.journey.requested) c.journey.leaving = true;
+            if (c.s.autoEnter && !c.journey.target && now >= c.next_enter) {
                 c.next_enter = now + 1500ms;
                 try {
                     c.engine.TryEnter(r);
@@ -1262,9 +1807,9 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             c.next_points = {};
             if (c.local.world != 0) {
                 c.round_wait_until = {};
-                c.goto_pending = c.arrived = c.kill_switch = false;
-                c.mining.Cancel();
-                c.mining_active = c.mining_target = c.mining_returning = c.mining_manual = false;
+                if (!c.journey.target) c.plan.home = 0;
+                c.goto_pending = c.goto_again = c.arrived = c.kill_switch = false;
+                ResetMining(c);
                 if (c.task_active) { c.automation.Cancel(); FinishTaskClock(c); c.task_active = c.task_waiting = c.task_retry = false; }
                 if (c.ground.Bound()) c.ground.Cancel(m, c.hold);
                 if (c.running) c.next_tick = now + 3s;
@@ -1295,26 +1840,26 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             }
             if (changed) PersistDesired(c);
         }
-        // Pump only while the feature, UI, or an outstanding operation needs a
-        // game snapshot.  The previous unconditional pump kept walking every
-        // live entity list even after capture was disabled and the window was
-        // hidden (auto-enter alone was enough to keep the scan alive).
-        const bool ui_visible = NowMs() - c.drawn_at.load() < 1000;
-        const bool needs_pump = c.enabled.load() || c.running || c.task_active || c.mining_manual ||
-            c.engine.Owned() || !work.empty() || recording != 0 || ui_visible;
-        if (c.local.has_position && needs_pump) c.engine.Pump(r, c.s, world,
+        // Not while the game leaves this map: nothing of it may be read or captured any more.
+        if (c.local.has_position && !c.journey.requested) c.engine.Pump(r, c.s, world,
             {c.local.position.x, c.local.position.y, c.local.position.z}, Mode(c), RegistryBall(c, now), c.catalog);
         for (const auto& command : work) {
             try { Execute(c, m, r, command, now); }
             catch (const std::exception& error) { RuntimeFailure(c, error.what(), now); }
         }
+#if defined(AZUR_WORK_KIBO)
+        if (c.enabled.load() && !c.running && !c.journey.target && !PlanRun(c, world)) DisableCapture(c);
+#elif defined(AZUR_BOSS_KIBO)
+        if (c.enabled.load() && !c.running && !c.journey.target && !BossRun(c, world)) DisableCapture(c);
+#endif
         const bool want = c.enabled.load();
         if (want && !c.running) {
             c.running = true;
             c.next_tick = now;
             c.slow_ticks = 0;
             c.local.error.clear();
-            c.engine.Enabled();
+            // Coming back from our own map transfer is the same run.
+            if (!c.journey.target) c.engine.Enabled();
         } else if (!want && c.running) {
             StopCapture(c, m, r);
         }
@@ -1322,6 +1867,9 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             try {
                 c.toasts.Set(r, c.s.muteToasts != 0);
                 DamageNumbers(c, r, c.s.hideDamageText != 0);
+#if defined(AZUR_BOSS_KIBO)
+                Invincible(c, r, c.s.bossGod != 0);
+#endif
                 CaptureTick(c, m, r, world, now);
                 // After the tick: a release request sent in it may be answered before the next one.
                 c.rewards.Set(r, c.engine.RewardMuting(now));
@@ -1332,6 +1880,7 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         else if (c.mining_manual) TickMining(c, m, r, now);
         for (const auto& line : c.engine.TakeNotes())
             Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": " + line);
+        for (auto& [text, detail] : c.engine.TakeProblems()) AddProblem(c, std::move(text), detail);
         const bool visible = NowMs() - c.drawn_at.load() < 1000;
         if (visible && now >= c.next_snapshot) {
             c.next_snapshot = now + 500ms;
@@ -1345,6 +1894,35 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
+}
+
+void CABBIRD_CALL StopKey(void* raw, CabbirdGenerationHandleV1, const CabbirdInputSnapshotV1*) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    c.enabled.store(false);
+    c.desired_enabled.store(false);
+    c.cancel_task.store(true);
+}
+
+// The host gives a key to one plugin only, and both plugins made of this code stop with End: each takes it
+// while it has something to stop. When another one has it the key is read every frame instead.
+void UpdateStopKey(Context& c, Clock::time_point now) {
+    const bool needed = c.enabled.load() || c.running || c.task_active || c.mining_manual;
+    if (!needed) {
+        if (c.stop_key.id) static_cast<void>(c.input->release_hotkey(c.input->user, c.stop_key));
+        c.stop_key = {};
+        c.next_stop_key = {};
+        return;
+    }
+    if (c.stop_key.id) return;
+    std::int32_t pressed{};
+    if (Succeeded(c.input->was_pressed(c.input->user, VK_END, &pressed)) && pressed) return StopKey(&c, {}, nullptr);
+    if (now < c.next_stop_key) return;
+    c.next_stop_key = now + 1s;
+    CabbirdHotkeySpecV1 hotkey{sizeof(hotkey)};
+    hotkey.virtual_key = VK_END;
+    hotkey.id = StringView("stop-capture");
+    hotkey.flags = CABBIRD_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED;
+    if (!Succeeded(c.input->register_hotkey(c.input->user, &hotkey, StopKey, &c, &c.stop_key))) c.stop_key = {};
 }
 
 void CABBIRD_CALL Update(void* raw, double) noexcept {
@@ -1366,6 +1944,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         c.enabled.store(c.desired_enabled.load());
         c.mode_effective.fill(false);
         static_cast<void>(c.feature_hotkeys.Update());
+        if (!c.enabled.load()) c.work_planned = false;
+        UpdateStopKey(c, Clock::now());
         {
             std::scoped_lock guard(c.lock);
             c.s.mode = c.published.mode;
@@ -1382,7 +1962,10 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
         }
         if (old_skip_boss != c.s.skipBoss) c.points_world = -1;
-        if (!c.s.resumeTimer && !c.running) c.round_wait_until = {};
+        if (!c.s.resumeTimer && !c.running) {
+            c.round_wait_until = {};
+            if (!c.journey.target) c.plan = {};
+        }
         if (old_mode != c.s.mode || old_purpose != c.s.purpose) {
             c.mode_changed = true;
             c.kill_switch = false;
@@ -1400,9 +1983,11 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (!c.hold.Maintain()) c.hold_lost = true;
         const auto status = c.il2cpp->with_runtime_v2(c.il2cpp->user, Work, &c);
         if (!Succeeded(status)) c.local.has_position = false;
+        LogShownError(c);
         c.local.running = c.running;
         c.local.automation_waiting = c.task_active && c.task_waiting;
         c.local.automation_active = c.task_active;
+        c.local.waiting = c.plan.home != 0;
         std::scoped_lock guard(c.lock);
         c.view = c.local;
     } catch (...) {}
@@ -1415,6 +2000,7 @@ CabbirdStatusV1 CABBIRD_CALL CleanupWork(void* raw, const CabbirdIl2CppApiV2* ap
         native::Runtime r(*api, &c.native_cache);
         const azur::Runtime runtime(api->v1);
         const azur::Managed m(runtime);
+        c.journey = {};
         StopCapture(c, m, r);
         c.screen.retry = {};
         SyncScreen(c, m, false, Clock::now());
@@ -1519,30 +2105,54 @@ float WindowWidth(Context& c) {
     return width;
 }
 
+// Stops of the two maps of the rotation.
+void DrawRotation(Context& c) {
+    const auto& s = c.settings;
+    const auto first = StopCount(s, kRotation[0]), second = StopCount(s, kRotation[1]);
+    Text(c, c.w.Format("dual.stops", "Two maps: {0} {1} stops, {2} {3} stops",
+        {MapName(c, kRotation[0]), std::to_string(first), MapName(c, kRotation[1]), std::to_string(second)}));
+    if (!first || !second) Wrapped(c, c.w.Text("dual.need_stops", "Both maps need stops; until then there is no rotation"));
+}
+
+#if defined(AZUR_WORK_KIBO)
+#include "../WorkKibo/work_plan.hpp"
+#elif defined(AZUR_BOSS_KIBO)
+#include "../BossKibo/boss_plan.hpp"
+#endif
+
 // Fixed top area (Gemini 04): start/stop + state, traversal modes, route summary, conflict note,
 // target and card, counters, error.
 void DrawHeader(Context& c, const Json& snap) {
     const auto& v = c.shown;
     auto& s = c.settings;
     const float width = WindowWidth(c);
-    const auto stops = std::count_if(s.spots.begin(), s.spots.end(), [&](const Spot& spot) { return spot.scene == v.world; });
+    [[maybe_unused]] const auto stops = StopCount(s, v.world);  // not shown by the boss build
     const bool spotMode = Traversal(s.mode) == 5;
-    const bool listsEmpty = s.targets.empty() && s.killTargets.empty();
     std::string blocked;
     if (!v.world_ready) blocked = c.w.Text("status.no_world", "Enter the open world before capturing");
-    else if (spotMode && stops == 0) blocked = c.w.Text("route.no_stops", "▲ This map has no stops yet: plan them in the Route tab");
+#if defined(AZUR_WORK_KIBO)
+    else blocked = WorkBlocked(c);
+#elif defined(AZUR_BOSS_KIBO)
+    else blocked = BossBlocked(c);
+#else
+    else if (spotMode && stops == 0 && !v.waiting && !(s.dualMap && Transferable(v.world) &&
+             std::any_of(kRotation.begin(), kRotation.end(), [&](auto map) { return StopCount(s, map) > 0; })))
+        blocked = c.w.Text("route.no_stops", "▲ This map has no stops yet: plan them in the Route tab");
     else if (spotMode && s.purpose == 1 && s.killTargets.empty())
         blocked = c.w.Text("targets.no_kill", "Add kibo to the kill list before starting this mode");
-    else if (spotMode && listsEmpty) blocked = c.w.Text("targets.none", "▲ Add kibo to capture or kill in the Targets tab");
+    else if (spotMode && s.targets.empty() && s.killTargets.empty()) blocked = c.w.Text("targets.none", "▲ Add kibo to capture or kill in the Targets tab");
+#endif
     if (c.enabled_ui) {
         if (Button(c, c.w.Text("button.stop", "Stop") + "##run")) c.enabled_ui = false;
     } else if (Button(c, c.w.Text("button.start", "Start") + "##run", blocked.empty())) {
         c.enabled_ui = true;
     }
-    if (v.running && !v.status.empty()) {
+    // BossKibo: the status of the last pass stays after the run ends; a stop clears it.
+    if ((v.running || route_capture::kBossKibo) && !v.status.empty()) {
         if (width >= 460) SameLine(c);
         Wrapped(c, v.status);
     }
+    if constexpr (!kFixedRoute) {
     // Traversal: nearby / whole map / dex unfinished / route (recorded points).
     const std::array<std::string, 5> names{c.w.Text("mode.near", "Nearby"), c.w.Text("mode.map", "Whole map"),
         c.w.Text("mode.dex", "Dex unfinished"), c.w.Text("mode.list", "List"), c.w.Text("mode.route", "Route")};
@@ -1555,14 +2165,23 @@ void DrawHeader(Context& c, const Json& snap) {
         }
         c.ui->end_table(c.ui->user);
     }
-    if (spotMode)
+    }
+#if defined(AZUR_BOSS_KIBO)
+    DrawBossSummary(c);
+#else
+    if (spotMode && s.dualMap) DrawRotation(c);
+    else if (spotMode)
         Text(c, c.w.Format("route.summary", "Route on map {0}: {1} stops", {std::to_string(v.world), std::to_string(stops)}));
-    if (spotMode) {
+#endif
+    if (spotMode && !kFixedRoute) {
         if (Selected(c, c.w.Text("mode.spot_capture", "Capture at stops") + "##purpose0", s.purpose == 0)) s.purpose = 0;
         SameLine(c);
         if (Selected(c, c.w.Text("mode.spot_kill", "Kill at stops") + "##purpose1", s.purpose == 1)) s.purpose = 1;
     }
     if (!blocked.empty() && !c.enabled_ui) Wrapped(c, blocked);
+#if defined(AZUR_WORK_KIBO)
+    DrawWorkCounts(c, snap);
+#endif
     const auto& target = snap.contains("target") && snap["target"].is_object() ? snap["target"] : Empty();
     if (!target.empty() && v.running)
         Text(c, c.w.Format("overview.target", "Target: {0}  dex {1}",
@@ -1912,6 +2531,25 @@ void DrawRoutePlanner(Context& c) {
         }
         const auto planned = std::to_string(std::count_if(spots.begin(), spots.end(),
                                                           [&](const Spot& spot) { return spot.scene == v.world; }));
+        auto& chosen = s.routeAction == 1 ? s.killTargets : s.targets;
+        auto& other = s.routeAction == 1 ? s.targets : s.killTargets;
+        // With the two-map rotation a listed kibo that appears on this map stays only when it has a stop
+        // on another map; those that do not appear here stay.
+        if (s.dualMap) {
+            for (const auto& name : chosen) {
+                if (std::find(names.begin(), names.end(), name) != names.end()) continue;
+                bool here = false, elsewhere = false;
+                for (const auto& point : c.catalog.Points()) {
+                    if (point.name_ja != name && point.name_zh != name) continue;
+                    if (point.scene == v.world) here = true;
+                    else elsewhere = elsewhere || std::any_of(spots.begin(), spots.end(), [&](const Spot& spot) {
+                        return spot.scene == point.scene && static_cast<float>(spot.x) == point.position.x &&
+                               static_cast<float>(spot.y) == point.position.y && static_cast<float>(spot.z) == point.position.z;
+                    });
+                }
+                if (!here || elsewhere) names.push_back(name);
+            }
+        }
         if (!s.routeTargets) {
             c.route_message = c.w.Format("route.result_unchanged", "Planned {0} stops; the lists are unchanged", {planned});
         } else if (names.size() > kMaximumTargets) {
@@ -1919,8 +2557,6 @@ void DrawRoutePlanner(Context& c) {
                                          "Planned {0} stops; over 40 kibo, so the lists are unchanged", {planned});
         } else {
             // The planned kibo replace the chosen list and leave the other one.
-            auto& chosen = s.routeAction == 1 ? s.killTargets : s.targets;
-            auto& other = s.routeAction == 1 ? s.targets : s.killTargets;
             chosen = names;
             for (const auto& name : names) std::erase(other, name);
             c.route_message = s.routeAction == 1
@@ -1994,51 +2630,8 @@ void EditText(Context& c, const std::string& label, std::string& value, std::siz
     if (c.ui->input_text(c.ui->user, StringView(label), buffer.data(), maximum + 1, 0)) value = buffer.data();
 }
 
-void DrawSettings(Context& c, const Json& snap) {
+void DrawCards(Context& c, const Json& snap) {
     auto& s = c.settings;
-    const auto spotGroup = [&] {
-        Text(c, c.w.Text("group.route", "Route and respawn (route mode)"));
-        std::uint32_t respawn = static_cast<std::uint32_t>(s.respawnSeconds);
-        c.ui->set_next_item_width(c.ui->user, 160);
-        c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.respawn_seconds", "Respawn wait after a round (s)")),
-                           &respawn, 30, 60);
-        s.respawnSeconds = static_cast<int>(std::min<std::uint32_t>(respawn, 7200));
-        SliderInt(c, c.w.Text("set.spot_settle_seconds", "Wait for kibo to load (s)"), s.spotSettleSeconds, 2, 60);
-        Slider(c, c.w.Text("set.spot_land_seconds", "Landing time before killing (s)"), s.spotLandSeconds, 0, 15);
-        SliderInt(c, c.w.Text("set.spot_radius", "Point scan radius (m)"), s.spotRadius, 5, 500);
-        Check(c, c.w.Text("set.resume_timer", "Keep the round countdown when stopped"), s.resumeTimer);
-        Check(c, c.w.Text("set.idle_mine", "Mine while waiting for respawn"), s.idleMine);
-        if (s.idleMine) SliderInt(c, c.w.Text("set.idle_mine_return", "Return before respawn (s)"), s.idleMineReturn, 5, 120);
-        Slider(c, c.w.Text("set.spot_stagger", "Delay between batch throws (s)"), s.spotStagger, 0.1f, 10);
-        SliderInt(c, c.w.Text("set.spot_attempts", "Attempts per target"), s.spotAttempts, 1, 100);
-        Check(c, c.w.Text("set.spot_batch", "Batch capture at stops"), s.spotBatch);
-        Check(c, c.w.Text("set.verify_capture", "Confirm the capture result"), s.verifyCapture);
-        c.ui->separator(c.ui->user);
-    };
-    spotGroup();
-    Text(c, c.w.Text("group.search", "Search and teleport"));
-    auto& radius = s.mode == 1 ? s.mapRadius : s.mode == 2 ? s.dexRadius : s.radius;
-    auto& timeout = s.mode == 1 ? s.mapWait : s.mode == 2 ? s.dexWait : s.waitSeconds;
-    Slider(c, c.w.Text("set.radius", "Search radius (m)"), radius, 5, 120);
-    Slider(c, c.w.Text("set.tp_delay", "Wait after teleport (s)"), s.tpDelay, 0, 15);
-    Slider(c, c.w.Text("set.tp_load_seconds", "Longest wait for the target area to load (s)"), s.tpLoadSeconds, 2, 30);
-    SliderInt(c, c.w.Text("set.tp_retries", "Teleports per route stop until arrived"), s.tpRetries, 1, 100);
-    Slider(c, c.w.Text("set.tp_retry_gap", "Wait before teleporting again (s)"), s.tpRetryGap, 0, 15);
-    Check(c, c.w.Text("set.small_window", "Windowed 800 x 600 while capturing"), s.smallWindow);
-    Slider(c, c.w.Text("set.cap_delay", "Delay between captures (s)"), s.capDelay, 0, 60);
-    SliderInt(c, c.w.Text("set.wait_seconds", "Protocol reply timeout (s)"), timeout, 1, 30);
-    Check(c, c.w.Text("set.skip_air", "Skip airborne kibo (height difference over 12 m)"), s.skipAir);
-    Check(c, c.w.Text("set.point_once", "Mark a point visited as soon as it is reached"), s.pointOnce);
-    Check(c, c.w.Text("set.live_points", "Also use loaded kibo as points"), s.livePoints);
-    Slider(c, c.w.Text("set.scan_gap", "Pause between scans (s)"), s.scanGapSeconds, 0.2f, 10);
-    SliderInt(c, c.w.Text("set.scan_batch", "Kibo read per frame while scanning"), s.scanBatch, 1, 32);
-    std::uint32_t limit = static_cast<std::uint32_t>(s.captureLimit);
-    c.ui->set_next_item_width(c.ui->user, 160);
-    c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.capture_limit", "Captures per run (0 is no limit)")), &limit, 1, 10);
-    s.captureLimit = static_cast<int>(std::min<std::uint32_t>(limit, 9999));
-    c.ui->separator(c.ui->user);
-
-    Text(c, c.w.Text("group.cards", "Star knot cards"));
     std::unordered_map<std::uint32_t, int> counts;
     for (const auto& row : Array(snap, "balls"))
         if (row.is_object()) counts[static_cast<std::uint32_t>(Num(row, "id"))] = static_cast<int>(Num(row, "count"));
@@ -2074,6 +2667,111 @@ void DrawSettings(Context& c, const Json& snap) {
                       "Use the prismatic card first on plain shiny kibo (experimental: untested, the developer never "
                       "meets shinies; no responsibility for any loss)"),
           s.shinyPrismatic);
+}
+
+// How a change of map is done. Mining and the two-map rotation each have their own.
+void DrawTravel(Context& c, int& settle, int& timeout, int& arrive) {
+    SliderInt(c, c.w.Text("set.map_settle", "Wait on the new map (s)"), settle, 1, 30);
+    SliderInt(c, c.w.Text("set.map_timeout", "Stop when a change of map takes longer than (s)"), timeout, 30, 300);
+    Check(c, c.w.Text("set.map_arrive", "After a change of map, make sure the first stop is reached"), arrive);
+    if (arrive)
+        Wrapped(c, c.w.Text("map.arrive_hint", "It keeps teleporting until it is there (up to the time above), waits longer for kibo to load and does not count an empty look"));
+}
+
+void DrawMining(Context& c) {
+    auto& s = c.settings;
+    Check(c, c.w.Text("set.idle_mine", "Mine while waiting for respawn"), s.idleMine);
+    if (s.idleMine) {
+        SliderInt(c, c.w.Text("set.idle_mine_return", "Return before respawn (s)"), s.idleMineReturn, 5, 120);
+        SliderInt(c, c.w.Text("set.mine_pause", "Stay after each deposit, for its drops (s)"), s.minePause, 0, 10);
+        Text(c, c.w.Text("set.mine_map", "Mine on"));
+        SameLine(c);
+        if (Selected(c, c.w.Text("mining.map_current", "Current map") + "##mine-map", s.mineMap == 0)) s.mineMap = 0;
+        for (const auto map : kRotation) {
+            SameLine(c);
+            if (Selected(c, MapName(c, map) + "##mine-map", s.mineMap == map)) s.mineMap = map;
+        }
+        Wrapped(c, c.w.Text("mining.map_hint", "With too little time left for the way there and back it waits instead"));
+        Wrapped(c, c.w.Text("mining.reset_hint", "Deposits come back once a day, at 4:00 server time. With none left the other large map is mined, and with none there either it waits"));
+        Text(c, c.w.Text("set.mine_ores", "Deposits to mine"));
+        SameLine(c);
+        if (Button(c, c.w.Text("mining.ores_all", "All") + "##ores-all")) s.mineOres = route_capture::kAllOres;
+        SameLine(c);
+        if (Button(c, c.w.Text("mining.ores_none", "None") + "##ores-none")) s.mineOres = 0;
+        // Grouped by the map they are found on.
+        constexpr auto kOther = route_capture::kOtherOre;
+        const auto ores = [&](std::string label, std::initializer_list<std::size_t> bits) {
+            Text(c, label);
+            std::size_t column{};
+            for (const auto bit : bits) {
+                if (column++ % 4) SameLine(c);
+                int on = (s.mineOres >> bit) & 1u;
+                Check(c, (bit == kOther ? c.w.Text("ore.other", "Other deposits")
+                                        : c.w.Text(route_capture::kOres[bit].key, route_capture::kOres[bit].english)) +
+                             "##ore" + std::to_string(bit), on);
+                s.mineOres = on ? (s.mineOres | (1u << bit)) : (s.mineOres & ~(1u << bit));
+            }
+        };
+        ores(MapName(c, kRotation[0]), {0, 1});
+        ores(MapName(c, kRotation[1]), {3, 4, 5, 6, 7});
+        ores(c.w.Text("mining.ores_both", "Both maps"), {2, 8, 9, kOther});
+        if (!s.mineOres) Wrapped(c, c.w.Text("mining.ores_empty", "No deposit is ticked, so nothing is mined"));
+    }
+    if (!s.idleMine) return;
+    c.ui->separator(c.ui->user);
+    Text(c, c.w.Text("group.mine_travel", "Change of map"));
+    SliderInt(c, c.w.Text("set.map_trip", "Time set aside per change of map (s)"), s.mapTrip, 10, 120);
+    if (c.shown.trip_seconds)
+        Text(c, c.w.Format("map.last_trip", "The last change of map took {0} s", {std::to_string(c.shown.trip_seconds)}));
+    DrawTravel(c, s.mineSettle, s.mineTimeout, s.mineArrive);
+}
+
+void DrawSettings(Context& c) {
+    auto& s = c.settings;
+    const auto spotGroup = [&] {
+        Text(c, c.w.Text("group.route", "Route and respawn (route mode)"));
+        std::uint32_t respawn = static_cast<std::uint32_t>(s.respawnSeconds);
+        c.ui->set_next_item_width(c.ui->user, 160);
+        c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.respawn_seconds", "Respawn wait after a round (s)")),
+                           &respawn, 30, 60);
+        s.respawnSeconds = static_cast<int>(std::min<std::uint32_t>(respawn, 7200));
+        SliderInt(c, c.w.Text("set.spot_settle_seconds", "Wait for kibo to load (s)"), s.spotSettleSeconds, 2, 60);
+        Slider(c, c.w.Text("set.spot_land_seconds", "Landing time before killing (s)"), s.spotLandSeconds, 0, 15);
+        SliderInt(c, c.w.Text("set.spot_radius", "Point scan radius (m)"), s.spotRadius, 5, 500);
+        Check(c, c.w.Text("set.resume_timer", "Keep the round countdown when stopped"), s.resumeTimer);
+        Check(c, c.w.Text("set.dual_map", "Two-map rotation (Sprout Valley and Flis City)"), s.dualMap);
+        if (s.dualMap) {
+            DrawRotation(c);
+            Wrapped(c, c.w.Text("dual.hint", "In the Route tab plan the stops on each map; the kibo of the other map stay on the list. Only for the stop modes"));
+            DrawTravel(c, s.mapSettle, s.mapTimeout, s.mapArrive);
+        }
+        Slider(c, c.w.Text("set.spot_stagger", "Delay between batch throws (s)"), s.spotStagger, 0.1f, 10);
+        SliderInt(c, c.w.Text("set.spot_attempts", "Attempts per target"), s.spotAttempts, 1, 100);
+        Check(c, c.w.Text("set.spot_batch", "Batch capture at stops"), s.spotBatch);
+        Check(c, c.w.Text("set.verify_capture", "Confirm the capture result"), s.verifyCapture);
+        c.ui->separator(c.ui->user);
+    };
+    spotGroup();
+    Text(c, c.w.Text("group.search", "Search and teleport"));
+    auto& radius = s.mode == 1 ? s.mapRadius : s.mode == 2 ? s.dexRadius : s.radius;
+    auto& timeout = s.mode == 1 ? s.mapWait : s.mode == 2 ? s.dexWait : s.waitSeconds;
+    Slider(c, c.w.Text("set.radius", "Search radius (m)"), radius, 5, 120);
+    Slider(c, c.w.Text("set.tp_delay", "Wait after teleport (s)"), s.tpDelay, 0, 15);
+    Slider(c, c.w.Text("set.tp_load_seconds", "Longest wait for the target area to load (s)"), s.tpLoadSeconds, 2, 30);
+    SliderInt(c, c.w.Text("set.tp_retries", "Teleports per route stop until arrived"), s.tpRetries, 1, 100);
+    Slider(c, c.w.Text("set.tp_retry_gap", "Wait before teleporting again (s)"), s.tpRetryGap, 0, 15);
+    Check(c, c.w.Text("set.small_window", "Windowed 800 x 600 while capturing"), s.smallWindow);
+    Slider(c, c.w.Text("set.cap_delay", "Delay between captures (s)"), s.capDelay, 0, 60);
+    SliderInt(c, c.w.Text("set.wait_seconds", "Protocol reply timeout (s)"), timeout, 1, 30);
+    Check(c, c.w.Text("set.skip_air", "Skip airborne kibo (height difference over 12 m)"), s.skipAir);
+    Check(c, c.w.Text("set.point_once", "Mark a point visited as soon as it is reached"), s.pointOnce);
+    Check(c, c.w.Text("set.live_points", "Also use loaded kibo as points"), s.livePoints);
+    Slider(c, c.w.Text("set.scan_gap", "Pause between scans (s)"), s.scanGapSeconds, 0.2f, 10);
+    SliderInt(c, c.w.Text("set.scan_batch", "Kibo read per frame while scanning"), s.scanBatch, 1, 32);
+    std::uint32_t limit = static_cast<std::uint32_t>(s.captureLimit);
+    c.ui->set_next_item_width(c.ui->user, 160);
+    c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.capture_limit", "Captures per run (0 is no limit)")), &limit, 1, 10);
+    s.captureLimit = static_cast<int>(std::min<std::uint32_t>(limit, 9999));
     c.ui->separator(c.ui->user);
 
     Text(c, c.w.Text("group.filter", "Capture filters"));
@@ -2113,10 +2811,10 @@ void DrawSettings(Context& c, const Json& snap) {
     SliderInt(c, c.w.Text("set.spot_kill_hits", "Hits per kill at stops"), s.spotKillHits, 1, 64);
     Slider(c, c.w.Text("set.spot_kill_radius", "Kill radius at stops (m)"), s.spotKillRadius, 5, 120);
     Check(c, c.w.Text("set.kill_on_full", "Switch to killing when storage is full"), s.killOnFull);
-    c.ui->separator(c.ui->user);
+}
 
-
-    Text(c, c.w.Text("group.other", "Other"));
+void DrawOther(Context& c) {
+    auto& s = c.settings;
     Check(c, c.w.Text("set.mute_toasts", "Mute game toast popups while capturing"), s.muteToasts);
     Check(c, c.w.Text("set.hide_damage_text", "Hide damage numbers while capturing"), s.hideDamageText);
     Check(c, c.w.Text("set.release_caught", "Release this run's ordinary captures"), s.releaseCaught);
@@ -2195,7 +2893,7 @@ void DrawRecords(Context& c, const Json& snap) {
     }
     c.ui->separator(c.ui->user);
 
-    Text(c, c.w.Text("records.log", "Log"));
+    Text(c, c.w.Text("records.log", "Capture log"));
     if (c.ui->begin_child(c.ui->user, StringView("log"), 0, 160, 0)) {
         for (const auto& line : Array(snap, "log"))
             if (line.is_string()) Wrapped(c, line.get<std::string>());
@@ -2203,8 +2901,42 @@ void DrawRecords(Context& c, const Json& snap) {
             if (line.is_string()) Wrapped(c, line.get<std::string>());
     }
     c.ui->end_child(c.ui->user);
+    if constexpr (!kFixedRoute) {
+        c.ui->separator(c.ui->user);
+        Text(c, c.w.Text("records.mine_log", "Mining log"));
+        if (c.ui->begin_child(c.ui->user, StringView("mine-log"), 0, 160, 0)) {
+            for (const auto& line : Array(snap, "mineLog"))
+                if (line.is_string()) Wrapped(c, line.get<std::string>());
+        }
+        c.ui->end_child(c.ui->user);
+    }
 
+    c.ui->separator(c.ui->user);
+    std::vector<Context::Problem> problems;
+    {
+        std::scoped_lock guard(c.problem_lock);
+        problems = c.problems;
+    }
+    Text(c, c.w.Format("records.problems", "Error log ({0})", {std::to_string(problems.size())}));
+    if (problems.empty()) return Wrapped(c, c.w.Text("records.no_problems", "No errors since the game started"));
+    if (Button(c, c.w.Text("records.clear_specials", "Clear") + "##problems")) {
+        std::scoped_lock guard(c.problem_lock);
+        c.problems.clear();
+    }
+    if (c.ui->begin_child(c.ui->user, StringView("problems"), 0, 160, 0)) {
+        for (const auto& problem : problems) {
+            Wrapped(c, problem.time + " " + problem.text + (problem.count > 1 ? " x" + std::to_string(problem.count) : ""));
+            if (!problem.detail.empty()) Wrapped(c, c.w.Format("records.problem_detail", "Original message: {0}", {problem.detail}));
+        }
+    }
+    c.ui->end_child(c.ui->user);
 }
+
+#if defined(AZUR_WORK_KIBO)
+#include "../WorkKibo/work_ui.hpp"
+#elif defined(AZUR_BOSS_KIBO)
+#include "../BossKibo/boss_ui.hpp"
+#endif
 
 void DrawContent(Context& c) {
     const auto snapshot = c.shown.snapshot;
@@ -2217,6 +2949,11 @@ void DrawContent(Context& c) {
             c.ui->end_tab_item(c.ui->user);
         }
     };
+#if defined(AZUR_WORK_KIBO)
+    DrawWorkTabs(c, snap, tab);
+#elif defined(AZUR_BOSS_KIBO)
+    DrawBossTabs(c, snap, tab);
+#else
     tab(c.w.Text("tab.overview", "Overview"), [&] { DrawOverview(c, snap); });
     tab(c.w.Text("tab.route", "Route"), [&] {
         DrawRoutePlanner(c);
@@ -2224,7 +2961,11 @@ void DrawContent(Context& c) {
     });
     tab(c.w.Text("tab.targets", "Targets"), [&] { DrawTargets(c); });
     tab(c.w.Text("tab.nearby", "Nearby"), [&] { DrawNearby(c, snap); });
-    tab(c.w.Text("tab.settings", "Settings"), [&] { DrawSettings(c, snap); });
+    tab(c.w.Text("tab.mining", "Mining"), [&] { DrawMining(c); });
+    tab(c.w.Text("group.cards", "Star knot cards"), [&] { DrawCards(c, snap); });
+    tab(c.w.Text("tab.settings", "Settings"), [&] { DrawSettings(c); });
+    tab(c.w.Text("group.other", "Other"), [&] { DrawOther(c); });
+#endif
     tab(c.w.Text("tab.records", "Records"), [&] { DrawRecords(c, snap); });
     tab(c.w.Text("hotkeys.title", "Hotkeys"), [&] {
         c.hotkeys_drawn = true;
@@ -2290,11 +3031,6 @@ void CABBIRD_CALL Hotkey(void* raw, CabbirdGenerationHandleV1 handle, const Cabb
     try {
         if (handle.id == c.hotkeys[0].id) c.record_requests.fetch_or(1);
         else if (handle.id == c.hotkeys[1].id) c.record_requests.fetch_or(2);
-        else if (handle.id == c.hotkeys[2].id) {
-            c.enabled.store(false);
-            c.desired_enabled.store(false);
-            c.cancel_task.store(true);
-        }
     } catch (...) {}
 }
 
@@ -2308,6 +3044,7 @@ void ApplyDesiredEditsLocked(Context& c) {
     apply(c.settings.waitPoints, c.edits.wait_points);
     apply(c.settings.targets, c.edits.targets);
     apply(c.settings.killTargets, c.edits.kill_targets);
+    apply(c.settings.bossSpecies, c.edits.boss_species);
     if (!c.file_message.empty()) c.route_message = std::exchange(c.file_message, {});
 }
 
@@ -2473,6 +3210,20 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                 if (Valid(loaded)) c->settings = std::move(loaded);
             }
         } catch (...) {}
+        if constexpr (route_capture::kWorkKibo) {
+            c->settings.mode = kSpotMode;
+            c->settings.purpose = c->settings.killOnFull = 0;
+            // Not in its window: a settings file made by hand must not turn them on.
+            c->settings.releaseCaught = c->settings.autoRelease = c->settings.idleMine = c->settings.autoEnter = 0;
+        }
+        if constexpr (route_capture::kBossKibo) {
+            c->settings.mode = kSpotMode;
+            c->settings.purpose = c->settings.killOnFull = c->settings.skipBoss = c->settings.skipSpecial = 0;
+            c->settings.skipSpecialTypes = 1;  // the special types not ticked are only recorded
+            // Not in its window: a settings file made by hand or copied from RouteCapture must not turn them on.
+            c->settings.releaseCaught = c->settings.autoRelease = c->settings.idleMine = c->settings.autoEnter = 0;
+            c->settings.captureLimit = 0;
+        }
         c->published = c->settings;
         const auto hotkeys = BindFeatureHotkeys(*c, host);
         if (!Succeeded(hotkeys)) return hotkeys;
@@ -2484,7 +3235,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->engine.Catalog(c->catalog);
         for (const auto& p : c->catalog.Points())
             if (!p.name_ja.empty()) c->zh_of_ja.emplace(p.name_ja, p.name_zh);
-        c->title = c->w.Text("window.title", kRoute ? "RouteCapture" : "Capture");
+#if defined(AZUR_WORK_KIBO)
+        c->work = route_capture::LoadWorkKibo(c->catalog);
+#endif
+        c->title = c->w.Text("window.title", kName);
         const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
         if (!Succeeded(cleanup)) return cleanup;
         *output = c.release();
@@ -2514,19 +3268,19 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
             c.registry_task = {};
             return status;
         }
-        constexpr std::array<std::uint32_t, 3> keys{VK_F7, VK_F6, VK_END};
-        constexpr std::array<std::string_view, 3> ids{"record-point", "record-standby", "stop-capture"};
-        for (std::size_t i = 0; i < keys.size(); ++i) {
+        constexpr std::array<std::uint32_t, 2> keys{VK_F7, VK_F6};
+        constexpr std::array<std::string_view, 2> ids{"record-point", "record-standby"};
+        // The work kibo plugin records no points.
+        for (std::size_t i = kFixedRoute ? keys.size() : 0; i < keys.size(); ++i) {
             CabbirdHotkeySpecV1 hotkey{sizeof(hotkey)};
             hotkey.virtual_key = keys[i];
             hotkey.id = StringView(ids[i]);
-            if (i == 2) hotkey.flags = CABBIRD_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED;
             const auto registered = c.input->register_hotkey(c.input->user, &hotkey, Hotkey, &c, &c.hotkeys[i]);
             if (!Succeeded(registered)) {
                 if (registered.code != CABBIRD_STATUS_V1_CONFLICT) return registered;
-                // Shortcuts are optional; an occupied key must not block the plugin.
+                // Shortcuts are optional; an occupied key must not block the plugin and is no error.
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string(kName) + ": hotkey '" +
-                    std::string(ids[i]) + "' conflicts with another binding; shortcut disabled");
+                    std::string(ids[i]) + "' conflicts with another binding; shortcut disabled", false);
             }
         }
         if (c.textures) {
@@ -2559,6 +3313,11 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
             if (!hotkey.id) continue;
             const auto status = c.input->release_hotkey(c.input->user, hotkey);
             if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) hotkey = {};
+            else if (Succeeded(result)) result = status;
+        }
+        if (c.stop_key.id) {
+            const auto status = c.input->release_hotkey(c.input->user, c.stop_key);
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.stop_key = {};
             else if (Succeeded(result)) result = status;
         }
         for (auto& card : c.cards) {
@@ -2595,7 +3354,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView(kId), StringView(kName), StringView("Sakuya"), StringView(kVersion),
+          StringView(kId), StringView(kName), StringView(kAuthor), StringView(kVersion),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

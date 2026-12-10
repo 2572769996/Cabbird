@@ -3191,7 +3191,8 @@ CabbirdStatusV1 CABBIRD_CALL BeginWindowV1(
         if (ui == nullptr || ui->set_next_window_size == nullptr || ui->begin_window == nullptr) {
             return StatusV1(CABBIRD_STATUS_V1_UNAVAILABLE, "window rendering is not active");
         }
-        if (HasUiField<decltype(CabbirdUiServiceV1::set_next_window_size_constraints)>(
+        if (!context.ui_proxy_context->overlay_only &&
+            HasUiField<decltype(CabbirdUiServiceV1::set_next_window_size_constraints)>(
                 ui, offsetof(CabbirdUiServiceV1, set_next_window_size_constraints)) &&
             ui->set_next_window_size_constraints != nullptr) {
             ui->set_next_window_size_constraints(
@@ -3199,7 +3200,7 @@ CabbirdStatusV1 CABBIRD_CALL BeginWindowV1(
                 window->constraints.minimum_height, window->constraints.maximum_width,
                 window->constraints.maximum_height);
         }
-        if (window->width > 0.0F && window->height > 0.0F) {
+        if (!context.ui_proxy_context->overlay_only && window->width > 0.0F && window->height > 0.0F) {
             ui->set_next_window_size(ui->user, window->width, window->height, kHostWindowFirstUse);
         }
         const std::string title = window->title + "###" + window->stable_id;
@@ -3252,7 +3253,8 @@ CabbirdStatusV1 CABBIRD_CALL EndWindowV1(
         if (ui == nullptr || ui->end_window == nullptr) {
             return StatusV1(CABBIRD_STATUS_V1_UNAVAILABLE, "window rendering is not active");
         }
-        if (HasUiField<decltype(CabbirdUiServiceV1::get_window_size)>(
+        if (!context.ui_proxy_context->overlay_only &&
+            HasUiField<decltype(CabbirdUiServiceV1::get_window_size)>(
                 ui, offsetof(CabbirdUiServiceV1, get_window_size)) &&
             ui->get_window_size != nullptr) {
             float width{};

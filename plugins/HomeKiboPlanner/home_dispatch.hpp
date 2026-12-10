@@ -33,6 +33,7 @@ struct DispatchStep {
     bool ranch{};
     bool gather{};
     int ranchSlot{};
+    bool preserveRanch{};
     bool ranchReleaseOnly{};
     bool releaseCurrentOnly{};
     bool leaveVacant{};
@@ -85,6 +86,10 @@ bool PetStatus(const CabbirdIl2CppApiV2& api, NativeState& state, const std::str
 // the Kibo does not already hold.
 bool RanchPlace(const CabbirdIl2CppApiV2& api, NativeState& state, unsigned block, int slot, const std::string& petGuid,
                 std::string& output, std::string& error);
+// Rechecks all grazing slots before linked withdrawals and again before placing.
+bool RanchPlacementPreflight(const CabbirdIl2CppApiV2& api, NativeState& state,
+                             const DispatchStep& step, bool& alreadyPlaced,
+                             std::string& error);
 // Game domain only: reads back one ranch block's manager and grazing slots.
 bool RanchVerify(const CabbirdIl2CppApiV2& api, NativeState& state, unsigned block, int slot,
                  const std::string& petGuid, bool& found, bool& vacant, std::string& output, std::string& error);
