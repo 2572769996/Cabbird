@@ -9,6 +9,12 @@
 
 namespace route_capture {
 using Json = nlohmann::json;
+// The WorkKibo plugin is built from these sources too.
+#if defined(AZUR_WORK_KIBO)
+inline constexpr bool kWorkKibo = true;
+#else
+inline constexpr bool kWorkKibo = false;
+#endif
 struct Spot {
     std::int32_t scene{};
     double x{}, y{}, z{};
@@ -97,6 +103,11 @@ struct Settings {
     int mineSettle{3}, mineTimeout{90}, mineArrive{1};
     int mapSettle{3};           // the new map must be ready this long before anything is done on it
     int mapArrive{1};           // after a change of map the first stop is not given up before mapTimeout
+    // The WorkKibo plugin only: it captures the ticked work kibo instead of the lists.
+    int workWorld{0};           // the highest unlocked world level: 0 read from the game, 1, 2, 3, 4 = 4 to 7
+    std::vector<int> workPicks; // ticked work kibo, WorkPick(job, species)
+    int workMinScore{65};       // a capture below this work score misses the mark
+    int workRelease{0};         // release the captures that miss it (off: they are only listed)
     int mapTimeout{90};         // a change of map not finished after this many seconds stops capturing
     std::vector<std::string> targets;      // capture list
     std::vector<std::string> killTargets;  // kill list (specials are never killed)
@@ -115,6 +126,12 @@ struct Settings {
     int routeAction{0};   // 0: planned kibo go to the capture list, 1: to the kill list
     bool operator==(const Settings&) const = default;
 };
+inline constexpr int kWorkPickStep = 1000000;  // species have six digits
+inline constexpr int WorkPick(int job, int species) { return job * kWorkPickStep + species; }
+inline bool WorkPicked(const Settings& s, int species) {
+    for (const auto pick : s.workPicks) if (pick % kWorkPickStep == species) return true;
+    return false;
+}
 // Cards are made by quick production when chosen, and always when no external command is set.
 inline bool QuickCraft(const Settings& s) {
     return s.craftQuick || s.craftCommand.find_first_not_of(" \t\r\n") == std::string::npos;
@@ -216,6 +233,12 @@ void VisitSettings(Self& settings, Visitor&& field) {
     field("mapSettle", settings.mapSettle);
     field("mapTimeout", settings.mapTimeout);
     field("mapArrive", settings.mapArrive);
+    if constexpr (kWorkKibo) {
+        field("workPicks", settings.workPicks);
+        field("workWorld", settings.workWorld);
+        field("workMinScore", settings.workMinScore);
+        field("workRelease", settings.workRelease);
+    }
 }
 
 void to_json(Json& document, const Settings& settings) {

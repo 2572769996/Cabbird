@@ -114,7 +114,7 @@ public:
     bool Reset(Runtime& r, const Settings& settings) {
         if (!Stop(r, settings)) return false;
         Resume(); history_ = Json::array(); logs_ = Json::array(); mine_logs_ = Json::array(); teleport_log_ = Json::array();
-        attempts_total_ = caught_total_ = failed_total_ = kill_total_ = teleport_total_ = 0; last_error_.clear(); kill_names_.clear();
+        attempts_total_ = caught_total_ = failed_total_ = kill_total_ = teleport_total_ = 0; upkeep_.ClearWork(); last_error_.clear(); kill_names_.clear();
         dex_.clear(); empty_stops_.clear(); rows_.clear(); rows_started_ = {}; fresh_ = false; fresh_until_ = {}; return true;
     }
     [[nodiscard]] bool RewardMuting(Clock::time_point now) const noexcept { return upkeep_.Muting(now); }
@@ -141,7 +141,7 @@ public:
         if (arrived) Arrival(r, s, now);
         if (flights_.empty()) Upkeep(r, s, now);
         if (s.captureLimit > 0 && run_caught_ >= static_cast<std::uint64_t>(s.captureLimit) && flights_.empty() &&
-            (!s.releaseCaught || !upkeep_.Busy(now)))
+            ((!s.releaseCaught && !route_capture::kWorkKibo) || !upkeep_.Busy(now)))
             return "stop|" + F("status.capture_limit", "Captured {0} this run, the limit is {1}; stopped",
                                {std::to_string(run_caught_), std::to_string(s.captureLimit)});
         if (check_storage_) {
@@ -289,8 +289,41 @@ public:
         for(const auto& flight:flights_)out+=transactions_.Inspect(flight.token)+"\n";
         return out;
     }
+    // The highest world level unlocked, by the list of the game's own level page; 0 while unknown.
+    int WorldLevel(Runtime& r) {
+        const auto now = Clock::now();
+        if (now < next_world_level_) return world_level_;
+        next_world_level_ = now + std::chrono::seconds(10);
+        int highest{};
+        std::string failure;
+        for (int map : {100, 101}) {
+            try {
+                int current = 1;
+                auto* tabs = r.Invoke(r.Method("Lens.Gameplay.UI.MapLvTabDataBuilder", "FromWorldDifficultyCityTable",
+                    "System.Collections.Generic.List<Lens.Gameplay.UI.MapLvTabData>", {"System.Int32", "System.Int32"}, true),
+                    nullptr, {&map, &current});
+                if (!tabs) continue;
+                for (auto* tab : r.Items(tabs))
+                    if (tab && r.Read<bool>(tab, "isUnlocked", "System.Boolean"))
+                        highest = std::max(highest, r.Read<std::int32_t>(tab, "difficultLv", "System.Int32"));
+            } catch (const std::exception& error) {
+                failure = error.what();
+            }
+        }
+        if (highest <= 0 && !failure.empty() && !world_level_noted_) {
+            world_level_noted_ = true;
+            notes_.push_back("World level is not readable: " + failure);
+            problems_.emplace_back(T("problem.world_level", "The world level could not be read; pick it yourself in the Work kibo tab"), failure);
+        }
+        if (highest > 0) {
+            world_level_ = highest;
+            next_world_level_ = now + std::chrono::seconds(60);
+        }
+        return world_level_;
+    }
     Json Snapshot(Runtime& r, const Settings& s) {
         RefreshCards(r,s);
+        const int world_level = route_capture::kWorkKibo ? WorldLevel(r) : 0;
         Json nearby=Json::array(),points=Json::array(),balls=Json::array();
         for(const auto& row:rows_){if(nearby.size()>=40)break;auto item=RowJson(row);item["visited"]=visited_.contains(row.uuid);nearby.push_back(std::move(item));}
         std::vector<const Point*> nearest;for(const auto& point:points_)nearest.push_back(&point);
@@ -301,7 +334,7 @@ public:
         Json target=nullptr;if(target_)target=RowJson(*target_);else if(point_target_)target={{"name",point_target_->name},{"kind","point"}};
         return {{"ready",true},{"target",std::move(target)},{"near",std::move(nearby)},{"pointList",std::move(points)},
             {"balls",std::move(balls)},{"ball",ball},{"ballCount",CardCount(r,ball)},
-            {"history",history_},{"log",logs_},{"mineLog",mine_logs_},{"tpLog",teleport_log_},{"specialRecords",special_records_},
+            {"history",history_},{"log",logs_},{"mineLog",mine_logs_},{"tpLog",teleport_log_},{"specialRecords",special_records_},{"work",upkeep_.Work()},{"worldLevel",world_level},
             {"killCount",kill_total_},{"killNames",kill_names_},{"tpCount",teleport_total_},{"stats",{{"attempt",attempts_total_},{"ok",caught_total_},{"fail",failed_total_},{"last",last_error_}}}};
     }
     std::string LivePoints() const {
@@ -398,7 +431,7 @@ private:
             if (value) AddAlias(pet, r.View().ReadString(value).value_or(std::string{}));
         }
     }
-    bool CaptureListed(const Row& row,const Settings& s)const{return Named(s.targets,row.name,row.petId);}
+    bool CaptureListed(const Row& row,const Settings& s)const{return route_capture::kWorkKibo?route_capture::WorkPicked(s,row.petId):Named(s.targets,row.name,row.petId);}
     // Specials and rare species (TDPet.petrare from the profile's rarePetRarity) are never killed.
     static bool Protected(const Row& row){return row.specialType||row.rare;}
     bool Rare(Runtime& r,int pet){
@@ -412,11 +445,12 @@ private:
         return rare_[pet]=rare;
     }
     void Upkeep(Runtime& r,const Settings& s,Clock::time_point now){
-        if(!s.releaseCaught&&!(s.autoCraft&&QuickCraft(s)))return;
+        const bool work=route_capture::kWorkKibo&&!s.workPicks.empty();
+        if(!s.releaseCaught&&!work&&!(s.autoCraft&&QuickCraft(s)))return;
         const auto note=[&](std::string line){Note(std::move(line));};
         const auto problem=[&](std::string line){problems_.emplace_back(line,std::string{});Note(std::move(line));};
         try{
-            if(s.releaseCaught)upkeep_.Release(r,now,run_caught_,[&](int pet){return Rare(r,pet);},note,problem);
+            if(s.releaseCaught||work)upkeep_.Release(r,now,run_caught_,{s.releaseCaught!=0,work,s.workRelease!=0,s.workMinScore,&s.workPicks},[&](int pet){return Rare(r,pet);},note,problem);
             if(s.autoCraft&&QuickCraft(s)){
                 const auto card=s.craftItem?s.craftItem:PickBall(r,s,nullptr,true);
                 upkeep_.Craft(r,card,CardCount(r,card),s.craftThreshold,now,note,problem);
@@ -425,12 +459,13 @@ private:
         }catch(const std::exception& error){
             if(upkeep_error_!=error.what()){
                 Note(F("log.upkeep_failed","Release or card crafting failed: {0}",{error.what()}));
-                problems_.emplace_back(T("problem.upkeep","Releasing or crafting cards failed"),error.what());
+                problems_.emplace_back(route_capture::kWorkKibo?T("problem.upkeep_work","Judging the work score, releasing or crafting cards failed")
+                    :T("problem.upkeep","Releasing or crafting cards failed"),error.what());
             }
             upkeep_error_=error.what();
         }
     }
-    bool KillListed(const Row& row,const Settings& s)const{return Named(mode_==6&&s.killTargets.empty()?s.targets:s.killTargets,row.name,row.petId)&&(mode_==6||!CaptureListed(row,s));}
+    bool KillListed(const Row& row,const Settings& s)const{return !route_capture::kWorkKibo&& Named(mode_==6&&s.killTargets.empty()?s.targets:s.killTargets,row.name,row.petId)&&(mode_==6||!CaptureListed(row,s));}
     bool Blocked(const Row& row,const Settings& s)const{return visited_.contains(row.uuid)||(row.boss&&s.skipBoss)||
         (compatibility_.blockedPetId&&row.petId==static_cast<int>(compatibility_.blockedPetId))||
         (compatibility_.blockedConfigId&&row.configId==static_cast<int>(compatibility_.blockedConfigId));}
@@ -667,8 +702,8 @@ private:
             Round round;const double merge=std::clamp(s.spotRadius*.5,6.0,15.0);
             for(const auto& point:s.spots)if(point.scene==world_){Vec3 p{float(point.x),float(point.y),float(point.z)};
                 if(std::none_of(round.stops.begin(),round.stops.end(),[&](Vec3 prior){return Squared(p,prior)<=merge*merge;}))round.stops.push_back(p);}
-            if(round.stops.empty())return "idle|"+T("lua.message_070","No stops recorded; use Record current position in the Stops tab");
-            if(mode_!=6&&s.targets.empty()&&s.killTargets.empty())return "idle|"+T("lua.message_071","Add kibo to capture or kill in the Targets tab");
+            if(round.stops.empty())return "idle|"+(route_capture::kWorkKibo?T("work.no_points","▲ The ticked work kibo do not appear on this map"):T("lua.message_070","No stops recorded; use Record current position in the Stops tab"));
+            if(mode_!=6&&!route_capture::kWorkKibo&&s.targets.empty()&&s.killTargets.empty())return "idle|"+T("lua.message_071","Add kibo to capture or kill in the Targets tab");
             round.source=s.spots;
             round_=std::move(round);
         }
@@ -811,6 +846,7 @@ private:
     inline static constexpr std::array<std::uint32_t,10> card_ids_{1000001,1000002,1000003,1000004,1000005,1000006,1000007,1000008,1000009,1000091};
     Clock::time_point next_scan_{},next_cards_{},next_capture_{},next_teleport_{},after_arrival_{},round_started_{};
     bool wait_pending_{},wait_reached_{},check_storage_{},fresh_{};int fresh_limit_{};Clock::time_point fresh_until_{};
+    int world_level_{};bool world_level_noted_{};Clock::time_point next_world_level_{};
     Json history_{Json::array()};
     Json logs_{Json::array()};
     std::vector<std::pair<std::string, std::string>> problems_;

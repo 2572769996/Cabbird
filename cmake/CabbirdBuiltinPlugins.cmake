@@ -27,6 +27,34 @@ add_custom_command(OUTPUT "${route_header}"
     VERBATIM)
 target_sources(RouteCapture PRIVATE "${route_header}")
 
+# The RouteCapture sources with the work kibo tabs instead of the lists, as a plugin of its own.
+cabbird_add_plugin(WorkKibo
+    SOURCES plugins/WorkKibo/plugin.cpp
+        plugins/RouteCapture/common/src/kibo_points.cpp
+        plugins/RouteCapture/common/src/managed.cpp
+        plugins/RouteCapture/common/src/teleport.cpp
+    MANIFEST plugins/WorkKibo/manifest.json
+    PACKAGE_NAME WorkKibo)
+target_include_directories(WorkKibo PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/RouteCapture"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/WorkKibo")
+target_link_libraries(WorkKibo PRIVATE nlohmann_json::nlohmann_json advapi32)
+target_compile_options(WorkKibo PRIVATE /utf-8)
+set(work_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/WorkKibo/assets/data")
+file(GLOB work_assets CONFIGURE_DEPENDS "${work_directory}/*.tsv")
+set(work_header "${CMAKE_CURRENT_BINARY_DIR}/generated/WorkKibo/azur/work_data.hpp")
+add_custom_command(OUTPUT "${work_header}"
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${work_directory}"
+        "-DOUTPUT=${work_header}" "-DNAMESPACE=work_sources"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+    DEPENDS ${work_assets} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedRouteCaptureSources.cmake"
+    VERBATIM)
+target_sources(WorkKibo PRIVATE "${work_header}")
+# One target generates the shared header; the other waits for it.
+add_dependencies(WorkKibo RouteCapture)
+
 cabbird_add_plugin(HomeInventory
     SOURCES plugins/HomeInventory/plugin.cpp plugins/HomeInventory/release_assist.cpp
         plugins/HomeInventory/release_scan.cpp

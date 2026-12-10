@@ -11,6 +11,9 @@
 #include "automation.hpp"
 #include "route_files.hpp"
 #include "settings.hpp"
+#if defined(AZUR_WORK_KIBO)
+#include "../WorkKibo/work_kibo.hpp"
+#endif
 #include "native_route.hpp"
 #include "native_mining.hpp"
 #include "native_transfer.hpp"
@@ -50,16 +53,24 @@ constexpr bool kRoute = true;
 constexpr std::string_view kContract = "sakuya.route-capture.v1", kId = "sakuya.route-capture",
                            kName = "RouteCapture", kConfigId = "route-capture-settings",
                            kWindowId = "azur-route-capture";
+#elif defined(AZUR_WORK_KIBO)
+constexpr bool kRoute = true;
+constexpr std::string_view kContract = "lienchu.work-kibo.v1", kId = "lienchu.work-kibo",
+                           kName = "WorkKibo", kConfigId = "work-kibo-settings",
+                           kWindowId = "lienchu-work-kibo";
 #else
 constexpr bool kRoute = false;
 constexpr std::string_view kContract = "sakuya.capture.v1", kId = "sakuya.capture", kName = "Capture",
                            kConfigId = "capture-settings", kWindowId = "azur-capture";
 #endif
-constexpr std::string_view kVersion = "0.4.4";
+constexpr std::string_view kVersion = route_capture::kWorkKibo ? "0.1.0" : "0.4.4";
+constexpr std::string_view kAuthor = route_capture::kWorkKibo ? "Sakuya, Lienchu" : "Sakuya";
 constexpr int kSpotMode = 5;
 constexpr std::size_t kMaximumTargets = 40;
 constexpr std::size_t kNameBytes = 64;
 constexpr std::size_t kMaximumSpots = 500;
+constexpr std::size_t kMaximumWorkPicks = 300;
+constexpr int kMaximumWorkPick = 99 * route_capture::kWorkPickStep;
 constexpr std::size_t kMaximumRouteFamilies = 64;
 constexpr double kCoordinateLimit = 1000000.0;
 constexpr auto kTickInterval = 200ms;
@@ -159,6 +170,13 @@ Json Schema() {
         {"mineSettle", IntegerSchema(1, 30)}, {"mineTimeout", IntegerSchema(30, 300)}, {"mineArrive", ToggleSchema()},
         {"mapSettle", IntegerSchema(1, 30)}, {"mapTimeout", IntegerSchema(30, 300)},
         {"mapArrive", ToggleSchema()}});
+    if constexpr (route_capture::kWorkKibo) {
+        auto& properties = schema["properties"];
+        properties["workWorld"] = IntegerSchema(0, 4);
+        properties["workMinScore"] = IntegerSchema(0, 100);
+        properties["workRelease"] = ToggleSchema();
+        properties["workPicks"] = {{"type", "array"}, {"maxItems", kMaximumWorkPicks}, {"items", IntegerSchema(1, kMaximumWorkPick)}};
+    }
     // Existing 0.3 settings predate these fields; Settings supplies their defaults on read.
     constexpr std::string_view added[] = {"autoEnter", "autoRelease", "autoCraft", "idleMine", "idleMineReturn",
         "releaseThreshold", "craftThreshold", "releaseCommand", "craftCommand", "releaseTalents", "dexLimit",
@@ -182,7 +200,7 @@ bool Valid(const Settings& s) {
                           s.killOthers, s.killSkipUnfilled, s.skipSpecial, s.killOnFull, s.resumeTimer,
                           s.routeLine, s.routeTargets, s.autoEnter, s.autoRelease, s.autoCraft,
                           s.idleMine, s.verifyCapture, s.spotBatch, s.groupKill, s.addToKill, s.skipSpecialTypes,
-                          s.hideDamageText, s.releaseCaught, s.craftQuick, s.dualMap, s.mapArrive, s.mineArrive};
+                          s.hideDamageText, s.releaseCaught, s.craftQuick, s.dualMap, s.mapArrive, s.mineArrive, s.workRelease};
     if (!std::all_of(toggles.begin(), toggles.end(), Toggle)) return false;
     if (std::find(kModes.begin(), kModes.end(), s.mode) == kModes.end()) return false;
     if (!Range(s.radius, 5, 120) || s.waitSeconds < 1 || s.waitSeconds > 30 || !Range(s.hpPercent, 5, 60) ||
@@ -207,10 +225,13 @@ bool Valid(const Settings& s) {
         s.captureLimit < 0 || s.captureLimit > 9999 || s.craftItem > 99999999 ||
         (s.mineMap != 0 && s.mineMap != kRotation[0] && s.mineMap != kRotation[1]) || s.mineOres > route_capture::kAllOres ||
         s.minePause < 0 || s.minePause > 10 || s.mapTrip < 10 || s.mapTrip > 120 || s.mapSettle < 1 || s.mapSettle > 30 || s.mapTimeout < 30 || s.mapTimeout > 300 ||
-        s.mineSettle < 1 || s.mineSettle > 30 || s.mineTimeout < 30 || s.mineTimeout > 300)
+        s.mineSettle < 1 || s.mineSettle > 30 || s.mineTimeout < 30 || s.mineTimeout > 300 ||
+        s.workWorld < 0 || s.workWorld > 4 || s.workMinScore < 0 || s.workMinScore > 100 || s.workPicks.size() > kMaximumWorkPicks)
         return false;
     for (const auto family : s.routeFamilies)
         if (family < 0 || family > 100000) return false;
+    for (const auto pick : s.workPicks)
+        if (pick < 1 || pick > kMaximumWorkPick) return false;
     for (const auto* list : {&s.targets, &s.killTargets})
         for (const auto& name : *list)
             if (name.empty() || name.size() > kNameBytes) return false;
@@ -379,9 +400,15 @@ struct Context {
     std::int32_t collision_mask{-1};
     azur::KiboCatalog catalog;                              // immutable after Load
     std::unordered_map<std::string, std::string> zh_of_ja;  // immutable after Load
+#if defined(AZUR_WORK_KIBO)
+    std::vector<route_capture::WorkKibo> work;              // immutable after Load
+#endif
     std::string title;
 
     // Render-owned.
+    int work_all{};
+    int work_job{};  // the job shown in the work kibo tab
+    std::vector<int> work_without{};  // the jobs the one-click choice found nothing for
     Settings settings;
     View shown;
     bool enabled_ui{};
@@ -468,6 +495,7 @@ struct Context {
         int tries{};
         Clock::time_point started{}, asked{}, deadline{}, stable{};
     } journey;
+    bool work_planned{};  // WorkKibo: the stops of this run are planned
     int slow_ticks{};
     std::int32_t points_world{-1};
     int points_skip_boss{-1};
@@ -517,6 +545,7 @@ CabbirdStatusV1 BindFeatureHotkeys(Context& c, const CabbirdHostApiV1* host) {
             c.enabled.store(value);
             if (!transient) c.desired_enabled.store(value);
         }, {}, {}});
+    if constexpr (!route_capture::kWorkKibo) {
     for (const auto& spec : kToggleHotkeys) {
         const auto member = spec.member;
         entries.push_back({spec.id, spec.key, spec.english,
@@ -581,6 +610,7 @@ CabbirdStatusV1 BindFeatureHotkeys(Context& c, const CabbirdHostApiV1* host) {
         static_cast<void>(c.route_files.Queue(false, document.dump(2), "catch-targets.json"));
     });
     action("import-targets", "targets.import", "Import target lists", [&c] { static_cast<void>(c.route_files.Queue(true, {}, "catch-targets.json")); });
+    }
     return c.feature_hotkeys.Bind(host, c.text, std::move(entries));
 }
 
@@ -1245,7 +1275,8 @@ std::string MapName(const Context& c, std::int32_t map) {
     switch (map) {
     case 100: return c.w.Text("map.sprout", "Sprout Valley");
     case 101: return c.w.Text("map.flis", "Flis City");
-    default: return std::to_string(map);
+    case 200: return c.w.Text("map.halo", "Halo Village");
+    default: return c.w.Format("map.number", "Map {0}", {std::to_string(map)});
     }
 }
 
@@ -1629,6 +1660,10 @@ void Execute(Context& c, const azur::Managed& m, native::Runtime& r, const Comma
     if (!error.empty()) c.local.error = error;
 }
 
+#if defined(AZUR_WORK_KIBO)
+bool PlanRun(Context& c, std::int32_t world);  // WorkKibo/work_plan.hpp
+#endif
+
 CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
@@ -1764,6 +1799,9 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             try { Execute(c, m, r, command, now); }
             catch (const std::exception& error) { RuntimeFailure(c, error.what(), now); }
         }
+#if defined(AZUR_WORK_KIBO)
+        if (c.enabled.load() && !c.running && !c.journey.target && !PlanRun(c, world)) DisableCapture(c);
+#endif
         const bool want = c.enabled.load();
         if (want && !c.running) {
             c.running = true;
@@ -1853,6 +1891,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         c.enabled.store(c.desired_enabled.load());
         c.mode_effective.fill(false);
         static_cast<void>(c.feature_hotkeys.Update());
+        if (!c.enabled.load()) c.work_planned = false;
         UpdateStopKey(c, Clock::now());
         {
             std::scoped_lock guard(c.lock);
@@ -2022,6 +2061,9 @@ void DrawRotation(Context& c) {
     if (!first || !second) Wrapped(c, c.w.Text("dual.need_stops", "Both maps need stops; until then there is no rotation"));
 }
 
+#if defined(AZUR_WORK_KIBO)
+#include "../WorkKibo/work_plan.hpp"
+#endif
 
 // Fixed top area (Gemini 04): start/stop + state, traversal modes, route summary, conflict note,
 // target and card, counters, error.
@@ -2033,12 +2075,16 @@ void DrawHeader(Context& c, const Json& snap) {
     const bool spotMode = Traversal(s.mode) == 5;
     std::string blocked;
     if (!v.world_ready) blocked = c.w.Text("status.no_world", "Enter the open world before capturing");
+#if defined(AZUR_WORK_KIBO)
+    else blocked = WorkBlocked(c);
+#else
     else if (spotMode && stops == 0 && !v.waiting && !(s.dualMap && Transferable(v.world) &&
              std::any_of(kRotation.begin(), kRotation.end(), [&](auto map) { return StopCount(s, map) > 0; })))
         blocked = c.w.Text("route.no_stops", "▲ This map has no stops yet: plan them in the Route tab");
     else if (spotMode && s.purpose == 1 && s.killTargets.empty())
         blocked = c.w.Text("targets.no_kill", "Add kibo to the kill list before starting this mode");
     else if (spotMode && s.targets.empty() && s.killTargets.empty()) blocked = c.w.Text("targets.none", "▲ Add kibo to capture or kill in the Targets tab");
+#endif
     if (c.enabled_ui) {
         if (Button(c, c.w.Text("button.stop", "Stop") + "##run")) c.enabled_ui = false;
     } else if (Button(c, c.w.Text("button.start", "Start") + "##run", blocked.empty())) {
@@ -2048,6 +2094,7 @@ void DrawHeader(Context& c, const Json& snap) {
         if (width >= 460) SameLine(c);
         Wrapped(c, v.status);
     }
+    if constexpr (!route_capture::kWorkKibo) {
     // Traversal: nearby / whole map / dex unfinished / route (recorded points).
     const std::array<std::string, 5> names{c.w.Text("mode.near", "Nearby"), c.w.Text("mode.map", "Whole map"),
         c.w.Text("mode.dex", "Dex unfinished"), c.w.Text("mode.list", "List"), c.w.Text("mode.route", "Route")};
@@ -2060,15 +2107,19 @@ void DrawHeader(Context& c, const Json& snap) {
         }
         c.ui->end_table(c.ui->user);
     }
+    }
     if (spotMode && s.dualMap) DrawRotation(c);
     else if (spotMode)
         Text(c, c.w.Format("route.summary", "Route on map {0}: {1} stops", {std::to_string(v.world), std::to_string(stops)}));
-    if (spotMode) {
+    if (spotMode && !route_capture::kWorkKibo) {
         if (Selected(c, c.w.Text("mode.spot_capture", "Capture at stops") + "##purpose0", s.purpose == 0)) s.purpose = 0;
         SameLine(c);
         if (Selected(c, c.w.Text("mode.spot_kill", "Kill at stops") + "##purpose1", s.purpose == 1)) s.purpose = 1;
     }
     if (!blocked.empty() && !c.enabled_ui) Wrapped(c, blocked);
+#if defined(AZUR_WORK_KIBO)
+    DrawWorkCounts(c, snap);
+#endif
     const auto& target = snap.contains("target") && snap["target"].is_object() ? snap["target"] : Empty();
     if (!target.empty() && v.running)
         Text(c, c.w.Format("overview.target", "Target: {0}  dex {1}",
@@ -2788,13 +2839,15 @@ void DrawRecords(Context& c, const Json& snap) {
             if (line.is_string()) Wrapped(c, line.get<std::string>());
     }
     c.ui->end_child(c.ui->user);
-    c.ui->separator(c.ui->user);
-    Text(c, c.w.Text("records.mine_log", "Mining log"));
-    if (c.ui->begin_child(c.ui->user, StringView("mine-log"), 0, 160, 0)) {
-        for (const auto& line : Array(snap, "mineLog"))
-            if (line.is_string()) Wrapped(c, line.get<std::string>());
+    if constexpr (!route_capture::kWorkKibo) {
+        c.ui->separator(c.ui->user);
+        Text(c, c.w.Text("records.mine_log", "Mining log"));
+        if (c.ui->begin_child(c.ui->user, StringView("mine-log"), 0, 160, 0)) {
+            for (const auto& line : Array(snap, "mineLog"))
+                if (line.is_string()) Wrapped(c, line.get<std::string>());
+        }
+        c.ui->end_child(c.ui->user);
     }
-    c.ui->end_child(c.ui->user);
 
     c.ui->separator(c.ui->user);
     std::vector<Context::Problem> problems;
@@ -2817,6 +2870,9 @@ void DrawRecords(Context& c, const Json& snap) {
     c.ui->end_child(c.ui->user);
 }
 
+#if defined(AZUR_WORK_KIBO)
+#include "../WorkKibo/work_ui.hpp"
+#endif
 
 void DrawContent(Context& c) {
     const auto snapshot = c.shown.snapshot;
@@ -2829,6 +2885,9 @@ void DrawContent(Context& c) {
             c.ui->end_tab_item(c.ui->user);
         }
     };
+#if defined(AZUR_WORK_KIBO)
+    DrawWorkTabs(c, snap, tab);
+#else
     tab(c.w.Text("tab.overview", "Overview"), [&] { DrawOverview(c, snap); });
     tab(c.w.Text("tab.route", "Route"), [&] {
         DrawRoutePlanner(c);
@@ -2840,6 +2899,7 @@ void DrawContent(Context& c) {
     tab(c.w.Text("group.cards", "Star knot cards"), [&] { DrawCards(c, snap); });
     tab(c.w.Text("tab.settings", "Settings"), [&] { DrawSettings(c); });
     tab(c.w.Text("group.other", "Other"), [&] { DrawOther(c); });
+#endif
     tab(c.w.Text("tab.records", "Records"), [&] { DrawRecords(c, snap); });
     tab(c.w.Text("hotkeys.title", "Hotkeys"), [&] {
         c.hotkeys_drawn = true;
@@ -3083,6 +3143,12 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                 if (Valid(loaded)) c->settings = std::move(loaded);
             }
         } catch (...) {}
+        if constexpr (route_capture::kWorkKibo) {
+            c->settings.mode = kSpotMode;
+            c->settings.purpose = c->settings.killOnFull = 0;
+            // Not in its window: a settings file made by hand must not turn them on.
+            c->settings.releaseCaught = c->settings.autoRelease = c->settings.idleMine = c->settings.autoEnter = 0;
+        }
         c->published = c->settings;
         const auto hotkeys = BindFeatureHotkeys(*c, host);
         if (!Succeeded(hotkeys)) return hotkeys;
@@ -3094,7 +3160,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->engine.Catalog(c->catalog);
         for (const auto& p : c->catalog.Points())
             if (!p.name_ja.empty()) c->zh_of_ja.emplace(p.name_ja, p.name_zh);
-        c->title = c->w.Text("window.title", kRoute ? "RouteCapture" : "Capture");
+#if defined(AZUR_WORK_KIBO)
+        c->work = route_capture::LoadWorkKibo(c->catalog);
+#endif
+        c->title = c->w.Text("window.title", kName);
         const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
         if (!Succeeded(cleanup)) return cleanup;
         *output = c.release();
@@ -3126,7 +3195,8 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         }
         constexpr std::array<std::uint32_t, 2> keys{VK_F7, VK_F6};
         constexpr std::array<std::string_view, 2> ids{"record-point", "record-standby"};
-        for (std::size_t i = 0; i < keys.size(); ++i) {
+        // The work kibo plugin records no points.
+        for (std::size_t i = route_capture::kWorkKibo ? keys.size() : 0; i < keys.size(); ++i) {
             CabbirdHotkeySpecV1 hotkey{sizeof(hotkey)};
             hotkey.virtual_key = keys[i];
             hotkey.id = StringView(ids[i]);
@@ -3209,7 +3279,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView(kId), StringView(kName), StringView("Sakuya"), StringView(kVersion),
+          StringView(kId), StringView(kName), StringView(kAuthor), StringView(kVersion),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -5,10 +5,13 @@
 // never more of them than the run caught.
 // A kibo is kept when the game protects it (locked, bound, on duty, marked), when it is special
 // (shiny, color variant, astral) or a rare species, when a comprehension was fed fruit, or when any
-// comprehension reaches S. Cards are made with the quick production of L_ProductStore.
+// comprehension reaches S. With the work rules a capture of a ticked work kibo is judged by its
+// work score first: at the mark it is kept, below it the rules above decide. Unless told to release
+// those, they are only listed. A score that cannot be read always keeps the kibo. Cards are made with the quick production of L_ProductStore.
 #include "cabbird/plugin_support/native_reply.hpp"
 #include "cabbird/plugin_support/xlua_values.hpp"
 #include "cabbird/sdk/localization.hpp"
+#include "settings.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -36,19 +39,35 @@ class Upkeep final {
     static constexpr std::uint32_t kRankS = 7;  // comprehension level 1..9 = F..SSS
 public:
     using Note = std::function<void(std::string)>;
+    struct Rules {
+        bool all{};      // release every ordinary capture
+        bool work{};     // judge the ticked work kibo
+        bool release{};  // release the judged ones below the mark
+        int minimum{};
+        const std::vector<int>* picks{};
+    };
     void Bind(const cabbird::sdk::Localizer& text) noexcept { text_ = &text; }
     // A new run: the kibo already in storage are never released.
-    void Restart() noexcept { base_.reset(); seen_.clear(); kept_.clear(); tries_.clear(); counted_ = caught_ = 0; group_ = kGroup; }
+    void Restart() noexcept { base_.reset(); seen_.clear(); kept_.clear(); tries_.clear(); judged_.clear(); counted_ = caught_ = 0; group_ = kGroup; }
     // Also busy while a capture has not reached the storage yet (at most kUnread after the last one).
     [[nodiscard]] bool Busy(Clock::time_point now) const noexcept {
         return inbox_.Active() || pending_ || (base_ && seen_.size() < caught_ - counted_ && now - caught_at_ < kUnread);
     }
     [[nodiscard]] bool Muting(Clock::time_point now) const noexcept { return inbox_.Active() || now < mute_until_; }
     [[nodiscard]] std::uint64_t Released() const noexcept { return released_; }
+    void ClearWork() { entries_.clear(); passed_ = missed_ = work_released_ = 0; }
+    // The judged captures, newest first.
+    [[nodiscard]] Json Work() const {
+        auto list = Json::array();
+        for (const auto& entry : entries_)
+            list.push_back({{"name", entry.name}, {"job", entry.job}, {"score", entry.score}, {"state", entry.state}, {"reason", entry.reason}});
+        return {{"passed", passed_}, {"missed", missed_}, {"released", work_released_}, {"list", std::move(list)}};
+    }
     void Stop(Runtime& r) noexcept { inbox_.Reset(r); flight_.clear(); pending_ = false; }
 
     // `caught`: captures confirmed in this run. `problem`: a note that goes to the error log too.
-    void Release(Runtime& r, Clock::time_point now, std::uint64_t caught, const std::function<bool(int)>& rare, const Note& note, const Note& problem) {
+    void Release(Runtime& r, Clock::time_point now, std::uint64_t caught, const Rules& rules,
+                 const std::function<bool(int)>& rare, const Note& note, const Note& problem) {
         if (caught != caught_) { caught_ = caught; caught_at_ = now; }
         if (inbox_.Active()) {
             if (const auto reply = inbox_.Poll(r)) Settle(r, reply->code, now, note, problem);
@@ -91,12 +110,39 @@ public:
             const auto guid = Guid(r, pet);
             if (base_->contains(guid) || kept_.contains(guid) || tries_[guid] >= kTries) continue;
             const auto first = seen_.at(guid);
-            if (now - first < kSettle || group.size() >= group_) { pending_ = true; continue; }
+            if (now - first < kSettle) { pending_ = true; continue; }
+            bool below = judged_.contains(guid);
+            if (!below && rules.work && rules.picks) {
+                const auto grades = Grades(r, pet, *rules.picks);
+                if (grades && grades->empty()) {
+                    if (now - first < kUnread) { pending_ = true; continue; }
+                    kept_.insert(guid);
+                    problem(F("release.kept", "Kept {0}: {1}", {Name(r, pet), T("work.reason.unread", "work score not read")}));
+                    continue;
+                }
+                if (grades) {
+                    const auto best = *std::ranges::max_element(*grades, {}, [](const auto& item) { return item.second; });
+                    const auto name = Name(r, pet);
+                    below = best.second < rules.minimum;
+                    entries_.insert(entries_.begin(), {guid, name, best.first, best.second, below ? "missed" : "passed", {}});
+                    if (entries_.size() > kEntries) entries_.pop_back();
+                    ++(below ? missed_ : passed_);
+                    note(below ? F("work.missed", "{0}: work score {1}, below the mark of {2}", {name, std::to_string(best.second), std::to_string(rules.minimum)})
+                               : F("work.passed", "{0}: work score {1}, at the mark; kept", {name, std::to_string(best.second)}));
+                    if (!below) { kept_.insert(guid); continue; }
+                    judged_.insert(guid);
+                }
+            }
+            const bool free = rules.all || (below && rules.work && rules.release);
+            if (!free && !below) { kept_.insert(guid); continue; }
+            if (free && group.size() >= group_) { pending_ = true; continue; }
             const auto reason = KeepReason(r, store, pet, rare);
+            if (!reason && !free) { kept_.insert(guid); continue; }
             if (!reason) { group.push_back(guid); names_[guid] = Name(r, pet); continue; }
             if (reason->empty()) { if (now - first < kUnread) { pending_ = true; continue; }
                 kept_.insert(guid); note(F("release.kept", "Kept {0}: {1}", {Name(r, pet), T("release.reason.unread", "aptitude not read")})); continue; }
             kept_.insert(guid);
+            Mark(guid, "protected", *reason);
             note(F("release.kept", "Kept {0}: {1}", {Name(r, pet), *reason}));
         }
         if (group.empty()) return;
@@ -168,6 +214,29 @@ private:
         cabbird::plugins::native::Require(object != nullptr, std::string(method) + " receiver is unavailable");
         return r.Invoke(r.Method(r.Api().v1.il2cpp_object_get_class(object), method, result, parameters), object, args);
     }
+    struct Entry { std::uint64_t guid{}; std::string name; int job{}, score{}; std::string state, reason; };
+    static constexpr std::size_t kEntries = 50;
+    void Mark(std::uint64_t guid, const char* state, std::string reason = {}) {
+        for (auto& entry : entries_) if (entry.guid == guid) { entry.state = state; entry.reason = std::move(reason); }
+    }
+    // The scores of the jobs this kibo was ticked for; nullopt: not ticked, empty: not read yet.
+    static std::optional<std::vector<std::pair<int, int>>> Grades(Runtime& r, Object* pet, const std::vector<int>& picks) {
+        const auto species = r.Read<std::int32_t>(pet, "configId", "System.Int32");
+        if (species <= 0) return std::vector<std::pair<int, int>>{};
+        std::set<int> jobs;
+        for (const auto pick : picks) if (pick % kWorkPickStep == species) jobs.insert(pick / kWorkPickStep);
+        if (jobs.empty()) return std::nullopt;
+        std::vector<std::pair<int, int>> grades;
+        auto* list = Call(r, pet, "GetLaborInfoList", "System.Collections.Generic.List<Protocal.Cs.laborInfo>");
+        if (!list) return grades;
+        for (auto* item : r.Items(list)) {
+            if (!item) continue;
+            const auto job = static_cast<int>(r.Value<std::uint32_t>(Call(r, item, "get_laborId", "System.UInt32")));
+            const auto grade = static_cast<int>(r.Value<std::uint32_t>(Call(r, item, "get_laborGrade", "System.UInt32")));
+            if (grade > 0 && jobs.contains(job)) grades.emplace_back(job, grade);
+        }
+        return grades;
+    }
     static std::uint64_t Guid(Runtime& r, Object* pet) { return r.Read<std::uint64_t>(pet, "guid", "System.UInt64"); }
     static std::uint32_t Owner(Runtime& r) {
         auto* player = r.Invoke(r.Method(kWorld, "get_playerMgr", "Azur.Gameplay.PlayerModule.PlayerManager", {}, true));
@@ -213,6 +282,7 @@ private:
             std::string names;
             for (const auto guid : flight_) { if (!names.empty()) names += ", "; names += names_[guid]; names_.erase(guid); }
             released_ += flight_.size();
+            for (const auto guid : flight_) if (judged_.contains(guid)) { ++work_released_; Mark(guid, "released"); }
             note(F("release.done", "Released {0}: {1}", {std::to_string(flight_.size()), names}));
         } else if (code == 10557 && group_ > 1) {
             // The server takes fewer at a time; these tries do not count.
@@ -235,6 +305,9 @@ private:
     std::map<std::uint64_t, int> tries_;
     std::map<std::uint64_t, std::string> names_;
     std::set<std::uint64_t> kept_;
+    std::set<std::uint64_t> judged_;  // below the mark
+    std::vector<Entry> entries_;
+    std::uint64_t passed_{}, missed_{}, work_released_{};
     std::vector<std::uint64_t> flight_;
     std::size_t group_{kGroup};
     std::uint64_t released_{}, counted_{}, caught_{};  // counted_: captures before the base or the last resync
