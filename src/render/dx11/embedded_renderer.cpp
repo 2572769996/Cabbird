@@ -819,6 +819,30 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
 
     PerformanceTimer ui_timer(
         state->performance, EmbeddedPerformanceStage::RenderUi, sampled);
+    const bool skip_imgui_frame = !probing && cabbird::HostUiAllHidden() &&
+        !state->plugins->HasHiddenRenderWork();
+    if (skip_imgui_frame) {
+        if (state->menu_cursor_active) UpdateMenuCursor(*state, false);
+        auto phase_started = sampled ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+        const bool input_frame_published = PublishEmbeddedInputFrame(*state);
+        if (sampled) {
+            const auto phase_completed = std::chrono::steady_clock::now();
+            state->performance.Record(
+                EmbeddedPerformanceStage::RenderInput,
+                phase_completed - phase_started);
+            phase_started = phase_completed;
+        }
+        if (input_frame_published) PublishEmbeddedUiCapture(*state);
+        if (sampled) {
+            state->performance.Record(
+                EmbeddedPerformanceStage::RenderCapture,
+                std::chrono::steady_clock::now() - phase_started);
+        }
+        plugin_frame_lock.unlock();
+        NotifyRenderThread(*state, capture_generation);
+        ui_timer.Stop();
+    } else {
     {
         const auto prepare_started = sampled ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};
@@ -925,6 +949,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
             std::chrono::steady_clock::now() - finalize_started);
     }
     ui_timer.Stop();
+    }
 
     PerformanceTimer command_timer(
         state->performance, EmbeddedPerformanceStage::RenderCommands, sampled);
@@ -932,7 +957,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
         return;
     }
-    ImDrawData* const draw_data = ImGui::GetDrawData();
+    ImDrawData* const draw_data = skip_imgui_frame ? nullptr : ImGui::GetDrawData();
     // Even an empty UI frame needs a usable target before it can keep this
     // chain selected; a failed GetBuffer must not renew its ownership timeout.
     if (!CreateD3D11RenderTarget(*state) || state->d3d11_render_target.Get() == nullptr) {
@@ -941,12 +966,12 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         ReportEmbeddedGate(*state, "could not acquire the current D3D11 back buffer");
         return;
     }
-    if (HasOverlayDrawCommands(draw_data)) {
+    if (draw_data != nullptr && HasOverlayDrawCommands(draw_data)) {
         cabbird::glass::RenderDrawData(state->d3d11_context, draw_data,
             state->d3d11_render_target.Get());
     }
     ReleaseD3D11RenderTarget(*state);
-    state->completed_ui_frame = true;
+    state->completed_ui_frame = !skip_imgui_frame;
     state->last_source_present = std::chrono::steady_clock::now();
     command_timer.Stop();
     // Lifecycle mutations are submitted only after the render mutex and the

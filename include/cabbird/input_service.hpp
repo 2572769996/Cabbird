@@ -200,6 +200,14 @@ struct InputFrameResult final {
     InputResetReason reset_reason{InputResetReason::None};
 };
 
+// Describes which asynchronous controls active InputService consumers actually
+// inspect, allowing platform adapters to skip polling unused virtual keys.
+struct InputPollingInterest final {
+    bool full_key_snapshot{};
+    std::array<bool, kInputKeyCount> watched_keys{};
+    std::array<bool, kInputMouseButtonCount> watched_mouse_buttons{};
+};
+
 struct HotkeyHandle final {
     std::uint64_t value{};
 
@@ -314,6 +322,7 @@ public:
     [[nodiscard]] bool ReleaseHotkey(
         const std::shared_ptr<PluginScope>& scope, HotkeyHandle handle);
     [[nodiscard]] std::size_t HotkeyCount() const;
+    [[nodiscard]] InputPollingInterest PollingInterest() const;
 
 private:
     class Impl;
