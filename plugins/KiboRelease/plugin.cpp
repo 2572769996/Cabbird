@@ -696,7 +696,12 @@ bool LiveRulesAllow(Context& c, NativeRuntime& runtime, cabbird::plugins::native
         }
         Require(!current.boxName.empty(), "Pet box name is unavailable");
     }
-    return cabbird::plugins::kibo_release::JudgeAll(c.releaseConfig, c.releaseTables, {current})[0].tier !=
+    // One pet alone is the last of its species to the rules, and every pet
+    // would be refused.  That rule is for the whole warehouse: ReleaseDoStep
+    // has seen to it already.
+    auto rules = c.releaseConfig;
+    rules.keepOnePerSpecies = false;
+    return cabbird::plugins::kibo_release::JudgeAll(rules, c.releaseTables, {current})[0].tier !=
         cabbird::plugins::kibo_release::Tier::HardProtect;
 }
 
@@ -704,6 +709,28 @@ CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV2* api) noexcep
     auto& c = *static_cast<Context*>(user);
     try {
         NativeRuntime runtime(*api, &c.runtimeMetadata);
+        if (c.releaseConfig.keepOnePerSpecies) {
+            // By the warehouse as it is now, which may not be the one that
+            // was scanned.
+            std::vector<std::pair<std::uint64_t, int>> warehouse;
+            for (auto* pet : runtime.Items(inventory::OwnPets(runtime, inventory::Store(runtime)))) {
+                if (pet) warehouse.emplace_back(runtime.Read<std::uint64_t>(pet, "guid", "System.UInt64"),
+                                                runtime.Read<std::int32_t>(pet, "configId", "System.Int32"));
+            }
+            auto allowed = ::cabbird::plugins::kibo_release::LeaveOnePerSpecies(
+                c.releasePets, warehouse, c.releasePending);
+            if (allowed.size() != c.releasePending.size()) {
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView("KiboRelease: " +
+                    std::to_string(c.releasePending.size() - allowed.size()) +
+                    " pets stay, for one of every species is kept"));
+            }
+            c.releasePending = std::move(allowed);
+            if (c.releasePending.empty()) {
+                SayRelease(c, "ready", c.text.Text("release.status.kept_one",
+                    "nothing was given away: one pet of every species is kept"));
+                return Success();
+            }
+        }
         c.nativeRelease.Begin(runtime, c.releaseOwner, c.releasePending, GetTickCount64(),
             [&c](auto& r, auto* pet) { return LiveRulesAllow(c, r, pet); });
         const auto count = std::to_string(c.releasePending.size());

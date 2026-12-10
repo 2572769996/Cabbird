@@ -197,4 +197,13 @@ extern const std::size_t kStarterCount;
 std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                               const std::vector<Pet>& pets);
 
+// The pets of `chosen` that may be given away when one pet of every species
+// is to stay: the best one of a species that would be gone from the
+// warehouse is taken out.  `warehouse` is every pet there is right now, as
+// (the pet, the species), and `pets` is the scan the best one is told by.
+std::vector<std::uint64_t> LeaveOnePerSpecies(
+    const std::vector<Pet>& pets,
+    const std::vector<std::pair<std::uint64_t, int>>& warehouse,
+    const std::vector<std::uint64_t>& chosen);
+
 }  // namespace cabbird::plugins::kibo_release
