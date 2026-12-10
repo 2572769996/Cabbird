@@ -222,6 +222,7 @@ public:
     // Must be called only from the validated game-thread anchor.
     void GameUpdate(double delta_seconds);
     void Draw(void* imgui_context, bool persistent_overlays_only = false);
+    [[nodiscard]] bool HasHiddenRenderWork() const noexcept;
     void SetImGuiContext(void* imgui_context) noexcept;
     void SetUiService(const CabbirdUiServiceV1* service);
     // Must be set before LoadAll; locale and plugin catalogs are frozen per generation.
@@ -231,6 +232,7 @@ public:
     // deliberately independent from the frame-local UI capture arbitration.
     void PublishInputFrame(
         const cabbird::InputFrameState& frame, cabbird::InputUiCaptureState capture = {});
+    [[nodiscard]] cabbird::InputPollingInterest InputPollingInterest() const noexcept;
     void PublishUiCapture(cabbird::InputUiCaptureState capture);
     void ResetInput(cabbird::InputResetReason reason) noexcept;
     void OnUiDeviceLost() noexcept;

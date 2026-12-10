@@ -154,6 +154,7 @@ struct EmbeddedInputMailbox {
     float last_published_mouse_y{};
     std::int64_t pending_wheel_delta{};
     bool mouse_position_published{};
+    std::atomic_bool last_foreground_focused{false};
     bool reset_pending{};
     cabbird::InputResetReason reset_reason{cabbird::InputResetReason::None};
 };
