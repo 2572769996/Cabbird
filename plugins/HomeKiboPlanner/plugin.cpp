@@ -83,7 +83,7 @@ struct Context {
     std::atomic<std::shared_ptr<const Snapshot>> snapshot;
     std::mutex raw_mutex;
     std::string raw;
-    std::string directory;
+    std::filesystem::path directory;
     std::atomic<std::shared_ptr<const std::string>> failure;
     struct Diagnostic {
         const char* name;
@@ -1597,7 +1597,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                 size <= sizeof(buffer)) {
                 // The host reports the required size including the trailing NUL.
                 const auto length = buffer[size - 1] == '\0' ? size - 1 : size;
-                c->directory.assign(buffer, length);
+                // The host hands out UTF-8. A narrow string would be read in the system code page, which
+                // throws for most Chinese paths on code page 950 and fails the start.
+                c->directory = std::u8string(reinterpret_cast<const char8_t*>(buffer), length);
             }
         }
         c->next_auto_scan = std::chrono::steady_clock::now() + std::chrono::seconds(5);
