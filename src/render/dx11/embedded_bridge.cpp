@@ -1,6 +1,7 @@
 #include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/unitymem_compat.hpp"
 #include "embedded_host_internal.hpp"
+#include "embedded_proxy_swap_chain.hpp"
 #include "embedded_present_scope.hpp"
 
 #include "cabbird/host_ui_service.hpp"
@@ -77,13 +78,21 @@ void WaitForProcessGameWindow(const std::stop_token& stop_token) noexcept {
 }  // namespace
 
 std::atomic<EmbeddedState*> g_state{};
-PresentFn g_present{};
-Present1Fn g_present1{};
-ResizeBuffersFn g_resize_buffers{};
-ResizeBuffers1Fn g_resize_buffers1{};
+std::atomic<void* const*> g_bridge_vtable{};
 std::unique_ptr<cabbird::HookManager> g_hooks;
 std::atomic_bool g_performance_diagnostics_enabled{};
 namespace {
+struct HookOriginals final {
+    PresentFn present{};
+    Present1Fn present1{};
+    ResizeBuffersFn resize_buffers{};
+    ResizeBuffers1Fn resize_buffers1{};
+};
+HookOriginals g_dxgi;
+// The game-facing chain OptiScaler supplies during frame generation.
+HookOriginals g_proxy;
+std::atomic<std::uint64_t> g_proxy_presents{};
+std::atomic<std::uint64_t> g_game_ticks{};
 cabbird::ThreadLocalScalar<bool> g_present_active;
 cabbird::ThreadLocalScalar<bool> g_resize_active;
 }
@@ -327,9 +336,11 @@ std::uint64_t CaptureGeneration(const EmbeddedState* state) noexcept {
     }
 }
 
+template <HookOriginals& Originals>
 HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swap_chain, UINT interval, UINT flags) {
     const EmbeddedPresentScope present_scope(g_present_active);
-    if (!present_scope.Outermost()) return g_present(swap_chain, interval, flags);
+    if (!present_scope.Outermost()) return Originals.present(swap_chain, interval, flags);
+    if constexpr (&Originals == &g_proxy) g_proxy_presents.fetch_add(1, std::memory_order_relaxed);
     const bool requested = g_performance_diagnostics_enabled.load(std::memory_order_relaxed);
     const auto lease_started = requested ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
@@ -344,7 +355,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swap_chain, UINT interval,
     if (callback) RenderEmbedded(swap_chain, flags);
     const auto original_started = sampled ? std::chrono::steady_clock::now()
                                           : std::chrono::steady_clock::time_point{};
-    const HRESULT result = g_present(swap_chain, interval, flags);
+    const HRESULT result = Originals.present(swap_chain, interval, flags);
     const auto tail_started = sampled ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
     if (callback) HandlePresentResult(swap_chain, result);
@@ -362,11 +373,13 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swap_chain, UINT interval,
     return result;
 }
 
+template <HookOriginals& Originals>
 HRESULT STDMETHODCALLTYPE HookPresent1(
     IDXGISwapChain1* swap_chain, UINT interval, UINT flags,
     const DXGI_PRESENT_PARAMETERS* parameters) {
     const EmbeddedPresentScope present_scope(g_present_active);
-    if (!present_scope.Outermost()) return g_present1(swap_chain, interval, flags, parameters);
+    if (!present_scope.Outermost()) return Originals.present1(swap_chain, interval, flags, parameters);
+    if constexpr (&Originals == &g_proxy) g_proxy_presents.fetch_add(1, std::memory_order_relaxed);
     const bool requested = g_performance_diagnostics_enabled.load(std::memory_order_relaxed);
     const auto lease_started = requested ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
@@ -381,7 +394,7 @@ HRESULT STDMETHODCALLTYPE HookPresent1(
     if (callback) RenderEmbedded(swap_chain, flags);
     const auto original_started = sampled ? std::chrono::steady_clock::now()
                                           : std::chrono::steady_clock::time_point{};
-    const HRESULT result = g_present1(swap_chain, interval, flags, parameters);
+    const HRESULT result = Originals.present1(swap_chain, interval, flags, parameters);
     const auto tail_started = sampled ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
     if (callback) HandlePresentResult(swap_chain, result);
@@ -399,6 +412,7 @@ HRESULT STDMETHODCALLTYPE HookPresent1(
     return result;
 }
 
+template <HookOriginals& Originals>
 HRESULT STDMETHODCALLTYPE HookResizeBuffers(
     IDXGISwapChain* swap_chain, UINT count, UINT width, UINT height,
     DXGI_FORMAT format, UINT flags) {
@@ -412,7 +426,7 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers(
     const bool affected = static_cast<bool>(callback);
     const EmbeddedPresentScope resize_scope(g_resize_active);
     if (callback && resize_scope.Outermost()) PrepareEmbeddedResize(swap_chain);
-    const HRESULT result = g_resize_buffers(swap_chain, count, width, height, format, flags);
+    const HRESULT result = Originals.resize_buffers(swap_chain, count, width, height, format, flags);
     if (callback && resize_scope.Outermost()) CompleteEmbeddedResize(swap_chain);
     const bool success = SUCCEEDED(result);
     if (affected && state != nullptr && state->diagnostics.resize) {
@@ -429,6 +443,7 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers(
     return result;
 }
 
+template <HookOriginals& Originals>
 HRESULT STDMETHODCALLTYPE HookResizeBuffers1(
     IDXGISwapChain3* swap_chain, UINT count, UINT width, UINT height,
     DXGI_FORMAT format, UINT flags, const UINT* creation_node_mask,
@@ -443,7 +458,7 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers1(
     const bool affected = static_cast<bool>(callback);
     const EmbeddedPresentScope resize_scope(g_resize_active);
     if (callback && resize_scope.Outermost()) PrepareEmbeddedResize(swap_chain);
-    const HRESULT result = g_resize_buffers1(
+    const HRESULT result = Originals.resize_buffers1(
         swap_chain, count, width, height, format, flags,
         creation_node_mask, present_queue);
     if (callback && resize_scope.Outermost()) CompleteEmbeddedResize(swap_chain);
@@ -462,30 +477,95 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers1(
     return result;
 }
 
-bool InstallHooks() {
-    if (g_hooks != nullptr) return false;
+// The four DXGI targets every Direct3D version shares.
+bool InstallDxgiHooks() {
     const HookTargets targets = DiscoverD3D11HookTargets();
     if (!targets) return false;
-    g_hooks = std::make_unique<cabbird::HookManager>(cabbird::CreateMinHookBackend());
-    // The four DXGI targets are the whole set.  They are the surface every Direct3D version
-    // shares, so they are required; there is no fifth hook to install.
     return g_hooks->Create(
             std::string(kRendererHookOwner), kRendererHookGeneration, "present",
-            targets.present, reinterpret_cast<void*>(HookPresent),
-            reinterpret_cast<void**>(&g_present)) &&
+            targets.present, reinterpret_cast<void*>(&HookPresent<g_dxgi>),
+            reinterpret_cast<void**>(&g_dxgi.present)) &&
         g_hooks->Create(
             std::string(kRendererHookOwner), kRendererHookGeneration, "resize-buffers",
-            targets.resize_buffers, reinterpret_cast<void*>(HookResizeBuffers),
-            reinterpret_cast<void**>(&g_resize_buffers)) &&
+            targets.resize_buffers, reinterpret_cast<void*>(&HookResizeBuffers<g_dxgi>),
+            reinterpret_cast<void**>(&g_dxgi.resize_buffers)) &&
         g_hooks->Create(
             std::string(kRendererHookOwner), kRendererHookGeneration, "resize-buffers1",
-            targets.resize_buffers1, reinterpret_cast<void*>(HookResizeBuffers1),
-            reinterpret_cast<void**>(&g_resize_buffers1)) &&
+            targets.resize_buffers1, reinterpret_cast<void*>(&HookResizeBuffers1<g_dxgi>),
+            reinterpret_cast<void**>(&g_dxgi.resize_buffers1)) &&
         g_hooks->Create(
             std::string(kRendererHookOwner), kRendererHookGeneration, "present1",
-            targets.present1, reinterpret_cast<void*>(HookPresent1),
-            reinterpret_cast<void**>(&g_present1)) &&
+            targets.present1, reinterpret_cast<void*>(&HookPresent1<g_dxgi>),
+            reinterpret_cast<void**>(&g_dxgi.present1)) &&
         g_hooks->EnableOwner(kRendererHookOwner, kRendererHookGeneration);
+}
+
+// With OptiScaler's frame generation bridge the DXGI targets only present a D3D12 chain,
+// which the overlay rejects. The chain the game itself presents is still D3D11.
+bool InstallBridgeHooks(void* const* const bridge) {
+    g_bridge_vtable.store(bridge, std::memory_order_release);
+    const bool hooked = g_hooks->Create(
+            std::string(kRendererHookOwner), kRendererHookGeneration, "proxy-present",
+            bridge[8], reinterpret_cast<void*>(&HookPresent<g_proxy>),
+            reinterpret_cast<void**>(&g_proxy.present)) &&
+        g_hooks->Create(
+            std::string(kRendererHookOwner), kRendererHookGeneration, "proxy-resize-buffers",
+            bridge[13], reinterpret_cast<void*>(&HookResizeBuffers<g_proxy>),
+            reinterpret_cast<void**>(&g_proxy.resize_buffers)) &&
+        g_hooks->Create(
+            std::string(kRendererHookOwner), kRendererHookGeneration, "proxy-resize-buffers1",
+            bridge[39], reinterpret_cast<void*>(&HookResizeBuffers1<g_proxy>),
+            reinterpret_cast<void**>(&g_proxy.resize_buffers1)) &&
+        g_hooks->Create(
+            std::string(kRendererHookOwner), kRendererHookGeneration, "proxy-present1",
+            bridge[22], reinterpret_cast<void*>(&HookPresent1<g_proxy>),
+            reinterpret_cast<void**>(&g_proxy.present1)) &&
+        g_hooks->EnableOwner(kRendererHookOwner, kRendererHookGeneration);
+    if (!hooked) g_bridge_vtable.store(nullptr, std::memory_order_release);
+    return hooked;
+}
+
+// Decides when the DXGI probe may run next to OptiScaler.
+//
+// OptiScaler's detours of CreateDXGIFactory* edit a process-wide std::map without a lock.
+// The game window is already visible while the game still creates its devices, so probing
+// right away makes two threads edit that map and the game dies of heap corruption. While
+// the bridge presents, its hooks are all the overlay needs and the probe never runs.
+class DxgiProbeGate final {
+public:
+    // Frames the game has to run without one bridge present. It counts frames and not
+    // seconds so that a loading stall, when neither advances, does not open the gate.
+    static constexpr std::uint64_t kFrames = 300;
+    // Without a running game frame clock there is nothing to count.
+    static constexpr std::chrono::seconds kNoClock{60};
+
+    [[nodiscard]] bool Open() noexcept {
+        const auto presents = g_proxy_presents.load(std::memory_order_relaxed);
+        const auto ticks = g_game_ticks.load(std::memory_order_relaxed);
+        if (presents != presents_) {
+            presents_ = presents;
+            ticks_ = ticks;
+        }
+        if (ticks == 0 && presents == 0) return std::chrono::steady_clock::now() >= no_clock_;
+        return ticks - ticks_ >= kFrames;
+    }
+
+private:
+    std::uint64_t presents_{};
+    std::uint64_t ticks_{g_game_ticks.load(std::memory_order_relaxed)};
+    std::chrono::steady_clock::time_point no_clock_{std::chrono::steady_clock::now() + kNoClock};
+};
+
+bool InstallHooks(bool& proxy_hooked, bool& dxgi_deferred) {
+    if (g_hooks != nullptr) return false;
+    g_hooks = std::make_unique<cabbird::HookManager>(cabbird::CreateMinHookBackend());
+    void* const* const bridge = FindOptiScalerBridgeVtable();
+    if (bridge == nullptr) {
+        return InstallDxgiHooks();
+    }
+    proxy_hooked = InstallBridgeHooks(bridge);
+    dxgi_deferred = true;
+    return true;
 }
 
 [[nodiscard]] bool RemoveHooks() noexcept {
@@ -516,10 +596,9 @@ bool InstallHooks() {
             g_hooks.reset();
         }
     }
-    g_present = nullptr;
-    g_present1 = nullptr;
-    g_resize_buffers = nullptr;
-    g_resize_buffers1 = nullptr;
+    g_dxgi = {};
+    g_proxy = {};
+    g_bridge_vtable.store(nullptr, std::memory_order_release);
     return true;
 }
 
@@ -765,6 +844,7 @@ void RunEmbeddedPlatform(
             tick_plugins, plugin_mutex, tick_enabled, game_pump,
             performance](double delta_seconds) {
             if (!tick_enabled->load(std::memory_order_acquire)) return;
+            g_game_ticks.fetch_add(1, std::memory_order_relaxed);
             const bool sampled = performance->SampleGameTick();
             const auto total_started = sampled ? std::chrono::steady_clock::now()
                                                : std::chrono::steady_clock::time_point{};
@@ -824,7 +904,9 @@ void RunEmbeddedPlatform(
         return;
     }
     hooks_owned = true;
-    const bool installed = InstallHooks();
+    bool proxy_hooked{};
+    bool dxgi_deferred{};
+    const bool installed = InstallHooks(proxy_hooked, dxgi_deferred);
     if (g_hooks == nullptr) hooks_owned = false;
     std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
         // Named for what it actually installs.  This read `d3d12_hooks=` since the D3D12 days and
@@ -832,13 +914,23 @@ void RunEmbeddedPlatform(
         // saw "d3d12_hooks=1" and had to go read InstallHooks() to discover that was misleading:
         // what gets installed is IDXGISwapChain::Present / Present1 from
         // DiscoverD3D11HookTargets(), and no D3D12 interface appears anywhere in this file.
-        << "pid=" << GetCurrentProcessId() << " dxgi_present_hooks=" << (installed ? 1 : 0)
-        << " discovery_driver=warp plugins_decoupled=1\n";
+        << "pid=" << GetCurrentProcessId() << " dxgi_present_hooks="
+        << (dxgi_deferred ? "deferred" : installed ? "1" : "0")
+        << " discovery_driver=warp plugins_decoupled=1 optiscaler_bridge="
+        << (proxy_hooked ? 1 : 0) << "\n";
     if (!installed) {
         return;
     }
 
+    DxgiProbeGate probe_gate;
     while (!stop_token.stop_requested()) {
+        if (dxgi_deferred && probe_gate.Open()) {
+            dxgi_deferred = false;
+            const bool hooked = InstallDxgiHooks();
+            std::ofstream(root / CABBIRD_TEXT(L"cabbird-platform.log"), std::ios::app)
+                << "pid=" << GetCurrentProcessId() << " dxgi_present_hooks="
+                << (hooked ? 1 : 0) << " (the OptiScaler bridge is not presenting)\n";
+        }
         const bool sampled = state.performance.Enabled();
         const auto maintenance_started = sampled ? std::chrono::steady_clock::now()
                                                  : std::chrono::steady_clock::time_point{};
