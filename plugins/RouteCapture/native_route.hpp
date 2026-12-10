@@ -38,6 +38,7 @@ class Engine final {
     static constexpr double kLoadedReach = 45;
     static constexpr std::size_t kRowLimit = 80;
     // How old a finished scan may be for the route precheck to trust it instead of teleporting.
+    static constexpr int kFreshSettle = 20;  // seconds a new map's first stop waits for kibo to load
     static constexpr auto kRowsFresh = std::chrono::seconds(5);
     struct Row : Creature { int dex{-1}; double distance{}; bool rare{}; };
     struct Point { Vec3 position{}; std::string name; int pet{}, id{}; bool live{}; };
@@ -54,6 +55,7 @@ class Engine final {
         Clock::time_point settle_until{}, next_submit{}, finish_at{}, landed{}, retry_at{};
         bool release_done{}, craft_done{}, activity{}, reached{};
         int tries{}, kills{};                  // teleports to the current stop; kills this round
+        int settle{};                          // seconds the current stop is given to load
         std::map<std::string, int> killed;     // kills this round by kibo name
     };
 public:
@@ -111,15 +113,21 @@ public:
     }
     bool Reset(Runtime& r, const Settings& settings) {
         if (!Stop(r, settings)) return false;
-        Resume(); history_ = Json::array(); logs_ = Json::array(); teleport_log_ = Json::array();
+        Resume(); history_ = Json::array(); logs_ = Json::array(); mine_logs_ = Json::array(); teleport_log_ = Json::array();
         attempts_total_ = caught_total_ = failed_total_ = kill_total_ = teleport_total_ = 0; last_error_.clear(); kill_names_.clear();
-        dex_.clear(); empty_stops_.clear(); rows_.clear(); rows_started_ = {}; return true;
+        dex_.clear(); empty_stops_.clear(); rows_.clear(); rows_started_ = {}; fresh_ = false; fresh_until_ = {}; return true;
     }
     [[nodiscard]] bool RewardMuting(Clock::time_point now) const noexcept { return upkeep_.Muting(now); }
     // Log lines added since the last call, for the host log.
+    // Mining has a log of its own.
+    void AddMineNote(std::string text){NoteTo(mine_logs_,std::move(text));}
     std::vector<std::string> TakeNotes() { return std::exchange(notes_, {}); }
+    // For the error log: what it means and the message of the code, if any.
+    std::vector<std::pair<std::string, std::string>> TakeProblems() { return std::exchange(problems_, {}); }
     void Refresh(Runtime& r) { ResetScan(r); rows_.clear(); rows_started_ = {}; next_scan_ = {}; next_cards_ = {}; dex_.clear(); }
-    void Enabled() noexcept { check_storage_ = true; run_caught_ = 0; upkeep_.Restart(); }
+    void Enabled() noexcept { check_storage_ = true; run_caught_ = 0; fresh_ = false; fresh_until_ = {}; upkeep_.Restart(); }
+    // On another map now: the first stop there has to be reached, and an empty look at it does not count.
+    void MapChanged(int seconds) noexcept { fresh_ = true; fresh_limit_ = seconds; fresh_until_ = {}; }
     void TaskFinished(std::chrono::duration<double> elapsed) {
         const auto duration = std::chrono::duration_cast<Clock::duration>(elapsed);
         if (round_started_ != Clock::time_point{}) round_started_ += duration;
@@ -293,7 +301,7 @@ public:
         Json target=nullptr;if(target_)target=RowJson(*target_);else if(point_target_)target={{"name",point_target_->name},{"kind","point"}};
         return {{"ready",true},{"target",std::move(target)},{"near",std::move(nearby)},{"pointList",std::move(points)},
             {"balls",std::move(balls)},{"ball",ball},{"ballCount",CardCount(r,ball)},
-            {"history",history_},{"log",logs_},{"tpLog",teleport_log_},{"specialRecords",special_records_},
+            {"history",history_},{"log",logs_},{"mineLog",mine_logs_},{"tpLog",teleport_log_},{"specialRecords",special_records_},
             {"killCount",kill_total_},{"killNames",kill_names_},{"tpCount",teleport_total_},{"stats",{{"attempt",attempts_total_},{"ok",caught_total_},{"fail",failed_total_},{"last",last_error_}}}};
     }
     std::string LivePoints() const {
@@ -314,9 +322,10 @@ private:
     std::string F(std::string_view key,std::string_view english,std::initializer_list<std::string> arguments)const{
         std::vector<std::string_view> values;for(const auto& arg:arguments)values.push_back(arg);return text_->Format(key,english,values);
     }
-    void Note(std::string text){
+    void Note(std::string text){NoteTo(logs_,std::move(text));}
+    void NoteTo(Json& log,std::string text){
         text=TimeText()+" "+text;notes_.push_back(text);
-        logs_.insert(logs_.begin(),std::move(text));if(logs_.size()>120)logs_.erase(logs_.end()-1);
+        log.insert(log.begin(),std::move(text));if(log.size()>120)log.erase(log.end()-1);
     }
     static double Squared(Vec3 a,Vec3 b){const double x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;return x*x+y*y+z*z;}
     bool AtStop(Vec3 stop)const{const double x=origin_.x-stop.x,z=origin_.z-stop.z;return x*x+z*z<=kArrive*kArrive&&std::abs(origin_.y-stop.y)<=kArriveHeight;}
@@ -349,6 +358,7 @@ private:
                 (went?F("log.spot_progress_last","Teleported to stop {0}/{1}, the last one; {2} listed kibo killed this round",{done,total,kills}):
                       F("log.spot_progress_last_skip","Skipped stop {0}/{1}, the last one; {2} listed kibo killed this round",{done,total,kills})));
         }
+        if(round.reached)fresh_=false;
         ++round.index;round.phase=Round::Travel;round.tries=0;round.retry_at={};round.reached=false;return "busy";
     }
     void CountKill(const std::string& name){
@@ -404,15 +414,19 @@ private:
     void Upkeep(Runtime& r,const Settings& s,Clock::time_point now){
         if(!s.releaseCaught&&!(s.autoCraft&&QuickCraft(s)))return;
         const auto note=[&](std::string line){Note(std::move(line));};
+        const auto problem=[&](std::string line){problems_.emplace_back(line,std::string{});Note(std::move(line));};
         try{
-            if(s.releaseCaught)upkeep_.Release(r,now,run_caught_,[&](int pet){return Rare(r,pet);},note);
+            if(s.releaseCaught)upkeep_.Release(r,now,run_caught_,[&](int pet){return Rare(r,pet);},note,problem);
             if(s.autoCraft&&QuickCraft(s)){
                 const auto card=s.craftItem?s.craftItem:PickBall(r,s,nullptr,true);
-                upkeep_.Craft(r,card,CardCount(r,card),s.craftThreshold,now,note);
+                upkeep_.Craft(r,card,CardCount(r,card),s.craftThreshold,now,note,problem);
             }
             upkeep_error_.clear();
         }catch(const std::exception& error){
-            if(upkeep_error_!=error.what())Note(F("log.upkeep_failed","Release or card crafting failed: {0}",{error.what()}));
+            if(upkeep_error_!=error.what()){
+                Note(F("log.upkeep_failed","Release or card crafting failed: {0}",{error.what()}));
+                problems_.emplace_back(T("problem.upkeep","Releasing or crafting cards failed"),error.what());
+            }
             upkeep_error_=error.what();
         }
     }
@@ -673,6 +687,8 @@ private:
         }
         const auto stop=round.stops[round.index];const auto key=PointKey(stop);const auto number=std::to_string(round.index+1);
         const double radius=mode_==6?s.spotKillRadius:s.spotRadius;
+        if(fresh_&&fresh_until_==Clock::time_point{})fresh_until_=now+std::chrono::seconds(fresh_limit_);
+        const bool fresh=fresh_&&now<fresh_until_;
         if(round.phase==Round::Travel){
             if(empty_stops_[key]>=3&&mode_!=6){
                 if(empty_stops_[key]==3){empty_stops_[key]=4;Note(F("log.spot_dead","Stop {0} had no target for 3 rounds; skipping it from now on",{number}));}
@@ -681,7 +697,8 @@ private:
             if(!AtStop(stop)){
                 const auto total=std::to_string(round.stops.size());
                 const double dx=origin_.x-stop.x,dz=origin_.z-stop.z;const auto away=std::to_string(std::lround(std::sqrt(dx*dx+dz*dz)));
-                if(round.tries>=std::clamp(s.tpRetries,1,100)){
+                if(!fresh&&round.tries>=std::clamp(s.tpRetries,1,100)){
+                    fresh_=false;
                     Note(F("log.spot_unreached","Stop {0}/{1} was not reached after {2} teleports ({3} m away); skipped",
                         {number,total,std::to_string(round.tries),away}));
                     return NextStop(round);
@@ -694,7 +711,7 @@ private:
                     Note(F("log.spot_retry","Stop {0}/{1} is {2} m away; teleporting again ({3})",{number,total,away,std::to_string(round.tries)}));
                 }else{
                     const double reach=std::sqrt(Squared(origin_,stop))+radius;
-                    if(reach<=kLoadedReach&&RowsCover(reach,now)&&std::none_of(rows_.begin(),rows_.end(),[&](const Row& row){
+                    if(!fresh&&reach<=kLoadedReach&&RowsCover(reach,now)&&std::none_of(rows_.begin(),rows_.end(),[&](const Row& row){
                             return Squared(row.position,stop)<=radius*radius&&SpotTarget(row,s);})){
                         Note(F("log.spot_precheck","Stop {0} has no live target; not teleporting",{number}));
                         return NextStop(round);
@@ -708,7 +725,8 @@ private:
             // Kibo load after landing: only a scan begun after the landing time may kill or capture them.
             const auto land=std::chrono::duration<float>(std::clamp(s.spotLandSeconds,0.f,15.f));
             round.phase=Round::Settle;round.landed=now+std::chrono::duration_cast<Clock::duration>(land);
-            round.settle_until=std::max(now+std::chrono::seconds(s.spotSettleSeconds),round.landed+std::chrono::seconds(1));
+            round.settle=fresh?std::max(s.spotSettleSeconds,kFreshSettle):s.spotSettleSeconds;
+            round.settle_until=std::max(now+std::chrono::seconds(round.settle),round.landed+std::chrono::seconds(1));
             round.activity=false;next_scan_={};
         }
         if(scan_)return "busy|"+T("lua.message_084","Scanning nearby kibo");
@@ -746,8 +764,8 @@ private:
             }
         }
         if(now<round.settle_until||!landed)return "busy|"+F("lua.message_092","Loading stop {0} ({1}s)",{number,std::to_string(std::max<std::int64_t>(0,std::chrono::duration_cast<std::chrono::seconds>(round.settle_until-now).count()))});
-        if(!round.activity)Note(F("log.spot_empty","Stop {0} had no listed kibo after {1} s; skipped",{number,std::to_string(s.spotSettleSeconds)}));
-        empty_stops_[key]=round.activity?0:empty_stops_[key]+1;
+        if(!round.activity)Note(F("log.spot_empty","Stop {0} had no listed kibo after {1} s; skipped",{number,std::to_string(round.settle)}));
+        if(round.activity)empty_stops_[key]=0;else if(!fresh_)++empty_stops_[key];
         return NextStop(round);
     }
     std::string RoundDone(const Settings& s,Clock::time_point now,int forced){
@@ -792,9 +810,11 @@ private:
     std::map<std::uint32_t,int> cards_;std::set<std::uint32_t> allowed_;std::string card_signature_;std::uint32_t card_override_{},allowed_bits_{};
     inline static constexpr std::array<std::uint32_t,10> card_ids_{1000001,1000002,1000003,1000004,1000005,1000006,1000007,1000008,1000009,1000091};
     Clock::time_point next_scan_{},next_cards_{},next_capture_{},next_teleport_{},after_arrival_{},round_started_{};
-    bool wait_pending_{},wait_reached_{},check_storage_{};
+    bool wait_pending_{},wait_reached_{},check_storage_{},fresh_{};int fresh_limit_{};Clock::time_point fresh_until_{};
     Json history_{Json::array()};
     Json logs_{Json::array()};
+    std::vector<std::pair<std::string, std::string>> problems_;
+    Json mine_logs_{Json::array()};
     Json teleport_log_{Json::array()};
     Json special_records_{Json::array()};
     std::uint64_t attempts_total_{},caught_total_{},failed_total_{},kill_total_{},teleport_total_{};

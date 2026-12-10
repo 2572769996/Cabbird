@@ -1,6 +1,8 @@
 #pragma once
 #include "azur/kibo_points.hpp"
 #include <nlohmann/json.hpp>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -13,6 +15,23 @@ struct Spot {
     bool operator==(const Spot&) const = default;
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Spot, scene, x, y, z)
+
+// Deposits a pickaxe breaks, by the world item of their spawner. The last bit is every other deposit.
+struct Ore { const char* key; const char* english; std::array<std::int32_t, 4> items; };
+inline constexpr std::array<Ore, 10> kOres{{
+    {"ore.windcopper", "Windcopper", {650290, 650291, 650292}},
+    {"ore.flashtin", "Flashtin", {650340, 650341}},
+    {"ore.dust", "Dust stone", {650560}},
+    {"ore.bluefire", "Bluefire yellow ore", {650998, 650999}},
+    {"ore.skyiron", "Skyiron", {650281, 650282}},
+    {"ore.nitre", "Flashnitre", {651000, 651001}},
+    {"ore.mirroriron", "Mirror iron", {650280, 651002}},
+    {"ore.hardrock", "Hard rock / white quartz", {651003, 650996, 650997}},
+    {"ore.flamestone", "Flamelight stone", {650930, 650931, 650932}},
+    {"ore.starglow", "Starglow ore", {650310, 650311, 650320, 650321}},
+}};
+inline constexpr std::size_t kOtherOre = kOres.size();
+inline constexpr std::uint32_t kAllOres = (1u << (kOtherOre + 1)) - 1;
 
 struct Settings {
     int mode{0};
@@ -69,6 +88,16 @@ struct Settings {
     int releaseCaught{0};       // release this run's ordinary captures with the game's own request
     int craftQuick{1};          // card crafting uses the game's quick production
     std::uint32_t craftItem{0}; // card to craft, 0 = the card in use
+    int dualMap{0};             // stops: rounds alternate between the two large maps
+    int mineMap{0};             // mining while waiting: 0 = the current map, else the map to go to
+    std::uint32_t mineOres{kAllOres};  // bit i = kOres[i]
+    int minePause{2};           // after a deposit breaks, stay this long (s): the drops fly to the player
+    int mapTrip{25};            // seconds set aside for one change of map when planning the mining time
+    // Going to the mining map and back has its own three; the map* ones are for the two-map rotation.
+    int mineSettle{3}, mineTimeout{90}, mineArrive{1};
+    int mapSettle{3};           // the new map must be ready this long before anything is done on it
+    int mapArrive{1};           // after a change of map the first stop is not given up before mapTimeout
+    int mapTimeout{90};         // a change of map not finished after this many seconds stops capturing
     std::vector<std::string> targets;      // capture list
     std::vector<std::string> killTargets;  // kill list (specials are never killed)
     std::vector<Spot> spots;
@@ -176,6 +205,17 @@ void VisitSettings(Self& settings, Visitor&& field) {
     field("releaseCaught", settings.releaseCaught);
     field("craftQuick", settings.craftQuick);
     field("craftItem", settings.craftItem);
+    field("dualMap", settings.dualMap);
+    field("mineMap", settings.mineMap);
+    field("mineOres", settings.mineOres);
+    field("minePause", settings.minePause);
+    field("mapTrip", settings.mapTrip);
+    field("mineSettle", settings.mineSettle);
+    field("mineTimeout", settings.mineTimeout);
+    field("mineArrive", settings.mineArrive);
+    field("mapSettle", settings.mapSettle);
+    field("mapTimeout", settings.mapTimeout);
+    field("mapArrive", settings.mapArrive);
 }
 
 void to_json(Json& document, const Settings& settings) {

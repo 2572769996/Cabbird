@@ -47,13 +47,13 @@ public:
     [[nodiscard]] std::uint64_t Released() const noexcept { return released_; }
     void Stop(Runtime& r) noexcept { inbox_.Reset(r); flight_.clear(); pending_ = false; }
 
-    // `caught`: captures confirmed in this run.
-    void Release(Runtime& r, Clock::time_point now, std::uint64_t caught, const std::function<bool(int)>& rare, const Note& note) {
+    // `caught`: captures confirmed in this run. `problem`: a note that goes to the error log too.
+    void Release(Runtime& r, Clock::time_point now, std::uint64_t caught, const std::function<bool(int)>& rare, const Note& note, const Note& problem) {
         if (caught != caught_) { caught_ = caught; caught_at_ = now; }
         if (inbox_.Active()) {
-            if (const auto reply = inbox_.Poll(r)) Settle(r, reply->code, now, note);
+            if (const auto reply = inbox_.Poll(r)) Settle(r, reply->code, now, note, problem);
             else if (now >= sent_ + kReplyTimeout) {
-                note(T("release.timeout", "The release request got no reply; retrying later"));
+                problem(T("release.timeout", "The release request got no reply; retrying later"));
                 inbox_.Reset(r); flight_.clear();
             }
             return;
@@ -116,7 +116,7 @@ public:
     }
 
     // Quick production of `card` up to `goal` in the bag (`have` now).
-    void Craft(Runtime& r, std::uint32_t card, int have, int goal, Clock::time_point now, const Note& note) {
+    void Craft(Runtime& r, std::uint32_t card, int have, int goal, Clock::time_point now, const Note& note, const Note& problem) {
         if (now < next_craft_ || !card || card > INT32_MAX || goal <= 0) return;
         next_craft_ = now + kCraftGap;
         if (have >= goal) { warned_ = false; return; }
@@ -136,7 +136,7 @@ public:
                     break;
                 }
         }
-        const auto warn = [&](std::string text) { if (!warned_) note(std::move(text)); warned_ = true; };
+        const auto warn = [&](std::string text) { if (!warned_) problem(std::move(text)); warned_ = true; };
         if (product_->id <= 0) return warn(T("craft.unavailable", "This card cannot be quick-produced; card crafting skipped"));
         if (product_->locked) return warn(T("craft.locked", "The recipe of this card is locked; card crafting skipped"));
         const auto idle = v.CallMethod(manager, "onIsHadIdleQueueWithFastProduct");
@@ -207,7 +207,7 @@ private:
         if (best >= kRankS) return T("release.reason.rank", "S aptitude or better");
         return std::nullopt;
     }
-    void Settle(Runtime& r, std::int32_t code, Clock::time_point now, const Note& note) {
+    void Settle(Runtime& r, std::int32_t code, Clock::time_point now, const Note& note, const Note& problem) {
         mute_until_ = now + kMuteAfter;
         if (code == 0) {
             std::string names;
@@ -220,7 +220,7 @@ private:
             for (const auto guid : flight_) --tries_[guid];
             note(F("release.smaller", "The server takes fewer kibo per request; now {0} per group", {std::to_string(group_)}));
         } else {
-            note(F("release.refused", "Release refused (code {0}); {1} kibo will be retried later",
+            problem(F("release.refused", "Release refused (code {0}); {1} kibo will be retried later",
                    {std::to_string(code), std::to_string(flight_.size())}));
         }
         inbox_.Reset(r);
