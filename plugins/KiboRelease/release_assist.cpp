@@ -138,6 +138,13 @@ bool IsStarter(const Pet& pet) {
     return false;
 }
 
+// Which one of a species is the one to keep.
+bool Better(const Pet& left, const Pet& right) {
+    if (left.petTalentId != right.petTalentId) return left.petTalentId > right.petTalentId;
+    if (left.grade != right.grade) return left.grade > right.grade;
+    return left.lv > right.lv;
+}
+
 }  // namespace
 
 std::string_view TierKey(Tier tier) {
@@ -410,22 +417,54 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                 if (verdicts[index].tier == Tier::HardProtect ||
                     verdicts[index].tier == Tier::ValueProtect) { kept = true; break; }
             if (kept) continue;
-            const auto better = [&pets](const Pet& left, const Pet& right) {
-                if (left.petTalentId != right.petTalentId)
-                    return left.petTalentId > right.petTalentId;
-                if (left.grade != right.grade) return left.grade > right.grade;
-                return left.lv > right.lv;
-            };
             // The best one of the species is the one that is kept, so the
             // one that is better than the one that is kept takes its place.
             std::size_t best = group.second.front();
             for (const auto index : group.second)
-                if (better(pets[index], pets[best])) best = index;
+                if (Better(pets[index], pets[best])) best = index;
             verdicts[best].tier = Tier::HardProtect;
             verdicts[best].reasons.push_back({"release.reason.last_of_species", {}});
         }
     }
     return verdicts;
+}
+
+std::vector<std::uint64_t> LeaveOnePerSpecies(
+    const std::vector<Pet>& pets,
+    const std::vector<std::pair<std::uint64_t, int>>& warehouse,
+    const std::vector<std::uint64_t>& chosen) {
+    const std::unordered_set<std::uint64_t> leaving(chosen.begin(), chosen.end());
+    std::unordered_map<std::uint64_t, const Pet*> scanned;
+    for (const auto& pet : pets) scanned.emplace(pet.guid, &pet);
+    std::unordered_set<int> stays;
+    std::unordered_map<std::uint64_t, int> species;
+    for (const auto& [guid, id] : warehouse) {
+        if (leaving.count(guid)) species.emplace(guid, id);
+        else stays.insert(id);
+    }
+    // The best one of every species that nothing stays of.
+    const Pet unknown;
+    const auto look = [&](std::uint64_t guid) -> const Pet& {
+        const auto found = scanned.find(guid);
+        return found == scanned.end() ? unknown : *found->second;
+    };
+    std::unordered_map<int, std::uint64_t> keep;
+    for (const auto guid : chosen) {
+        const auto found = species.find(guid);
+        if (found == species.end() || stays.count(found->second)) continue;
+        const auto [kept, fresh] = keep.emplace(found->second, guid);
+        if (!fresh && Better(look(guid), look(kept->second))) kept->second = guid;
+    }
+    std::vector<std::uint64_t> result;
+    for (const auto guid : chosen) {
+        const auto found = species.find(guid);
+        if (found != species.end()) {
+            const auto kept = keep.find(found->second);
+            if (kept != keep.end() && kept->second == guid) continue;
+        }
+        result.push_back(guid);
+    }
+    return result;
 }
 
 }  // namespace cabbird::plugins::kibo_release

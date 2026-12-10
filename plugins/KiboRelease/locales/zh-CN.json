@@ -76,6 +76,7 @@
     "release.select_safe": "全选放心放生（{0}）",
     "release.status.gave_all": "服务器放生了 {0} 只奇波",
     "release.status.gave_some": "服务器放生了 {0} 只，其余被拒绝：{1}",
+    "release.status.kept_one": "没有放生任何奇波：每个物种至少保留一只",
     "release.status.no_answer": "服务器没有回答",
     "release.status.not_taken": "游戏没有接受这个请求",
     "release.status.scan_failed": "仓库的数据读不出来",
