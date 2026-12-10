@@ -6,6 +6,8 @@
 
 **稳定、灵活、开放的《蓝色星原: 旅谣》插件平台**
 
+<a href="https://discord.gg/tfeh8QQ9Vy"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Cabbird Discord" /></a>
+
 <p align="center">
   <a href="docs/user-guide/README.md">用户文档</a> ·
   <a href="docs/developer-guide/README.md">开发者文档</a> ·
