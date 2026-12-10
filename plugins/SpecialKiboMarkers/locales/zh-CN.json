@@ -3,6 +3,7 @@
   "locale": "zh-CN",
   "messages": {
     "window.title": "特殊奇波标记",
+    "action.refresh": "强制刷新",
     "plugin.description": "启用后静默定位当前地图的特殊奇波，切图自动重扫，并显示原生引导图标",
     "log.binding": "特殊奇波标记：游戏标记元数据不可用或不兼容",
     "log.apply": "特殊奇波标记：无法更新原生标记范围",

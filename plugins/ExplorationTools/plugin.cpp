@@ -772,6 +772,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         sdk::StringView(kId), sdk::StringView("Exploration Tools"), sdk::StringView("Cabbird / sunxiaoshou / Sakuya / CarolBicsi"),
-        sdk::StringView("1.1.0"), Load, Start, Stop, Unload, Update, Draw};
+        sdk::StringView("1.1.1"), Load, Start, Stop, Unload, Update, Draw};
     return sdk::Ok();
 }

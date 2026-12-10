@@ -148,7 +148,7 @@ public:
                 if(pending_)CheckArrival(now);
                 if(running_&&!pending_)Traverse(a,targets,player,now);
             }
-            effects_.Tick(runtime,extended,player,running_,Options());
+            effects_.Tick(runtime,extended,running_,Options());
             Publish();
         }catch(const std::exception& error){
             Failure(error.what());

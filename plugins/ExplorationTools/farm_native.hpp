@@ -40,12 +40,11 @@ class NativeWorkers final {
     struct Node { std::int32_t id{};Vec3 position{};int tool{},steps{1};bool needActive{},dynamic{}; };
     struct BreakMeta { int tool{},steps{1}; };
     struct Pending { Node node;int tool{},config{},steps{1};double at{}; };
-    struct Request { std::int32_t id{};double sent{};bool chest{};Inbox reply; };
+    struct Request { std::int32_t id{};double sent{};Inbox reply; };
     struct ServerState { bool complete{},present{};std::uint32_t step{},hp{}; };
 public:
-    void Load(const CabbirdHostApiV1* host,const cabbird::plugins::native_aura::Compatibility& aura,
+    void Load(const CabbirdHostApiV1*,const cabbird::plugins::native_aura::Compatibility& aura,
               const cabbird::sdk::Profile& profile) {
-        core_=cabbird::plugins::Query<CabbirdCoreServiceV1>(host,CABBIRD_CORE_SERVICE_V1_ID);
         stateMessage_=profile.Value("stateMessage",INT32_MAX);
         discoveryMessage_=profile.Value("discoveryMessage",INT32_MAX);
         firstError_=profile.Value("firstError",INT32_MAX);
@@ -98,8 +97,7 @@ public:
         for(const auto& [id,value]:pending_){(void)value;ids.insert(id);}
         return {ids.begin(),ids.end()};
     }
-    void Tick(const cabbird::plugins::automation::Runtime& runtime,const CabbirdIl2CppApiV2& api,
-              const CabbirdUnityPlayerSnapshotV1& player,
+    void Tick(const cabbird::plugins::automation::Runtime&,const CabbirdIl2CppApiV2& api,
               bool traversalRunning,const WorkerOptions& options) {
         Require(loaded_,"Native farm workers have no package configuration");
         const bool pickup=options.pick&&(traversalRunning||options.pickIdle)&&
@@ -131,12 +129,11 @@ public:
             if(now>=nextPrune_){
                 nextPrune_=now+60;
                 std::erase_if(tried_,[&](const auto& entry){return entry.second<now;});
-                std::erase_if(chestClicks_,[&](const auto& entry){return entry.second<now;});
                 std::erase_if(pending_,[&](const auto& entry){return now-entry.second.at>10;});
             }
             if(!cacheReady_||now-cacheAt_>45)Build(r,map,city,now);
             if(!options.pickBreakable)pending_.clear();
-            Pickup(runtime,r,map,player,*position,options,now);
+            Pickup(r,map,*position,options,now);
         });
         part([&] {
             if(!aura){if(auraActive_||aura_.Owned())aura_.Stop(api);auraActive_=false;return;}
@@ -355,10 +352,10 @@ private:
     static double Squared(const Vec3& a,const Vec3& b) {
         const double x=static_cast<double>(a.x)-b.x,y=static_cast<double>(a.y)-b.y,z=static_cast<double>(a.z)-b.z;return x*x+y*y+z*z;
     }
-    void Interact(Runtime& r,Object* map,std::int32_t id,int kind,int tool,int config,double now,bool chest=false) {
+    void Interact(Runtime& r,Object* map,std::int32_t id,int kind,int tool,int config,double now) {
         const auto* method=r.Method(kMap,"TryInteractObject","System.Void",{"System.Int32","System.Int32","System.Boolean",kInteractType,"System.Boolean",
             "Azur.Gameplay.Core.Net.OnNetMsgCallback","System.Int32","System.Int32","Protocal.Cs.ExtWorldContext","System.UInt32","System.UInt32"});
-        auto request=std::make_unique<Request>();request->id=id;request->sent=now;request->chest=chest;request->reply.Create(r);
+        auto request=std::make_unique<Request>();request->id=id;request->sent=now;request->reply.Create(r);
         auto* callback=request->reply.Callback(r);int zero{};bool no{};std::uint32_t zero32{};
         requests_.push_back(std::move(request));
         // The retained BCL inbox also makes a synchronous response safe. Once
@@ -382,17 +379,7 @@ private:
         for(auto it=requests_.begin();it!=requests_.end();){
             auto& request=**it;
             const auto reply=request.reply.Poll(r);
-            if(reply){
-                const auto note=reply->code!=0?"server replied code "+std::to_string(reply->code):std::string("server accepted the interaction");
-                if(reply->code!=0&&core_&&core_->log&&notes_[request.id]!=note){
-                    const auto message="Range pickup: object="+std::to_string(request.id)+", "+note;
-                    core_->log(core_->user,CABBIRD_CORE_LOG_LEVEL_V1_WARNING,cabbird::sdk::StringView(message));
-                }
-                notes_[request.id]=note;
-                // An acknowledgement does not prove that the chest action or rewards completed.
-                tried_[request.id]=now+(reply->code==0?(request.chest?2:60):8);
-                request.reply.Reset(r);it=requests_.erase(it);
-            }
+            if(reply){notes_[request.id]=reply->code!=0?"server replied code "+std::to_string(reply->code):std::string("server accepted the interaction");tried_[request.id]=now+(reply->code==0?60:8);request.reply.Reset(r);it=requests_.erase(it);}
             else if(now-request.sent>60){request.reply.Reset(r);it=requests_.erase(it);}
             else ++it;
         }
@@ -422,70 +409,7 @@ private:
         values.CallMethod(Sender(values),"sendMessage",{values.Box(static_cast<std::int32_t>(stateMessage_)),packet,nullptr,nullptr,controls});
         ++stats_.pickSent;
     }
-    std::int32_t ChestObjectId(Runtime& r,Object* host) {
-        if(!host||!r.Value<bool>(r.Invoke(r.Method(ClassOf(r,host),"IsHostValid","System.Boolean"),host)))return 0;
-        if(auto* entity=r.Invoke(r.Method(ClassOf(r,host),"GetWorldEntity",
-            "Lens.Gameplay.Modules.BigWorld.WorldEntity"),host)){
-            const auto id=r.Value<std::int32_t>(r.Invoke(r.Method(ClassOf(r,entity),"GetWorldGuid","System.Int32"),entity));
-            if(id>0)return id;
-        }
-        // Static scene chests are hosted by WorldInstance rather than WorldEntity.
-        auto* go=r.Ref(host,"m_Go","UnityEngine.GameObject");
-        if(!go)return 0;
-        const auto& api=r.Api().v1;
-        Require(api.il2cpp_type_get_object!=nullptr,"WorldInstance reflection API unavailable");
-        auto* klass=r.Class("Azur.Gameplay.Units.World.WorldInstance");
-        auto* type=r.Keep(api.il2cpp_type_get_object(api.il2cpp_class_get_type(klass)));
-        Require(type!=nullptr,"WorldInstance reflection type unavailable");
-        bool inactive=true;
-        auto* instance=r.Invoke(r.Method("UnityEngine.GameObject","GetComponentInParent","UnityEngine.Component",
-            {"System.Type","System.Boolean"}),go,{type,&inactive});
-        if(!r.Is(instance,klass))return 0;
-        auto unitId=r.Value<std::uint64_t>(r.Invoke(r.Method(ClassOf(r,instance),"get_worldUnitID","System.UInt64"),instance));
-        if(!unitId)return 0;
-        auto* manager=r.Invoke(r.Method(kWorld,"get_worldUnitMgr","Azur.Gameplay.Units.WorldUnitMgr",{},true));
-        if(!manager)return 0;
-        auto* unit=r.Invoke(r.Method("Azur.Gameplay.Units.WorldUnitMgr","GetWorldUnit",
-            "Azur.Gameplay.Units.World.WorldUnit",{"System.UInt64"}),manager,{&unitId});
-        return unit?r.Value<std::int32_t>(r.Invoke(r.Method(ClassOf(r,unit),"get_WorldMapId","System.Int32"),unit)):0;
-    }
-    bool NativeChest(const cabbird::plugins::automation::Runtime& runtime,Runtime& r,Object* map,
-                     const CabbirdUnityPlayerSnapshotV1& player,float range,double now) {
-        std::int32_t selected{},sid{};
-        const auto accepted=chestInteractions_.Run(interactionMetadata_,runtime,player,range,
-            [&](Object* object,std::string_view action) {
-                const bool plain=action=="Azur.Gameplay.World.WorldInteract.DefaultWorldInteractAction" ||
-                    action=="Azur.Gameplay.World.WorldInteract.DirectSendMessageAction" ||
-                    action=="Azur.Gameplay.World.WorldInteract.SetWorldObjComplete";
-                for(const char* page:{"RandomChestAction","DungeonChestAction","WorldBossChestAction","SuYaDungeonChestAction"})
-                    if(action.ends_with(page))return false;
-                const bool specific=action.ends_with("ChestAction")||action.ends_with("ChestEnemyAction");
-                if(!plain&&!specific)return false;
-                auto currentSid=r.Value<std::int32_t>(r.Invoke(r.Method(ClassOf(r,object),"GetSID","System.Int32"),object));
-                if(const auto it=chestClicks_.find(currentSid);it!=chestClicks_.end()&&now<it->second)return false;
-                auto* host=r.Invoke(r.Method(ClassOf(r,object),"get_Host",
-                    "Azur.Gameplay.World.WorldInteract.WorldInteractHost"),object);
-                const auto objectId=ChestObjectId(r,host);
-                const Node* target{};
-                for(const auto* nodes:{&live_,&chests_})for(const auto& node:*nodes)
-                    if(objectId>0&&node.id==objectId)target=&node;
-                if(!specific&&!target)return false;
-                if(target&&(!Ready(*target,now)||State(r,map,target->id).complete||
-                    (target->needActive&&!Active(r,map,target->id))))return false;
-                selected=target?target->id:0;
-                return true;
-            },true,&sid,2);
-        if(!accepted)return false;
-        chestClicks_[sid]=now+3;
-        if(selected){tried_[selected]=now+3;notes_[selected]="native chest action dispatched; awaiting completion";}
-        if(core_&&core_->log){
-            const auto message="Range pickup: native chest interaction sid="+std::to_string(sid)+", object="+std::to_string(selected);
-            core_->log(core_->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,cabbird::sdk::StringView(message));
-        }
-        ++stats_.pickSent;return true;
-    }
-    void Pickup(const cabbird::plugins::automation::Runtime& runtime,Runtime& r,Object* map,
-                const CabbirdUnityPlayerSnapshotV1& player,const Vec3& position,const WorkerOptions& options,double now) {
+    void Pickup(Runtime& r,Object* map,const Vec3& position,const WorkerOptions& options,double now) {
         Require(std::isfinite(options.pickRange),"Pickup range is invalid");
         const double range=std::clamp(static_cast<double>(options.pickRange),1.0,70.0),range2=range*range;
         const auto start=stats_.pickSent;const auto budget=static_cast<std::uint64_t>(std::clamp(options.pickMaxSends,1,8));
@@ -505,29 +429,15 @@ private:
             }
         }
         if(options.pickChests&&room()){
-            LiveChests(r,now);
-            // The native graph prepares the action, animation and callback used by a manual click.
-            // MapService alone cannot perform those actions for all chest classes.
-            bool dispatched{};
-            try {
-                dispatched=NativeChest(runtime,r,map,player,static_cast<float>(range),now);
-                chestError_.clear();
-            } catch(const std::exception& error) {
-                if(chestError_!=error.what()&&core_&&core_->log){
-                    chestError_=error.what();
-                    const auto message="Range pickup: native chest interaction unavailable: "+chestError_;
-                    core_->log(core_->user,CABBIRD_CORE_LOG_LEVEL_V1_WARNING,cabbird::sdk::StringView(message));
-                }
-            }
-            const Node* nearest{};double distance=range2;
+            LiveChests(r,now);const Node* nearest{};double distance=range2;
             const auto consider=[&](const auto& nodes){for(const auto& node:nodes){
                 if(!Ready(node,now))continue;const auto squared=Squared(node.position,position);if(squared>distance)continue;
                 if(State(r,map,node.id).complete){tried_[node.id]=now+60;continue;}
                 if(node.needActive&&!Active(r,map,node.id))continue;
                 if(!nearest||squared<distance){nearest=&node;distance=squared;}
             }};
-            if(!dispatched){consider(chests_);consider(live_);}
-            if(nearest){tried_[nearest->id]=now+4;Discover(r,nearest->id);Interact(r,map,nearest->id,normal_,0,0,now,true);}
+            consider(chests_);consider(live_);
+            if(nearest){tried_[nearest->id]=now+4;Discover(r,nearest->id);Interact(r,map,nearest->id,normal_,0,0,now);}
         }
         if(options.pickItems&&room()){
             const auto span=std::max(1,static_cast<int>(std::ceil(range/12))),cx=Cell(position.x),cz=Cell(position.z);
@@ -592,7 +502,7 @@ private:
         r.Api().v1.il2cpp_gchandle_free(errorSet_);errorSet_=nullptr;
     }
     void ClearPickup() {
-        tried_.clear();chestClicks_.clear();pending_.clear();metadata_.clear();notes_.clear();items_.clear();breaks_.clear();chests_.clear();oculi_.clear();live_.clear();liveEggs_.clear();liveEggEntities_.clear();grid_.clear();
+        tried_.clear();pending_.clear();metadata_.clear();notes_.clear();items_.clear();breaks_.clear();chests_.clear();oculi_.clear();live_.clear();liveEggs_.clear();liveEggEntities_.clear();grid_.clear();
         city_=0;cacheReady_=liveReady_=false;cacheAt_=liveAt_=lastTime_=nextPick_=nextPrune_=0;
     }
     void ResetPickup(Runtime& r) {
@@ -600,11 +510,6 @@ private:
     }
     void StopPickup(Runtime& r) { ResetPickup(r);RestoreTips(r); }
     cabbird::plugins::native::Cache cache_;
-    const CabbirdCoreServiceV1* core_{};
-    cabbird::plugins::automation::Metadata interactionMetadata_;
-    cabbird::plugins::automation::Interactions chestInteractions_;
-    std::map<std::int32_t,double> chestClicks_;
-    std::string chestError_;
     cabbird::plugins::native_aura::Aura aura_;
     std::uint32_t stateMessage_{},discoveryMessage_{},firstError_{},lastError_{};
     bool loaded_{},enumsReady_{},cacheReady_{},liveReady_{},auraActive_{};

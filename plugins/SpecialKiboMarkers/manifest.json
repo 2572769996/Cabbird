@@ -2,9 +2,9 @@
   "schemaVersion": 2,
   "id": "cabbird.special-kibo-markers",
   "name": "Special Kibo Markers",
-  "author": "Cabbird",
+  "author": "Cabbird / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Automatically locates special Kibo across each map and shows native guide icons at any distance.",
   "entry": "plugin.dll",
   "api": {"major": 1, "minMinor": 0, "maxMinor": 0},
@@ -17,9 +17,11 @@
     {"id": "cabbird.unity.metadata", "minVersion": 1},
     {"id": "cabbird.game-lifecycle", "minVersion": 1},
     {"id": "cabbird.localization", "minVersion": 1},
+    {"id": "cabbird.ui", "minVersion": 1},
+    {"id": "cabbird.window", "minVersion": 1},
     {"id": "cabbird.interop.hook", "minVersion": 1},
     {"id": "cabbird.profile", "minVersion": 1},
     {"id": "cabbird.json", "minVersion": 1}
   ],
-  "capabilities": ["ui", "memory-read", "memory-write", "unity-il2cpp", "unity-metadata", "interop-hook", "json"]
+  "capabilities": ["ui", "ui-window", "memory-read", "memory-write", "unity-il2cpp", "unity-metadata", "interop-hook", "json"]
 }
