@@ -233,6 +233,10 @@ struct EmbeddedState {
     std::shared_ptr<std::mutex> plugin_mutex{std::make_shared<std::mutex>()};
     std::mutex queue_mutex;
     IDXGISwapChain* source_swap_chain{};
+    // False for OptiScaler's bridge chain, which is only borrowed: its final
+    // Release destroys the frame generation context shared by every chain, so
+    // a reference kept here would take down the chain that replaced it.
+    bool source_swap_chain_owned{};
     IDXGISwapChain3* swap_chain{};
     // Which Direct3D version the intercepted swap chain belongs to.  This build
     // only ever sets D3D11 -- the D3D12 submission machinery (queue, fence,
@@ -274,10 +278,8 @@ struct EmbeddedState {
 };
 
 extern std::atomic<EmbeddedState*> g_state;
-extern PresentFn g_present;
-extern Present1Fn g_present1;
-extern ResizeBuffersFn g_resize_buffers;
-extern ResizeBuffers1Fn g_resize_buffers1;
+// The vtable of OptiScaler's bridge chain while that chain is hooked.
+extern std::atomic<void* const*> g_bridge_vtable;
 inline constexpr std::string_view kRendererHookOwner = "cabbird.renderer";
 inline constexpr std::uint64_t kRendererHookGeneration = 1;
 
