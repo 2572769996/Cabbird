@@ -261,6 +261,15 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
         const auto* settings=&c.effective;
         const auto player=ReadPlayer(c.player);
         const auto intent=c.intent.exchange(nullptr);
+        const bool dungeon=access.Boolean(access.StaticCall("Lens.Gameplay.UI.Util.GameUtil","IsInDungeon"));
+        if(dungeon&&PlayerValid(player)){
+            if(c.explorer.Running()||c.explorer.Owned())c.explorer.Stop(access,true);
+            if(c.radar.Owned())c.radar.Stop(runtime);
+            if(c.targets.Owned())c.targets.Reset(runtime);
+            c.farm.TickDungeon(access);
+            c.automatic=false;c.model.store(nullptr);c.busy.Set(c.farm.Busy());
+            return Ok();
+        }
         auto* map = PlayerValid(player) ? access.Map() : nullptr;
         if (!map || !access.Boolean(access.Get(map, "IsScenePrepared"))) {
             // Either stop control counts here: the explorer intent, or the collection panel's Stop, which
@@ -772,6 +781,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         sdk::StringView(kId), sdk::StringView("Exploration Tools"), sdk::StringView("Cabbird / sunxiaoshou / Sakuya / CarolBicsi"),
-        sdk::StringView("1.1.1"), Load, Start, Stop, Unload, Update, Draw};
+        sdk::StringView("1.1.2"), Load, Start, Stop, Unload, Update, Draw};
     return sdk::Ok();
 }

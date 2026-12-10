@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
+    "farm.pick-dungeon": "领取副本奖励（消耗体力，每个宝箱领取1份）",
     "tab.explore": "自动探索",
     "tab.progress": "探索进度",
     "tab.pickup": "范围拾取",
