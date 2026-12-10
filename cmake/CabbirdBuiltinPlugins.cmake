@@ -292,6 +292,12 @@ cabbird_add_plugin(CameraTools
 target_link_libraries(CameraTools PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(CameraTools PRIVATE /utf-8)
 
+cabbird_add_plugin(FirstPerson
+    SOURCES plugins/FirstPerson/plugin.cpp
+    MANIFEST plugins/FirstPerson/manifest.json
+    PACKAGE_NAME FirstPerson)
+target_link_libraries(FirstPerson PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(NoSkillCD
     SOURCES plugins/NoSkillCD/plugin.cpp
     MANIFEST plugins/NoSkillCD/manifest.json

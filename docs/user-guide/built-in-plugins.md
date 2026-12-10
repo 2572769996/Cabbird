@@ -30,6 +30,7 @@
 | Auto Loot | `cabbird.auto-loot` | Cabbird | 分类拾取、砍伐采矿、宝箱、书本与留声 |
 | 更好的动作（BetterPose） | `cabbird.better-pose` | Cabbird / CarolBicsi | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | Cabbird | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
+| 第一人称视角（First Person） | `cabbird.first-person` | Cabbird | 自动跟随角色双眼、手动眼高与前后偏移、FOV 和自身模型隐藏 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | NEKONIKO | 清除当前角色与奇波的技能冷却与充能 |
 | 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环（可保留一滴血、保护稀有种）、无限冲刺和奇波擂台（对战 NPC） |
 | Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
@@ -116,6 +117,7 @@
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
+| 第一人称视角（First Person） | `config-first-person-settings.json` |
 | 家园奇波排班 | `config-home-kibo-planner-settings.json` |
 | 抓工作奇波 | `config-work-kibo-settings.json` |
 
@@ -123,7 +125,7 @@
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
 例如 Move Speed 的完整路径为
 `Cabbird/config/plugins/cabbird.move-speed/config-movement-settings.json`。
-Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools、帧率解锁（FPS Unlock）、全局速度（Global Speed）、角色模型放大（Character Scale）和必定暴击（Always Crit）使用宿主管理的窗口，其位置、尺寸与开合状态另存于
+Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools、First Person、帧率解锁（FPS Unlock）、全局速度（Global Speed）、角色模型放大（Character Scale）和必定暴击（Always Crit）使用宿主管理的窗口，其位置、尺寸与开合状态另存于
 `Cabbird/state/ui-window-state.json`。
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
@@ -490,6 +492,16 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 自由相机默认关闭，默认按 `F7` 切换（点击窗口中的激活键按钮可改绑，`Backspace` 清除、`Esc` 取消）。启用后以 `W/A/S/D` 沿相机朝向移动、`Space` 上升、`Shift` 下降、按住 `Ctrl` 4 倍加速，移动速度范围 1–200 m/s（默认 10 m/s）；期间通过共享移动服务与输入回调 Hook 抑制角色跟随移动。开启“场景跟随相机加载”时，原生 AOI 区域和地形、建筑等场景加载器跟随自由相机位置；关闭或停止时恢复玩家周围的加载。仅在开发者模式下显示“传送到相机位置”按钮及可改绑快捷键（默认 `1`），调用玩家传送服务执行并复测结果。
 
 保存项：额外视距、视角 FOV、自由相机开关、场景跟随加载、移动速度、激活键与传送快捷键。
+
+## 第一人称视角（First Person）
+
+加载后默认启用第一人称视角和“自动定位视点”，保留游戏原有的鼠标转向与角色操作。自动模式读取当前角色实际使用的双眼关节，以双眼中点定位，逐帧跟随位置、动作和模型缩放，切换角色或更换骨架时重新绑定。双眼关节不完整时回退到头部骨骼。关闭自动定位后可调整相对角色根位置的手动眼高（0.1–5 m，默认 1.6 m）；头部骨骼不可用时也使用这一眼高并在开关处提示。前后偏移沿镜头水平朝向微调（−0.5–0.5 m，默认 0.05 m），低头时保持视点高度，视角 FOV 为 40–120°（默认 75°）。缩短近裁剪距离以减少近处遮挡，默认隐藏自身模型，可在窗口关闭此选项；关闭后阻止游戏按距离或视角淡出当前角色。
+
+切换角色或场景时重新绑定目标；关闭视角或停用插件时恢复仍由插件持有的相机参数与模型显示。取消“隐藏自身模型”时，清除当前角色残留的相机淡出，并在渲染代理的相机层拦截后续淡出写入；其他角色与其他渲染层保持游戏原有行为。离开第一人称后恢复最近一次游戏请求的相机淡出值。可配置按下切换或按住生效的快捷键，默认未绑定。重置设置保留当前视角开关。
+
+镜头覆盖在游戏主相机提交最终状态后应用，不占用更好的动作和角色模型放大的 LateUpdate 后入口，可与姿态编辑同时使用。相机工具的视距、FOV、自由相机与更好的动作的环绕相机仍应与第一人称视角分开启用。入口暂时被占用时插件会自动重新尝试；启动后从未收到主相机更新时会报告错误。正常工作后的相机暂停会在连续两帧未更新后恢复插件持有的状态，继续更新时自动重新应用。
+
+保存项：视角开关、自动定位开关、手动眼高、前后偏移、FOV、隐藏自身模型与快捷键。升级到双眼定位时，旧配置的前后偏移重置为默认值一次；之后调整的偏移正常持久化。其余设置保留，旧配置默认开启自动定位。
 
 ## No Skill Cooldown
 
