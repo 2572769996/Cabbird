@@ -33,6 +33,7 @@ struct DispatchStep {
     bool ranch{};
     bool gather{};
     int ranchSlot{};
+    bool preserveRanch{};
     bool ranchReleaseOnly{};
     bool releaseCurrentOnly{};
     bool leaveVacant{};
@@ -84,7 +85,10 @@ bool PetStatus(const CabbirdIl2CppApiV1& api, const std::string& petGuid, std::s
 // repeats the current occupant as a release, so callers must only target a slot
 // the Kibo does not already hold.
 bool RanchPlace(const CabbirdIl2CppApiV1& api, unsigned block, int slot, const std::string& petGuid,
-                std::string& output, std::string& error);
+                std::string& output, std::string& error, bool preserveRanch = false);
+// Checks the protected ranch assignment before any dependent withdrawal.
+bool RanchPlacementPreflight(const CabbirdIl2CppApiV1& api, const DispatchStep& step,
+                             std::string& error);
 // Game domain only: reads back one ranch block's manager and grazing slots.
 bool RanchVerify(const CabbirdIl2CppApiV1& api, unsigned block, int slot,
                  const std::string& petGuid, bool& found, bool& vacant, std::string& output, std::string& error);
@@ -420,6 +424,35 @@ pcall(function() store = L_HomeStore:getCsHomeStore() end)
 if store == nil then
   return '{"ok":false,"error":"no-store"}'
 end
+if {PRESERVE_RANCH} then
+  local fillingPasture = slot > 0
+  local source, target
+  local read = pcall(function()
+    local ranches = store.HomeRanchDataDic:GetEnumerator()
+    while ranches:MoveNext() do
+      local isTarget = fillingPasture and tonumber(ranches.Current.Key) == block
+      local slots = ranches.Current.Value.productPets:GetEnumerator()
+      if isTarget then target = "0" end
+      while slots:MoveNext() do
+        local guid = slots.Current.Value.petGuid
+        if guid == nil then error("ranch-pet") end
+        guid = tostring(guid)
+        if isTarget and tonumber(slots.Current.Key) == slot then
+          target = guid
+        elseif guid == petText then
+          source = true
+        end
+      end
+      slots:Dispose()
+    end
+    ranches:Dispose()
+  end)
+  if not read or (fillingPasture and target == nil) then return '{"ok":false,"error":"ranch-read"}' end
+  if fillingPasture and target == petText then return '{"ok":true}' end
+  if source then return '{"ok":false,"error":"already-grazing"}' end
+  if fillingPasture and target ~= "0" then return '{"ok":false,"error":"vacancy"}' end
+end
+if {PREFLIGHT_ONLY} then return '{"ok":true}' end
 local CB = CS and CS.Azur and CS.Azur.Gameplay and CS.Azur.Gameplay.Core
            and CS.Azur.Gameplay.Core.Net and CS.Azur.Gameplay.Core.Net.OnNetMsgCallback
 if type(CB) ~= "table" then

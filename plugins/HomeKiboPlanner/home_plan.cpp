@@ -518,6 +518,27 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
     snapshot.rows.clear();
     snapshot.withdrawals.clear();
     snapshot.matchedBuilds = 0;
+    snapshot.preserveRanch = options.preserveRanch != 0;
+    // Reserve grazing Kibo before scoring any job, including jobs outside the ranch.
+    std::set<std::string_view> grazingOccupants;
+    std::set<std::string_view> ranchManagers;
+    if (options.preserveRanch) {
+        for (const auto& ranch : snapshot.ranches) {
+            ranchManagers.insert(ranch.harvest);
+            grazingOccupants.insert(ranch.products.begin(), ranch.products.end());
+            for (const auto& slot : ranch.slots) grazingOccupants.insert(slot.pet);
+        }
+        for (const auto& build : snapshot.builds) {
+            if (build.buildType != 53) continue;
+            ranchManagers.insert(build.ranchHarvest);
+            grazingOccupants.insert(build.ranchProducts.begin(), build.ranchProducts.end());
+        }
+    }
+    const auto preservePet = [&](const Pet& pet) {
+        // The game can report status 6 for both ranch roles.
+        return options.preserveRanch && (grazingOccupants.contains(pet.guid) ||
+                                        (pet.status == 6 && !ranchManagers.contains(pet.guid)));
+    };
     struct SlotRef {
         const Build* build;
         const Ranch* ranch;
@@ -525,6 +546,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
         const Pet* current;
         // 0 for a ranch manager slot, the grazing slot number otherwise.
         int ranchSlot;
+        bool preserve;
         bool Vacant() const {
             if (current) return false;
             if (ranch)
@@ -544,6 +566,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
         const Ranch* ranch;
         const Pet* current;
         int ranchSlot;
+        bool preserve;
     };
     std::vector<SlotRef> slots;
     std::vector<std::vector<double>> value;
@@ -556,17 +579,18 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
                status == 6 || status == 7;
     };
     const auto addSlot = [&](const Build* build, const Ranch* ranch, const SlotSpec& slot,
-                             const Pet* current, int ranchSlot = 0) {
+                             const Pet* current, int ranchSlot = 0, bool preserve = false) {
+        preserve = preserve || (current && preservePet(*current));
         if (ranch && ranchSlot > 0) {
-            grazingSlots.push_back({ranch, current, ranchSlot});
+            grazingSlots.push_back({ranch, current, ranchSlot, preserve});
             return;
         }
-        slots.push_back({build, ranch, &slot, current, ranchSlot});
+        slots.push_back({build, ranch, &slot, current, ranchSlot, preserve});
         std::vector<double> row(snapshot.pets.size(), kImpossible);
         std::vector<int> refundRow(snapshot.pets.size());
-        for (std::size_t petIndex = 0; petIndex < snapshot.pets.size(); ++petIndex) {
+        for (std::size_t petIndex = 0; !preserve && petIndex < snapshot.pets.size(); ++petIndex) {
             const auto& pet = snapshot.pets[petIndex];
-            if (pet.guid.empty() || !assignable(pet.status) ||
+            if (pet.guid.empty() || !assignable(pet.status) || preservePet(pet) ||
                 (build && !PetSizeAllowed(*build, pet)))
                 continue;
             const int grade = GradeOf(pet, slot.labor);
@@ -585,9 +609,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
     };
 
     // The ranch is two different jobs: one manager slot that harvests, and one
-    // grazing slot per Kibo. Both take the tending labour, and only a free
-    // grazing slot is planned - re-sending a Kibo to a slot it already holds is
-    // the game's own release path, not a placement.
+    // grazing slot per Kibo. Both take the tending labour.
     const SlotSpec ranchManagerSlot{"ranch-manager", 9, Field::Pasture};
     const SlotSpec pastureSlot{"pasture", 9, Field::Pasture};
     int hatchSlots = 0;
@@ -613,7 +635,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
                     (options.hatch && key == "hatch" && hatchSlots++ < 3);
                 if (keep) {
                     addSlot(&build, nullptr, slot, current);
-                } else if (current) {
+                } else if (current && !preservePet(*current)) {
                     snapshot.withdrawals.push_back(
                         {current->guid, build.guid, GuidValue(build.guid), slot.key});
                 }
@@ -703,11 +725,13 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
         if (petIndex >= 0 && static_cast<std::size_t>(petIndex) < assigned.size())
             assigned[static_cast<std::size_t>(petIndex)] = true;
     for (std::size_t slotIndex = 0; slotIndex < slots.size(); ++slotIndex) {
-        const int petIndex = matched[slotIndex];
-        if (petIndex < 0) continue;
         const auto& ref = slots[slotIndex];
+        const int petIndex = matched[slotIndex];
+        const Pet* recommended = ref.preserve ? ref.current :
+            (petIndex >= 0 ? &snapshot.pets[static_cast<std::size_t>(petIndex)] : nullptr);
+        if (!recommended) continue;
         const auto& slot = *ref.slot;
-        const auto& pet = snapshot.pets[static_cast<std::size_t>(petIndex)];
+        const auto& pet = *recommended;
         PlanRow row;
         if (ref.build) {
             row.buildId = ref.build->buildId;
@@ -734,7 +758,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
         const bool ranchProducer = ref.ranch && ref.ranchSlot > 0;
         row.bestEfficiency = ranchProducer ? 0.0 :
             EfficiencyOf(snapshot, pet, GradeOf(pet, slot.labor), slot.field, ref.build, buildId);
-        row.bestScore = ranchProducer ? 0.0 : value[slotIndex][static_cast<std::size_t>(petIndex)];
+        row.bestScore = row.bestEfficiency;
         row.refundPriority = options.preferRefund && slot.field == Field::Time;
         row.bestRefundPercent = RefundPercent(snapshot, pet, slot.field, ref.build, buildId);
         row.specialty = ApplicableSpecialty(snapshot, pet, slot.field, ref.build, buildId);
@@ -760,7 +784,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
     std::vector<PastureCandidate> pastureCandidates;
     for (std::size_t petIndex = 0; petIndex < snapshot.pets.size(); ++petIndex) {
         const auto& pet = snapshot.pets[petIndex];
-        if (assigned[petIndex] || pet.farmProducts.empty()) continue;
+        if (assigned[petIndex] || pet.farmProducts.empty() || preservePet(pet)) continue;
         int currentSlot = -1;
         for (std::size_t slotIndex = 0; slotIndex < grazingSlots.size(); ++slotIndex) {
             if (grazingSlots[slotIndex].current == &pet) {
@@ -776,7 +800,13 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
     std::vector<std::size_t> selectedCandidates;
     std::vector<bool> selected(pastureCandidates.size(), false);
     std::map<std::string, int> productCounts;
-    const auto desiredCount = std::min(grazingSlots.size(), pastureCandidates.size());
+    std::size_t openSlots = 0;
+    for (const auto& slot : grazingSlots) {
+        if (!slot.preserve) ++openSlots;
+        else if (slot.current)
+            for (const auto& product : FarmProductIds(*slot.current)) ++productCounts[product];
+    }
+    const auto desiredCount = std::min(openSlots, pastureCandidates.size());
     while (selectedCandidates.size() < desiredCount) {
         int bestCandidate = -1;
         double bestGain = -1.0;
@@ -818,10 +848,12 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
     for (std::size_t slotIndex = 0; slotIndex < grazingSlots.size(); ++slotIndex) {
         const auto& ref = grazingSlots[slotIndex];
         int selectedPet = selectedAtSlot[slotIndex];
-        if (selectedPet < 0 && nextWorker < newWorkers.size())
+        if (!ref.preserve && selectedPet < 0 && nextWorker < newWorkers.size())
             selectedPet = static_cast<int>(newWorkers[nextWorker++]);
-        if (selectedPet < 0) continue;
-        const auto& pet = snapshot.pets[static_cast<std::size_t>(selectedPet)];
+        const Pet* recommended = ref.preserve ? ref.current :
+            (selectedPet >= 0 ? &snapshot.pets[static_cast<std::size_t>(selectedPet)] : nullptr);
+        if (!recommended) continue;
+        const auto& pet = *recommended;
         PlanRow row;
         row.block = ref.ranch->block;
         row.ranchSlot = ref.ranchSlot;
@@ -832,6 +864,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
             row.fillName = pet.name;
         }
         row.slot = "pasture";
+        row.preserved = ref.preserve;
         row.labor = 9;
         row.bestName = pet.name;
         row.bestGuid = pet.guid;

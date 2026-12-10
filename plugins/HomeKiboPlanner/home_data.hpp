@@ -603,6 +603,7 @@ struct PlanRow {
     bool refundPriority{};
     bool empty{};
     bool vacancyConfirmed{};
+    bool preserved{};
     // Dispatchable rows carry the identifiers the game request needs: the
     // building guid as the game reports it (a 32-bit id) and the Kibo guid as an
     // exact decimal string, because 64-bit ids do not survive a double.
@@ -630,6 +631,7 @@ inline bool SamePastureOutput(const PlanRow& row) {
 inline constexpr double kEfficiencyTolerance = 1e-9;
 
 inline bool IsOptimal(const PlanRow& row) {
+    if (row.preserved) return false;
     return (!row.currentGuid.empty() && row.currentGuid == row.bestGuid) || SamePastureOutput(row);
 }
 
@@ -638,6 +640,7 @@ struct PlanOptions {
     int mill{};
     int hatch{};
     int preferRefund{};
+    int preserveRanch{1};
     bool operator==(const PlanOptions&) const = default;
 };
 
@@ -662,6 +665,7 @@ struct Snapshot {
     int limit{};
     // Grazing slots the home level unlocks; the manager slot is separate.
     int pastureLimit{};
+    bool preserveRanch{};
     std::vector<PlanRow> rows;
     std::vector<SlotWithdrawal> withdrawals;
     int matchedBuilds{};

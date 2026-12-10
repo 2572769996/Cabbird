@@ -5,6 +5,7 @@
 
 #include <charconv>
 #include <cstdio>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -200,7 +201,7 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
     // GUIDs are removed from `available` while this list is being built.
     for (const auto* rowPointer : orderedRows) {
         const auto& row = *rowPointer;
-        if (row.labor <= 0 || row.bestGuid.empty() || IsOptimal(row)) continue;
+        if (row.preserved || row.labor <= 0 || row.bestGuid.empty() || IsOptimal(row)) continue;
         const bool ranch = row.slot == "ranch-manager" || row.slot == "pasture";
         const bool gather = row.slot == "collect" && HasGatherPlacement(row.buildId);
         const bool crop = row.slot == "plant" || row.slot == "water" || row.slot == "harvest";
@@ -270,6 +271,7 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
         step.sourceRanchBlock = sourceRanchBlock;
         step.sourceRanchSlot = sourceRanchSlot;
         step.ranchSlot = row.ranchSlot;
+        step.preserveRanch = snapshot.preserveRanch;
         step.ranchBlock = row.block;
         step.replace = replace;
         step.cropLabor = row.slot == "plant" ? 1001 : row.slot == "water" ? 1002
@@ -427,8 +429,9 @@ bool PetStatus(const CabbirdIl2CppApiV1& api, const std::string& petGuid, std::s
     return RunScript(api, script.c_str(), output, error) && ReadReply(output, error, "hub-status");
 }
 
-bool RanchPlace(const CabbirdIl2CppApiV1& api, unsigned block, int slot, const std::string& petGuid,
-                std::string& output, std::string& error) {
+static bool RunRanchPlacement(const CabbirdIl2CppApiV1& api, unsigned block, int slot,
+                              const std::string& petGuid, bool preserveRanch, bool preflightOnly,
+                              std::string& output, std::string& error) {
     if (block == 0 || slot < 0 || !ValidGuid(petGuid)) {
         error = "step";
         return false;
@@ -436,7 +439,21 @@ bool RanchPlace(const CabbirdIl2CppApiV1& api, unsigned block, int slot, const s
     auto script = Expand(kRanchPlaceLua, "{BLOCK}", Number(block));
     script = Expand(script, "{SLOT}", std::to_string(slot));
     script = Expand(script, "{PET}", petGuid);
+    script = Expand(script, "{PRESERVE_RANCH}", preserveRanch ? "true" : "false");
+    script = Expand(script, "{PREFLIGHT_ONLY}", preflightOnly ? "true" : "false");
     return RunScript(api, script.c_str(), output, error) && ReadReply(output, error, "ranch");
+}
+
+bool RanchPlace(const CabbirdIl2CppApiV1& api, unsigned block, int slot, const std::string& petGuid,
+                std::string& output, std::string& error, bool preserveRanch) {
+    return RunRanchPlacement(api, block, slot, petGuid, preserveRanch, false, output, error);
+}
+
+bool RanchPlacementPreflight(const CabbirdIl2CppApiV1& api, const DispatchStep& step,
+                             std::string& error) {
+    std::string output;
+    return RunRanchPlacement(api, static_cast<unsigned>(step.ranchBlock), step.ranchSlot,
+                             step.petGuid, true, true, output, error);
 }
 
 bool RanchVerify(const CabbirdIl2CppApiV1& api, unsigned block, int slot,

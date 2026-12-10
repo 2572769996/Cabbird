@@ -109,7 +109,9 @@ json ToolList() {
                           {"lean", {{"type", "boolean"}}},
                           {"mill", {{"type", "boolean"}}},
                           {"hatch", {{"type", "boolean"}}},
-                          {"preferRefund", {{"type", "boolean"}}}},
+                          {"preferRefund", {{"type", "boolean"}}},
+                          {"preserveRanch", {{"type", "boolean"},
+                                             {"description", "Keep current Kibo in grazing slots."}}}},
                           json::array({"lean", "mill", "hatch"}))}});
     return tools;
 }
@@ -166,7 +168,8 @@ json StatusJson(const PlannerView& view) {
             {"failure", view.failure},
             {"snapshot", SnapshotSummary(view.snapshot)},
             {"schedule", {{"lean", view.options.lean != 0}, {"mill", view.options.mill != 0},
-                          {"hatch", view.options.hatch != 0}, {"preferRefund", view.options.preferRefund != 0}}},
+                          {"hatch", view.options.hatch != 0}, {"preferRefund", view.options.preferRefund != 0},
+                          {"preserveRanch", view.options.preserveRanch != 0}}},
             {"dispatch", std::move(dispatch)}};
 }
 
@@ -184,6 +187,7 @@ json PlanRowJson(const PlanRow& row) {
             {"recommendedRefundPercent", row.bestRefundPercent},
             {"currentRefundPercent", row.currentRefundPercent},
             {"gain", gain},
+            {"preserved", row.preserved},
             {"optimal", IsOptimal(row)}};
 }
 
@@ -260,10 +264,13 @@ json CallTool(std::string_view name, const json& arguments, PlannerControl& cont
         }
         if (arguments.contains("preferRefund") && !arguments["preferRefund"].is_boolean())
             return ToolResult("preferRefund must be a boolean", true);
-        const bool preferRefund = arguments.contains("preferRefund")
-            ? arguments["preferRefund"].get<bool>() : control.Read().options.preferRefund != 0;
+        if (arguments.contains("preserveRanch") && !arguments["preserveRanch"].is_boolean())
+            return ToolResult("preserveRanch must be a boolean", true);
+        const auto current = control.Read().options;
         const PlanOptions options{arguments["lean"].get<bool>(), arguments["mill"].get<bool>(),
-                                  arguments["hatch"].get<bool>(), preferRefund};
+                                  arguments["hatch"].get<bool>(),
+                                  arguments.value("preferRefund", current.preferRefund != 0),
+                                  arguments.value("preserveRanch", current.preserveRanch != 0)};
         return control.Configure(options)
             ? ToolResult("accepted; poll home_status for the refreshed schedule", false)
             : ToolResult("schedule change rejected", true);
