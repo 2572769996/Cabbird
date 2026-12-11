@@ -450,6 +450,38 @@ void ReleaseD3D11RenderTarget(EmbeddedState& state) noexcept {
     state.d3d11_render_target.Reset();
 }
 
+void SelectSwapChain(EmbeddedState& state, IDXGISwapChain* const swap_chain) noexcept {
+    void* const* const bridge = g_bridge_vtable.load(std::memory_order_acquire);
+    state.source_swap_chain_owned = bridge == nullptr ||
+        *reinterpret_cast<void* const* const*>(swap_chain) != bridge;
+    if (state.source_swap_chain_owned) swap_chain->AddRef();
+    state.source_swap_chain = swap_chain;
+}
+
+// Takes the state's reference, if it holds one.
+Microsoft::WRL::ComPtr<IDXGISwapChain> RetireSwapChain(EmbeddedState& state) noexcept {
+    Microsoft::WRL::ComPtr<IDXGISwapChain> retired;
+    auto* const swap_chain = std::exchange(state.source_swap_chain, nullptr);
+    if (std::exchange(state.source_swap_chain_owned, false)) retired.Attach(swap_chain);
+    return retired;
+}
+
+// A chain that replaced a borrowed one can be allocated at the same address.
+// `device` is the one the chain belongs to now.
+bool BorrowedSourceChanged(const EmbeddedState& state, ID3D11Device* const device) {
+    if (state.source_swap_chain_owned || state.source_swap_chain == nullptr) return false;
+    DXGI_SWAP_CHAIN_DESC description{};
+    if (FAILED(state.source_swap_chain->GetDesc(&description)) ||
+        description.OutputWindow != state.window) return true;
+    if (device == nullptr || state.d3d11_device == nullptr) return true;
+    if (device == state.d3d11_device) return false;
+    Microsoft::WRL::ComPtr<IUnknown> current;
+    Microsoft::WRL::ComPtr<IUnknown> selected;
+    return FAILED(device->QueryInterface(IID_PPV_ARGS(&current))) ||
+        FAILED(state.d3d11_device->QueryInterface(IID_PPV_ARGS(&selected))) ||
+        current != selected;
+}
+
 enum class SwapChainRetargetResult { Rejected, Rebuild, Retargeted };
 
 struct SwapChainTarget final {
@@ -493,8 +525,8 @@ SwapChainRetargetResult RetargetSwapChain(
     // so accepting/reading the notice survives an ordinary chain replacement.
     target.render_target.Reset();
     ReleaseD3D11RenderTarget(state);
-    candidate->AddRef();
-    retired_source.Attach(std::exchange(state.source_swap_chain, candidate));
+    retired_source = RetireSwapChain(state);
+    SelectSwapChain(state, candidate);
     state.render_target_format = target.description.BufferDesc.Format;
     state.selected_area = target.area;
     // The completed draw data still owns this UI generation. Replay checks the
@@ -533,8 +565,7 @@ bool InitializeGraphicsD3D11(
     device->AddRef();
     state.d3d11_device = device;
     device->GetImmediateContext(&state.d3d11_context);
-    swap_chain->AddRef();
-    state.source_swap_chain = swap_chain;
+    SelectSwapChain(state, swap_chain);
     state.window = description.OutputWindow;
     state.render_target_format = description.BufferDesc.Format;
     state.selected_area = prepared_target->area;
@@ -664,7 +695,7 @@ bool ReleaseGraphics(
     Release(state.d3d11_device);
     state.render_api = EmbeddedRenderApi::None;
     Release(state.swap_chain);
-    Release(state.source_swap_chain);
+    RetireSwapChain(state).Reset();
     state.window = nullptr;
     state.render_target_format = DXGI_FORMAT_UNKNOWN;
     state.selected_area = 0;
@@ -673,7 +704,14 @@ bool ReleaseGraphics(
 
 void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     auto* state = g_state.load(std::memory_order_acquire);
-    if (state == nullptr || (flags & DXGI_PRESENT_TEST) != 0) return;
+    if (state == nullptr || swap_chain == nullptr || (flags & DXGI_PRESENT_TEST) != 0) return;
+    // Like retired_source below, released after every lock.
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    if (g_bridge_vtable.load(std::memory_order_acquire) != nullptr) {
+        // OptiScaler presents its D3D12 output too, possibly from its own thread.
+        // It can never be drawn on, so it must not compete for the render lock.
+        if (FAILED(swap_chain->GetDevice(IID_PPV_ARGS(&device)))) return;
+    }
     const bool sampled = state->performance.SampleRender();
     PerformanceTimer total_timer(
         state->performance, EmbeddedPerformanceStage::RenderTotal, sampled);
@@ -718,13 +756,16 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         if (result == SwapChainRetargetResult::Rebuild) {
             // Retain this reference even if teardown is deferred: the old
             // generation still owns its resources until its callbacks drain.
-            retired_source = state->source_swap_chain;
+            if (state->source_swap_chain_owned) retired_source = state->source_swap_chain;
             if (!ReleaseGraphics(*state, RendererLifecycle::Cold)) return;
             prepared_target = &target;
         }
+    } else if (lifecycle == RendererLifecycle::Ready && BorrowedSourceChanged(*state, device.Get())) {
+        if (!ReleaseGraphics(*state, RendererLifecycle::Cold)) return;
     }
     if (state->renderer.load() != RendererLifecycle::Ready) {
-        if (state->source_swap_chain != swap_chain && retired_source == nullptr) {
+        if (state->source_swap_chain_owned && state->source_swap_chain != swap_chain &&
+            retired_source == nullptr) {
             retired_source = state->source_swap_chain;
         }
         if (!InitializeGraphics(*state, swap_chain, prepared_target)) return;

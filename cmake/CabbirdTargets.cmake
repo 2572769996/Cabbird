@@ -78,6 +78,7 @@ set(CABBIRD_CORE_SOURCES
     src/core/status.cpp
     src/render/dx11/overlay.cpp
     src/render/dx11/embedded_discovery.cpp
+    src/render/dx11/embedded_proxy_swap_chain.cpp
     src/render/dx11/embedded_bridge.cpp
     src/render/dx11/embedded_renderer.cpp
     src/render/dx11/embedded_input.cpp
