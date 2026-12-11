@@ -6,7 +6,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <cwchar>
 #include <string_view>
 
@@ -20,6 +19,8 @@ constexpr std::string_view kBridgeTypeName = ".?AVDx11wDx12SC@@";
 constexpr std::size_t kTypeNameOffset = 16;
 // IDXGISwapChain3::ResizeBuffers1, the highest slot the renderer hooks.
 constexpr std::size_t kLastSlot = 39;
+// The NT headers must lie in the first page, the only part of an image sure to be mapped.
+constexpr std::size_t kHeaderPage = 4096;
 // OptiScaler is about 26 MB; anything far larger cannot be it.
 constexpr std::size_t kMaximumImageSize = 128U * 1024U * 1024U;
 
@@ -43,7 +44,8 @@ struct Image final {
 bool ReadImage(const HMODULE module, Image& image) noexcept {
     const auto* const base = reinterpret_cast<const std::byte*>(module);
     const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        static_cast<std::size_t>(dos->e_lfanew) > kHeaderPage - sizeof(IMAGE_NT_HEADERS64)) return false;
     const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE ||
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
@@ -51,15 +53,10 @@ bool ReadImage(const HMODULE module, Image& image) noexcept {
     image.size = nt->OptionalHeader.SizeOfImage;
     image.sections = IMAGE_FIRST_SECTION(nt);
     image.section_count = nt->FileHeader.NumberOfSections;
-    return image.size <= kMaximumImageSize;
-}
-
-bool Readable(const void* const address, const std::size_t size) noexcept {
-    MEMORY_BASIC_INFORMATION region{};
-    if (VirtualQuery(address, &region, sizeof(region)) == 0 || region.State != MEM_COMMIT ||
-        (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
-    const auto end = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
-    return end - reinterpret_cast<std::uintptr_t>(address) >= size;
+    const std::size_t headers = nt->OptionalHeader.SizeOfHeaders;
+    const auto section_end = static_cast<std::size_t>(
+        reinterpret_cast<const std::byte*>(image.sections + image.section_count) - base);
+    return image.size <= kMaximumImageSize && headers <= image.size && section_end <= headers;
 }
 
 // Visits the committed parts of every data section.
@@ -79,7 +76,9 @@ bool VisitData(const Image& image, const Visit& visit) noexcept {
             const auto available = static_cast<std::size_t>(
                 static_cast<const std::byte*>(region.BaseAddress) + region.RegionSize - cursor);
             const std::size_t size = available < left ? available : left;
-            if (Readable(cursor, size) && visit(cursor, size)) return true;
+            if (region.State == MEM_COMMIT &&
+                (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 &&
+                visit(cursor, size)) return true;
             cursor += size;
             left -= size;
         }
@@ -137,9 +136,11 @@ void* const* FindVtable(const Image& image) noexcept {
         for (std::size_t at = 0; at + kNeeded <= size; at += sizeof(void*)) {
             auto* const slots = reinterpret_cast<void* const*>(data + at);
             if (slots[0] != locator) continue;
-            for (std::size_t slot = 1; slot <= kLastSlot + 1; ++slot) {
-                if (!Executable(image, slots[slot])) return false;
+            bool functions = true;
+            for (std::size_t slot = 1; functions && slot <= kLastSlot + 1; ++slot) {
+                functions = Executable(image, slots[slot]);
             }
+            if (!functions) continue;
             table = slots + 1;
             return true;
         }
@@ -161,22 +162,22 @@ void* const* FindVtableGuarded(const HMODULE module) noexcept {
 
 }  // namespace
 
-void* const* FindOptiScalerBridgeVtable() noexcept {
+OptiScalerBridge FindOptiScalerBridge() noexcept {
     // OptiScaler is loaded from the game folder under whichever system DLL
     // name the user picked, so the folder identifies it and the name does not.
     // Subfolders hold the anti-cheat and the game's plugins, never OptiScaler.
     std::array<wchar_t, 1024> folder{};
     const DWORD length = GetModuleFileNameW(
         nullptr, folder.data(), static_cast<DWORD>(folder.size()));
-    if (length == 0 || length >= folder.size()) return nullptr;
+    if (length == 0 || length >= folder.size()) return {};
     wchar_t* const separator = std::wcsrchr(folder.data(), L'\\');
-    if (separator == nullptr) return nullptr;
+    if (separator == nullptr) return {};
     const auto folder_length = static_cast<std::size_t>(separator - folder.data()) + 1;
 
     std::array<HMODULE, 1024> modules{};
     DWORD needed{};
     if (!K32EnumProcessModules(GetCurrentProcess(), modules.data(),
-            static_cast<DWORD>(sizeof(modules)), &needed)) return nullptr;
+            static_cast<DWORD>(sizeof(modules)), &needed)) return {};
     std::size_t count = needed / sizeof(HMODULE);
     if (count > modules.size()) count = modules.size();
     // The first module is the game's executable.
@@ -193,10 +194,10 @@ void* const* FindOptiScalerBridgeVtable() noexcept {
                 reinterpret_cast<LPCWSTR>(modules[index]), &held)) continue;
         void* const* const table = FindVtableGuarded(held);
         // A matching module stays held: its functions are about to be hooked.
-        if (table != nullptr) return table;
+        if (table != nullptr) return {table, held};
         FreeLibrary(held);
     }
-    return nullptr;
+    return {};
 }
 
 }  // namespace cabbird::embedded
