@@ -12,6 +12,7 @@
 #include "cabbird/unity_adapter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -91,6 +92,8 @@ struct HookOriginals final {
 HookOriginals g_dxgi;
 // The game-facing chain OptiScaler supplies during frame generation.
 HookOriginals g_proxy;
+// The module of that chain's class; only the platform worker touches this.
+HMODULE g_bridge_module{};
 std::atomic<std::uint64_t> g_proxy_presents{};
 std::atomic<std::uint64_t> g_game_ticks{};
 cabbird::ThreadLocalScalar<bool> g_present_active;
@@ -477,52 +480,84 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers1(
     return result;
 }
 
+struct HookRequest final {
+    const char* label;
+    void* target;
+    void* detour;
+    void** original;
+};
+
+enum class HookSetResult { Installed, RolledBack, Stuck };
+
+// Installs all four hooks or none. Both sets belong to one owner, so a hook left
+// behind by one set would be switched on together with the other.
+HookSetResult InstallHookSet(const std::array<HookRequest, 4>& hooks) {
+    std::size_t created{};
+    while (created < hooks.size() && g_hooks->Create(
+            std::string(kRendererHookOwner), kRendererHookGeneration, hooks[created].label,
+            hooks[created].target, hooks[created].detour, hooks[created].original)) ++created;
+    if (created == hooks.size() &&
+        g_hooks->EnableOwner(kRendererHookOwner, kRendererHookGeneration)) {
+        return HookSetResult::Installed;
+    }
+    auto result = HookSetResult::RolledBack;
+    while (created != 0) {
+        const HookRequest& hook = hooks[--created];
+        if (g_hooks->Remove(kRendererHookOwner, kRendererHookGeneration, hook.target)) {
+            *hook.original = nullptr;
+        } else {
+            result = HookSetResult::Stuck;
+        }
+    }
+    return result;
+}
+
 // The four DXGI targets every Direct3D version shares.
 bool InstallDxgiHooks() {
     const HookTargets targets = DiscoverD3D11HookTargets();
     if (!targets) return false;
-    return g_hooks->Create(
-            std::string(kRendererHookOwner), kRendererHookGeneration, "present",
-            targets.present, reinterpret_cast<void*>(&HookPresent<g_dxgi>),
-            reinterpret_cast<void**>(&g_dxgi.present)) &&
-        g_hooks->Create(
-            std::string(kRendererHookOwner), kRendererHookGeneration, "resize-buffers",
-            targets.resize_buffers, reinterpret_cast<void*>(&HookResizeBuffers<g_dxgi>),
-            reinterpret_cast<void**>(&g_dxgi.resize_buffers)) &&
-        g_hooks->Create(
-            std::string(kRendererHookOwner), kRendererHookGeneration, "resize-buffers1",
-            targets.resize_buffers1, reinterpret_cast<void*>(&HookResizeBuffers1<g_dxgi>),
-            reinterpret_cast<void**>(&g_dxgi.resize_buffers1)) &&
-        g_hooks->Create(
-            std::string(kRendererHookOwner), kRendererHookGeneration, "present1",
-            targets.present1, reinterpret_cast<void*>(&HookPresent1<g_dxgi>),
-            reinterpret_cast<void**>(&g_dxgi.present1)) &&
-        g_hooks->EnableOwner(kRendererHookOwner, kRendererHookGeneration);
+    return InstallHookSet({{
+        {"present", targets.present, reinterpret_cast<void*>(&HookPresent<g_dxgi>),
+            reinterpret_cast<void**>(&g_dxgi.present)},
+        {"resize-buffers", targets.resize_buffers,
+            reinterpret_cast<void*>(&HookResizeBuffers<g_dxgi>),
+            reinterpret_cast<void**>(&g_dxgi.resize_buffers)},
+        {"resize-buffers1", targets.resize_buffers1,
+            reinterpret_cast<void*>(&HookResizeBuffers1<g_dxgi>),
+            reinterpret_cast<void**>(&g_dxgi.resize_buffers1)},
+        {"present1", targets.present1, reinterpret_cast<void*>(&HookPresent1<g_dxgi>),
+            reinterpret_cast<void**>(&g_dxgi.present1)},
+    }}) == HookSetResult::Installed;
+}
+
+void ReleaseBridgeModule() noexcept {
+    if (auto* const module = std::exchange(g_bridge_module, nullptr)) FreeLibrary(module);
 }
 
 // With OptiScaler's frame generation bridge the DXGI targets only present a D3D12 chain,
 // which the overlay rejects. The chain the game itself presents is still D3D11.
-bool InstallBridgeHooks(void* const* const bridge) {
-    g_bridge_vtable.store(bridge, std::memory_order_release);
-    const bool hooked = g_hooks->Create(
-            std::string(kRendererHookOwner), kRendererHookGeneration, "proxy-present",
-            bridge[8], reinterpret_cast<void*>(&HookPresent<g_proxy>),
-            reinterpret_cast<void**>(&g_proxy.present)) &&
-        g_hooks->Create(
-            std::string(kRendererHookOwner), kRendererHookGeneration, "proxy-resize-buffers",
-            bridge[13], reinterpret_cast<void*>(&HookResizeBuffers<g_proxy>),
-            reinterpret_cast<void**>(&g_proxy.resize_buffers)) &&
-        g_hooks->Create(
-            std::string(kRendererHookOwner), kRendererHookGeneration, "proxy-resize-buffers1",
-            bridge[39], reinterpret_cast<void*>(&HookResizeBuffers1<g_proxy>),
-            reinterpret_cast<void**>(&g_proxy.resize_buffers1)) &&
-        g_hooks->Create(
-            std::string(kRendererHookOwner), kRendererHookGeneration, "proxy-present1",
-            bridge[22], reinterpret_cast<void*>(&HookPresent1<g_proxy>),
-            reinterpret_cast<void**>(&g_proxy.present1)) &&
-        g_hooks->EnableOwner(kRendererHookOwner, kRendererHookGeneration);
-    if (!hooked) g_bridge_vtable.store(nullptr, std::memory_order_release);
-    return hooked;
+bool InstallBridgeHooks(const OptiScalerBridge& bridge) {
+    auto* const table = bridge.vtable;
+    g_bridge_module = bridge.module;
+    g_bridge_vtable.store(table, std::memory_order_release);
+    const auto result = InstallHookSet({{
+        {"proxy-present", table[8], reinterpret_cast<void*>(&HookPresent<g_proxy>),
+            reinterpret_cast<void**>(&g_proxy.present)},
+        {"proxy-resize-buffers", table[13], reinterpret_cast<void*>(&HookResizeBuffers<g_proxy>),
+            reinterpret_cast<void**>(&g_proxy.resize_buffers)},
+        {"proxy-resize-buffers1", table[39],
+            reinterpret_cast<void*>(&HookResizeBuffers1<g_proxy>),
+            reinterpret_cast<void**>(&g_proxy.resize_buffers1)},
+        {"proxy-present1", table[22], reinterpret_cast<void*>(&HookPresent1<g_proxy>),
+            reinterpret_cast<void**>(&g_proxy.present1)},
+    }});
+    // A hook that could not be taken back may still present the chain, which must
+    // then stay known as borrowed.
+    if (result == HookSetResult::RolledBack) {
+        g_bridge_vtable.store(nullptr, std::memory_order_release);
+        ReleaseBridgeModule();
+    }
+    return result == HookSetResult::Installed;
 }
 
 // Decides when the DXGI probe may run next to OptiScaler.
@@ -551,7 +586,7 @@ public:
     }
 
 private:
-    std::uint64_t presents_{};
+    std::uint64_t presents_{g_proxy_presents.load(std::memory_order_relaxed)};
     std::uint64_t ticks_{g_game_ticks.load(std::memory_order_relaxed)};
     std::chrono::steady_clock::time_point no_clock_{std::chrono::steady_clock::now() + kNoClock};
 };
@@ -559,8 +594,8 @@ private:
 bool InstallHooks(bool& proxy_hooked, bool& dxgi_deferred) {
     if (g_hooks != nullptr) return false;
     g_hooks = std::make_unique<cabbird::HookManager>(cabbird::CreateMinHookBackend());
-    void* const* const bridge = FindOptiScalerBridgeVtable();
-    if (bridge == nullptr) {
+    const OptiScalerBridge bridge = FindOptiScalerBridge();
+    if (bridge.vtable == nullptr) {
         return InstallDxgiHooks();
     }
     proxy_hooked = InstallBridgeHooks(bridge);
@@ -599,6 +634,8 @@ bool InstallHooks(bool& proxy_hooked, bool& dxgi_deferred) {
     g_dxgi = {};
     g_proxy = {};
     g_bridge_vtable.store(nullptr, std::memory_order_release);
+    g_proxy_presents.store(0, std::memory_order_relaxed);
+    g_game_ticks.store(0, std::memory_order_relaxed);
     return true;
 }
 
@@ -806,6 +843,8 @@ void RunEmbeddedPlatform(
                     return;
                 }
             }
+            // Only now: the graphics objects released above can be OptiScaler's own.
+            ReleaseBridgeModule();
             {
                 std::scoped_lock plugin_lock(*state.plugin_mutex);
                 if (state.plugins_loaded && state.plugins != nullptr) {
