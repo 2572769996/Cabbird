@@ -42,6 +42,7 @@ struct PluginState {
     CabbirdGenerationHandleV1 window{}, cleanup{};
     CabbirdIl2CppClassV1* target{};
     const CabbirdMethodInfoV1* find{};
+    const CabbirdMethodInfoV1* alive{};
     std::array<Field*, kFields.size()> fields{};
     std::vector<Owned> owned; // Game only; instances are held through GC handles.
     std::chrono::steady_clock::time_point next_scan{};
@@ -94,8 +95,28 @@ bool Bind(PluginState& c, const CabbirdIl2CppApiV2& api) {
     if (!Succeeded(c.metadata->resolve_method(c.metadata->user,&request,&result)) || !find ||
         runtime.TypeName(api.v1.il2cpp_method_get_return_type(find))!="UnityEngine.Object[]" ||
         !(api.v1.il2cpp_method_get_flags(find,&implementation)&0x10U)) return false;
-    c.target=target;c.find=find;c.fields=fields;c.bound=true;
+    const CabbirdStringViewV1 alive_parameters[]{StringView("UnityEngine.Object")};
+    const CabbirdUnityMethodRequestV1 alive_request{sizeof(alive_request),CABBIRD_UNITY_METHOD_V1_STATIC,
+        StringView("GameAssembly.dll"),StringView("UnityEngine.Object"),StringView("op_Implicit"),
+        StringView("System.Boolean"),alive_parameters,std::size(alive_parameters)};
+    CabbirdUnityMethodResultV1 alive_result{sizeof(alive_result)};
+    auto* alive=runtime.FindMethodBySignature(unity_object,"op_Implicit",{"UnityEngine.Object"});
+    std::uint32_t alive_implementation{};
+    if (!Succeeded(c.metadata->resolve_method(c.metadata->user,&alive_request,&alive_result)) || !alive ||
+        runtime.TypeName(api.v1.il2cpp_method_get_return_type(alive))!="System.Boolean" ||
+        !(api.v1.il2cpp_method_get_flags(alive,&alive_implementation)&0x10U)) return false;
+    c.target=target;c.find=find;c.alive=alive;c.fields=fields;c.bound=true;
     return true;
+}
+
+bool IsAlive(const PluginState& c,const CabbirdIl2CppApiV2& api,Object* object) {
+    if (!object || !c.alive || !api.v1.il2cpp_object_unbox) return false;
+    Runtime runtime(api.v1);
+    void* arguments[]{object};
+    Object* boxed{};
+    if (!runtime.Invoke(c.alive,nullptr,arguments,&boxed) || !boxed) return false;
+    const auto* flag=static_cast<const std::uint8_t*>(api.v1.il2cpp_object_unbox(boxed));
+    return flag!=nullptr && *flag!=0;
 }
 
 bool Discover(PluginState& c,const CabbirdIl2CppApiV2& api) {
@@ -112,7 +133,7 @@ bool Discover(PluginState& c,const CabbirdIl2CppApiV2& api) {
     for (std::uint32_t index{};index<count;++index) {
         Object* object{};
         if (!runtime.ArrayReferenceAt(array,index,&object)) return false;
-        if (!object) continue;
+        if (!object || !IsAlive(c,api,object)) continue;
         if (api.v1.il2cpp_object_get_class(object)!=c.target) return false;
         if (std::any_of(c.owned.begin(),c.owned.end(),[&](const Owned& value) {
             return api.v1.il2cpp_gchandle_get_target(value.root)==object;
@@ -130,10 +151,19 @@ bool Discover(PluginState& c,const CabbirdIl2CppApiV2& api) {
     return true;
 }
 
-bool ApplyOwned(PluginState& c,const CabbirdIl2CppApiV2& api) {
-    for (auto& value:c.owned) {
+bool ApplyOwned(PluginState& c,const CabbirdIl2CppApiV2& api,bool& stale) {
+    stale=false;
+    for (std::size_t index{};index<c.owned.size();) {
+        auto& value=c.owned[index];
         auto* object=api.v1.il2cpp_gchandle_get_target(value.root);
         if (!object || api.v1.il2cpp_object_get_class(object)!=c.target) return false;
+        if (!IsAlive(c,api,object)) {
+            api.v1.il2cpp_gchandle_free(value.root);
+            c.owned[index]=c.owned.back();
+            c.owned.pop_back();
+            stale=true;
+            continue;
+        }
         for (std::size_t i{};i<c.fields.size();++i) {
             float current{};api.v1.il2cpp_field_get_value(object,c.fields[i],&current);
             if (!std::isfinite(current)) return false;
@@ -144,6 +174,7 @@ bool ApplyOwned(PluginState& c,const CabbirdIl2CppApiV2& api) {
                 float zero{};api.il2cpp_field_set_value(object,c.fields[i],&zero);
             }
         }
+        ++index;
     }
     return true;
 }
@@ -153,10 +184,12 @@ bool RestoreOwned(PluginState& c,const CabbirdIl2CppApiV2& api) {
         auto& value=c.owned.back();
         auto* object=api.v1.il2cpp_gchandle_get_target(value.root);
         if (!object || api.v1.il2cpp_object_get_class(object)!=c.target) return false;
-        for (std::size_t i{};i<c.fields.size();++i) if (value.changed[i]) {
-            float current{};api.v1.il2cpp_field_get_value(object,c.fields[i],&current);
-            if (current==0.f) api.il2cpp_field_set_value(object,c.fields[i],&value.original[i]);
-            value.changed[i]=false; // Preserve another owner's newer value.
+        if (IsAlive(c,api,object)) {
+            for (std::size_t i{};i<c.fields.size();++i) if (value.changed[i]) {
+                float current{};api.v1.il2cpp_field_get_value(object,c.fields[i],&current);
+                if (current==0.f) api.il2cpp_field_set_value(object,c.fields[i],&value.original[i]);
+                value.changed[i]=false; // Preserve another owner's newer value.
+            }
         }
         api.v1.il2cpp_gchandle_free(value.root);
         c.owned.pop_back();
@@ -179,9 +212,24 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw,const CabbirdIl2CppApiV2* api) noexc
             }
             c.next_scan=now+std::chrono::milliseconds(c.owned.empty()?500:3000);
         }
-        if (ApplyOwned(c,*api)) return Ok();
-        c.next_scan={};
-        return Status(CABBIRD_STATUS_V1_FAILED);
+        bool stale{};
+        if (!ApplyOwned(c,*api,stale)) {
+            c.next_scan={};
+            return Status(CABBIRD_STATUS_V1_FAILED);
+        }
+        if (stale) {
+            c.next_scan={};
+            if (Discover(c,*api)) {
+                c.next_scan=now+std::chrono::milliseconds(c.owned.empty()?500:3000);
+                stale=false;
+                if (!ApplyOwned(c,*api,stale)) {
+                    c.next_scan={};
+                    return Status(CABBIRD_STATUS_V1_FAILED);
+                }
+                if (stale) c.next_scan={};
+            }
+        }
+        return Ok();
     } catch (...) {return Status(CABBIRD_STATUS_V1_FAILED);}
 }
 

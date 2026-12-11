@@ -337,17 +337,25 @@ public:
         }
 
         entry->resource_token.store(token, std::memory_order_release);
-        if (!entry->active.load(std::memory_order_acquire)) {
-            Deactivate(entry->handle);
-            return {HotkeyRegistrationStatus::ScopeUnavailable, {}, std::nullopt};
-        }
-        entry->registered.store(true, std::memory_order_release);
-        if (!entry->active.load(std::memory_order_acquire)) {
-            Deactivate(entry->handle);
-            return {HotkeyRegistrationStatus::ScopeUnavailable, {}, std::nullopt};
-        }
-        if (!entry->counted_as_active.exchange(true, std::memory_order_acq_rel)) {
-            active_hotkey_count_.fetch_add(1, std::memory_order_release);
+        {
+            std::scoped_lock lock(mutex_);
+            const auto found = hotkeys_.find(entry->handle.value);
+            if (found == hotkeys_.end() || found->second.get() != entry.get() ||
+                !entry->active.load(std::memory_order_acquire)) {
+                if (found != hotkeys_.end() && found->second.get() == entry.get()) {
+                    entry->active.store(false, std::memory_order_release);
+                    entry->registered.store(false, std::memory_order_release);
+                    if (entry->counted_as_active.exchange(false, std::memory_order_acq_rel)) {
+                        active_hotkey_count_.fetch_sub(1, std::memory_order_release);
+                    }
+                    hotkeys_.erase(found);
+                }
+                return {HotkeyRegistrationStatus::ScopeUnavailable, {}, std::nullopt};
+            }
+            entry->registered.store(true, std::memory_order_release);
+            if (!entry->counted_as_active.exchange(true, std::memory_order_acq_rel)) {
+                active_hotkey_count_.fetch_add(1, std::memory_order_release);
+            }
         }
 
         return {HotkeyRegistrationStatus::Registered, entry->handle, std::nullopt};
@@ -457,6 +465,8 @@ private:
         std::atomic<std::uint64_t> resource_token{};
     };
 
+    // Opens the full-key polling window for subsequent frames; a cold one-shot
+    // call after idle returns the latest published snapshot without blocking.
     void RecordSnapshotQuery() const noexcept {
         snapshot_poll_deadline_ms_.store(
             NowMilliseconds() + kSnapshotDemandWindowMs, std::memory_order_release);

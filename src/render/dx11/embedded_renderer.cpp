@@ -603,6 +603,7 @@ bool InitializeGraphics(
 bool ReleaseGraphics(
     EmbeddedState& state, RendererLifecycle final_state, bool force_release) {
     state.completed_ui_frame = false;
+    state.imgui_frame_skipped.store(false, std::memory_order_release);
     state.last_source_present = {};
     state.renderer = final_state;
     if (state.imgui_context != nullptr &&
@@ -822,6 +823,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     const bool skip_imgui_frame = !probing && cabbird::HostUiAllHidden() &&
         !state->plugins->HasHiddenRenderWork();
     if (skip_imgui_frame) {
+        state->imgui_frame_skipped.store(true, std::memory_order_release);
         if (state->menu_cursor_active) UpdateMenuCursor(*state, false);
         auto phase_started = sampled ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
@@ -866,6 +868,13 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
     }
     const auto frame_begin_started = sampled ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};
+    if (state->imgui_frame_skipped.load(std::memory_order_acquire)) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.ClearEventsQueue();
+        io.ClearInputKeys();
+        io.ClearInputMouse();
+        state->imgui_frame_skipped.store(false, std::memory_order_release);
+    }
     UpdateMenuCursor(*state, cabbird::HostUiMenusCaptureMouse());
     ImGui_ImplWin32_NewFrame();
     FeedPolledInput(*state);
