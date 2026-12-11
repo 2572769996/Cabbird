@@ -1,6 +1,6 @@
 # 内建插件
 
-当前运行包包含 44 个内建插件，其中 42 个为普通功能，2 个仅在开发者模式下显示。内建功能分别打包为独立插件，版本以各插件的 `manifest.json` 为准，默认全部停用。先在插件管理器中加载插件；窗口内另有“启用”开关的功能，还需打开该开关。
+当前源码构建包含 49 个内建插件，其中 47 个为普通功能，2 个仅在开发者模式下显示。内建功能分别打包为独立插件，历史 Release 以实际包为准。先在插件管理器中加载插件；窗口内另有“启用”开关的功能，还需打开该开关。
 关闭窗口不会停用插件，停止或卸载请使用插件管理器。
 
 | 插件 | 插件 ID | 作者 | 功能 |
@@ -13,18 +13,23 @@
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya / CarolBicsi | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
 | 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador / CarolBicsi | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
 | 宿舍外观外穿（Dorm Outfit） | `cabbird.dorm-outfit` | Sakuya, CarolBicsi | 在大世界显示宿舍外观；部分衣物僵硬、穿模和脚部变形问题仍未解决 |
+| 特殊宿舍外观（Special Dorm Outfit） | `cabbird.special-dorm-outfit` | Lazarites | 小玉、米砂的专用外观和服饰动作，日服效果待验证 |
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
 | 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环（可保留一滴血、保护稀有种）、无限冲刺和奇波擂台（对战 NPC） |
 | 外观工具（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 分类探索与目标指引，原生副本领奖按本次限制和体力选择不超过优先值的倍率 |
 | Lua 脚本（Lua Console） | `cabbird.lua-console` | Cabbird | 在游戏 Lua VM 中运行本地脚本，仅开发者模式显示 |
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
-| 实体透视（Entity Overlay） | `cabbird.entity-overlay` | Cabbird / CarolBicsi | 实体框、标签、分类与距离筛选 |
+| 奇波捕捉图鉴（Capture Book） | `cabbird.capture-book` | CarolBicsi | 显示附近还未抓满的物种及已捕捉次数 |
+| 野生奇波蛋提示（Wild Egg HUD） | `cabbird.egg-hud` | CarolBicsi | 显示野生蛋方向、距离及已知品质 |
+| 实体透视（Entity Overlay） | `cabbird.entity-overlay` | Cabbird / CarolBicsi | 实体框、分类筛选，以及游戏扫描到的奇波遗传词条和资质 |
+| 探索雷达（Radar） | `carolbicsi.radar` | CarolBicsi | 小地图、探索目标、观察名单和本地快照回放 |
 | IL2CPP 导出（IL2CPP Dump） | `cabbird.unity-dump` | Cabbird | IL2CPP 类型、方法、元数据与资源清单导出，仅开发者模式显示 |
 | 状态条（Status Bar） | `b1ank.status-bar` | b1ank | 玻璃状态条、帧率与 1% Low、时间及 CPU/GPU/内存指标 |
 | 自定义 UID（FakeUID） | `cabbird.fake-uid` | Cabbird | 替换本地 UID 水印文本 |
 | 玩家传送（Player Teleport） | `cabbird.player-teleport` | Cabbird | 坐标、地图光标、任务追踪、标记点与自定义点位传送 |
 | 倍攻（Damage Multiplier） | `cabbird.damage-replay` | Cabbird, CarolBicsi | 分别设置自己与两名联机队友的伤害倍率或零伤害，调整怪物伤害并选择作用对象 |
+| 伤害回放（Damage Replay Viewer） | `carolbcsi.damage-stats` | CarolBicsi | 导入、恢复和对比已有战斗档案，查看伤害、增益覆盖和官方结算 |
 | 移动速度（Move Speed） | `cabbird.move-speed` | Cabbird | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
 | 剧情工具（Story Tools） | `cabbird.story-tools` | Cabbird / CarolBicsi | 剧情、选项、教学与引导处理、任务脱困及已达标奖励领取 |
 | 实体传送（Entity Teleport） | `cabbird.entity-teleport` | Cabbird | 筛选实体、指定坐标或带到玩家身边 |
@@ -156,6 +161,7 @@ Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、
 
 显示实体框、名称、距离、血量、韧性、闪光标识与方向线，可分别筛选未分类、玩家、怪物、NPC 和世界实体。
 地图目标可按宝箱、采集物与传送点等分类，雷达列表提供名称搜索和距离筛选。
+开启「显示奇波扫描详情」后，先用游戏自带的扫描功能扫描目标。透视只显示与当前个体匹配的已有记录；其中的数值是扫描记录中的资质资料。
 距离以相机为参照，最大距离为 0 时不设上限；相机或实体快照不可用时不绘制无效位置。
 
 保存项：绘制开关、框与标签开关、隐藏无名实体、显示本地玩家、五类实体筛选、距离上下限、
@@ -305,6 +311,12 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 倍率通过重放支持的伤害事件实现，不直接修改 HP 或所有技能的伤害公式。本机未收到的远端命中无法处理，持续伤害等未支持类型保留原流程；远端上报进入队列不代表服务器已确认扣血。
 各开关、倍率和队友选择由宿主配置服务保存。停用插件会撤销伤害 Hook 并排空回调；真实故障写入日志。
+
+## 伤害回放（Damage Replay Viewer）
+
+在“战斗记录文件路径”填入已有 `.azurfight` 或 `.partial` 文件的路径，然后点“导入档案”。可以查看玩家排行、伤害明细、事件时间线、增益覆盖、已有养成快照和官方结算，或选两场档案对比。
+
+中断的 `.partial` 档案可以恢复已写入的记录，回放中会标明数据不完整。需要另存时，填写新的 `.azurfight` 路径后点“导出档案”；不会覆盖已有文件。查看器只读取已有档案，不采集实时战斗数据。
 
 ## Entity Teleport
 
@@ -505,6 +517,7 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 外观与角色试用提供主角衣柜、角色与奇波皮肤、宿舍外观和本地角色试用，支持记录保存、恢复、清除和角色属性设置。
 
 家园自动化可独立开启浇水、收获、补种、牧场与奖励，或执行一次农田操作、领取家园奖励。
+勾选“领奖时不弹窗”后，插件领取后的 6 秒内不弹出家园奖励窗口，奖励照常入包；采集建筑改为逐栋领取，货币快满上限的留给手动领取。
 石磨页读取石磨自己的配方，同品质作物做出同品质产物；可按每种作物的目标份数或黑白名单逐单下单，
 设置每种作物保留数量，整台石磨做完后一次领取，并列出背包中的家园物品及其 ID。
 石磨与工坊页可勾选“重新上线后继续正在运行的任务”（默认开启）：关游戏时仍在运行的任务连同剩余目标一起保存，

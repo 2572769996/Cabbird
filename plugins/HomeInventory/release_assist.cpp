@@ -165,8 +165,9 @@ const std::size_t kStarterCount = sizeof(kStarterIds) / sizeof(kStarterIds[0]);
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Config,
     exemptBoxes, exemptByKeyword, exemptKeywords, protectStarters, minGradeRank,
-    protectSSDim, protectDoubleS, minNonInnateGoldGenes, laborTopN,
-    protectMatchedLv3Talent, matchedTalentLaborTopN, minMountSpeedCoeff,
+    protectSSDim, protectDoubleS, protectAptitudeThreshold, minAptitudeRank,
+    minNonInnateGoldGenes, laborTopN, protectMatchedLv3Talent,
+    protectSelectedTalents, minSelectedTalentLevel, protectedTalentIds, matchedTalentLaborTopN, minMountSpeedCoeff,
     protectFastestPerMount, keepOnePerSpecies, whitelistSpeciesIds, protectedPetIds)
 
 std::string Config::to_json() const { return nlohmann::json(*this).dump(); }
@@ -174,6 +175,8 @@ std::string Config::to_json() const { return nlohmann::json(*this).dump(); }
 void Config::from_json(const std::string& text) {
     auto restored = nlohmann::json::parse(text).get<Config>();
     restored.minGradeRank = std::clamp(restored.minGradeRank, 1, 9);
+    restored.minAptitudeRank = std::clamp(restored.minAptitudeRank, 1, 9);
+    restored.minSelectedTalentLevel = std::clamp(restored.minSelectedTalentLevel, 1, 3);
     restored.minNonInnateGoldGenes = std::clamp(restored.minNonInnateGoldGenes, 1, 6);
     restored.laborTopN = std::clamp(restored.laborTopN, 1, 50);
     restored.matchedTalentLaborTopN = std::clamp(restored.matchedTalentLaborTopN, 1, 50);
@@ -185,8 +188,7 @@ namespace {
 
 Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
                  const std::map<int, int>& topLabor, const std::map<int, int>& topTalent,
-                 const std::map<int, const Pet*>& fastest,
-                 const std::unordered_set<int>& whitelist) {
+                 const std::map<int, const Pet*>& fastest) {
     Verdict verdict;
     auto& reasons = verdict.reasons;
 
@@ -218,7 +220,8 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
         reasons.push_back({"release.reason.protected_name", {}});
     if (config.protectStarters && IsStarter(pet))
         reasons.push_back({"release.reason.starter", {}});
-    if (whitelist.count(pet.petId)) reasons.push_back({"release.reason.whitelist", {}});
+    auto custom = CustomProtection(config, tables, pet);
+    for (auto& reason : custom) reasons.push_back(std::move(reason));
     if (!reasons.empty()) {
         verdict.tier = Tier::HardProtect;
         return verdict;
@@ -306,17 +309,48 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
 
 }  // namespace
 
+std::vector<Reason> CustomProtection(const Config& config, const Tables& tables, const Pet& pet) {
+    std::vector<Reason> reasons;
+    if (std::ranges::find(config.whitelistSpeciesIds, pet.petId) != config.whitelistSpeciesIds.end()) reasons.push_back({"release.reason.whitelist", {}});
+    if (config.protectAptitudeThreshold) {
+        if (pet.comprehensionLevels.size() != 6) {
+            reasons.push_back({"release.reason.aptitude_unknown", {}});
+        } else {
+            int best{};
+            for (const auto level : pet.comprehensionLevels)
+                if (level >= config.minAptitudeRank) best = std::max(best, level);
+            if (best) {
+                const auto* rank = FindName(tables.rankNames, best);
+                reasons.push_back({"release.reason.aptitude_threshold",
+                    {rank && !rank->empty() ? *rank : std::to_string(best)}});
+            }
+        }
+    }
+    if (config.protectSelectedTalents) {
+        for (const auto talentId : pet.talentIds) {
+            if (talentId <= 0 || !std::ranges::any_of(config.protectedTalentIds,
+                [talentId](int selected) { return selected > 0 && TalentGroup(selected) == TalentGroup(talentId); }))
+                continue;
+            const auto* level = Find(tables.talentLevel, talentId);
+            const auto* name = FindName(tables.talentNames, talentId);
+            const auto label = name && !name->empty() ? *name : std::to_string(talentId);
+            if (!level) reasons.push_back({"release.reason.talent_unknown", {label}});
+            else if (*level >= config.minSelectedTalentLevel)
+                reasons.push_back({"release.reason.selected_talent", {label, std::to_string(*level)}});
+        }
+    }
+    return reasons;
+}
+
 std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                               const std::vector<Pet>& pets) {
     const auto topLabor = LaborThresholds(pets, config.laborTopN);
     const auto topTalent = LaborThresholds(pets, config.matchedTalentLaborTopN);
     const auto fastest = FastestMounts(pets);
-    std::unordered_set<int> whitelist;
-    for (const auto id : config.whitelistSpeciesIds) whitelist.insert(id);
     std::vector<Verdict> verdicts;
     verdicts.reserve(pets.size());
     for (const auto& pet : pets)
-        verdicts.push_back(JudgeOne(config, tables, pet, topLabor, topTalent, fastest, whitelist));
+        verdicts.push_back(JudgeOne(config, tables, pet, topLabor, topTalent, fastest));
 
     if (config.keepOnePerSpecies) {
         std::map<int, std::vector<std::size_t>> bySpecies;

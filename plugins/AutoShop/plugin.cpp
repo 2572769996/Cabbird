@@ -62,7 +62,7 @@ Json Schema() {
         {"keep_uni", {{"type", "integer"}, {"minimum", 0}, {"maximum", kMaxKeep}}}});
 }
 
-struct Job final { std::int32_t shop{}, goods{}, price{}, currency{}, limit{}; double keep{}; };
+struct Job final { std::int32_t shop{}, goods{}, price{}, currency{}, limit{}; Tab tab{}; };
 
 // Game-thread run state.
 struct Run final {
@@ -70,8 +70,8 @@ struct Run final {
     std::set<std::int32_t> listed;
     enum class Wait { None, List, Purchase } wait{Wait::None};
     double stock_before{};
-    // Reserve each request immediately: a timeout does not prove the server rejected it,
-    // and the currency balance can arrive after the stock update.
+    std::optional<double> balance_after;  // expected balance once the in-flight purchase lands
+    // Per currency: the balance may sync after the stock, so a confirmed purchase caps it.
     std::map<std::int32_t, double> balance_cap;
     Clock::time_point deadline{};
 };
@@ -100,6 +100,8 @@ struct Context final {
     // Game thread only.
     Run run;
     Clock::time_point next_tick{}, next_balance{};
+    // A purchase whose reply is pending may still land after a stop; a new run waits until its deadline.
+    Clock::time_point settle_until{};
     std::string last_diagnostic;
 };
 
@@ -124,6 +126,7 @@ public:
         auto* instance = r.Invoke(r.Method(table, "GetInstance", "@ref", {"System.Boolean"}, true), nullptr, {&create});
         native::Require(instance != nullptr, "Configuration table is not loaded");
         auto* keys = r.Invoke(r.Method(Class(instance), "GetKeysEnumerator", "@value"), instance);
+        native::Require(keys != nullptr, "Configuration table key enumerator is unavailable");
         const auto* next = r.Method(Class(keys), "MoveNext", "System.Boolean");
         const auto* current = r.Method(Class(keys), "get_Current", "System.Int32");
         std::vector<std::int32_t> ids;
@@ -165,6 +168,7 @@ struct CatalogStats final { std::size_t groups{}, npc_groups{}, shops{}, goods{}
 std::vector<Shop> LoadCatalog(native::Runtime& runtime, CatalogStats& stats) {
     Tables t(runtime);
     std::vector<Shop> shops;
+    std::set<std::int32_t> seen_shops;
     const auto group_ids = t.Keys("Azur.Gameplay.Table.TDShopGroupTable");
     stats.groups = group_ids.size();
     for (const auto group_id : group_ids) {
@@ -172,14 +176,18 @@ std::vector<Shop> LoadCatalog(native::Runtime& runtime, CatalogStats& stats) {
         if (t.Bool(group, "get_isMall") || t.Int(group, "get_shopType") != kNpcShopType) continue;
         ++stats.npc_groups;
         for (const auto shop_id : t.Ints(group, "get_shopList")) {
+            if (!seen_shops.insert(shop_id).second) continue;
             ++stats.shops;
             auto* shop = t.Row("Azur.Gameplay.Table.TDShopTable", shop_id);
+            if (!shop) continue;  // dangling id in the group's shop list
             const auto name = t.Lang(shop, "get_shopName");
             Shop home{shop_id, Home, name, {}}, uni{shop_id, Uni, name, {}};
+            std::set<std::int32_t> seen_goods;
             for (const auto goods_id : t.Ints(shop, "get_goodsList")) {
+                if (!seen_goods.insert(goods_id).second) continue;
                 auto* goods = t.Row("Azur.Gameplay.Table.TDGoodsTable", goods_id);
                 ++stats.goods;
-                if (t.Bool(goods, "get_isDelete")) continue;
+                if (!goods || t.Bool(goods, "get_isDelete")) continue;
                 const auto cost = t.Pairs(goods, "get_costId");
                 // Only a single plain currency cost is purchasable here; item exchanges are excluded.
                 if (cost.size() != 1 || cost[0].size() != 3 || cost[0][0] != kCurrencyCost || cost[0][2] < 0) continue;
@@ -248,6 +256,11 @@ void Skip(Context& c, const Job& job, std::string_view reason) {
         CABBIRD_CORE_LOG_LEVEL_V1_INFO);
     Resolve(c, false);
 }
+void LowerCap(Run& run, std::int32_t currency) {
+    if (!run.balance_after) return;
+    const auto [cap, inserted] = run.balance_cap.try_emplace(currency, *run.balance_after);
+    if (!inserted) cap->second = std::min(cap->second, *run.balance_after);
+}
 void Finish(Context& c) {
     c.run = {};
     std::scoped_lock lock(c.mutex);
@@ -263,8 +276,7 @@ void BeginRun(Context& c) {
         for (const auto& shop : c.catalog)
             for (const auto& goods : shop.goods)
                 if (selected.contains(goods.id))
-                    jobs.push_back({shop.id, goods.id, goods.price, goods.currency, goods.limit,
-                        static_cast<double>(shop.tab == Home ? c.settings.keep_home : c.settings.keep_uni)});
+                    jobs.push_back({shop.id, goods.id, goods.price, goods.currency, goods.limit, shop.tab});
         c.counters = {0, static_cast<std::uint32_t>(jobs.size()), 0};
         c.buying = !jobs.empty();
     }
@@ -278,10 +290,13 @@ void Step(Context& c, Store& store, Clock::time_point now) {
     if (run.wait == Run::Wait::Purchase) {
         const auto& job = run.jobs.front();
         if (store.Stock(job.shop, job.goods) < run.stock_before) {
+            LowerCap(run, job.currency);
+            c.settle_until = {};
             run.wait = Run::Wait::None; run.jobs.pop_front(); Resolve(c, true);
             return;
         }
         if (now < run.deadline) return;
+        LowerCap(run, job.currency);  // the request may still land later
         const auto skipped = job;
         run.wait = Run::Wait::None; run.jobs.pop_front();
         Skip(c, skipped, "purchase not confirmed within the reply timeout");
@@ -308,19 +323,28 @@ void Step(Context& c, Store& store, Clock::time_point now) {
         return;
     }
     run.wait = Run::Wait::None;
+    double keep{};
+    bool selected{};
+    {
+        std::scoped_lock lock(c.mutex);  // edits made during the run apply from the next goods
+        selected = std::find(c.settings.goods.begin(), c.settings.goods.end(), job.goods) != c.settings.goods.end();
+        keep = static_cast<double>(job.tab == Home ? c.settings.keep_home : c.settings.keep_uni);
+    }
+    if (!selected) { run.jobs.pop_front(); Skip(c, job, "unticked during the run"); return; }
     const double stock = std::min(store.Stock(job.shop, job.goods), static_cast<double>(job.limit));
     if (stock < 1) { run.jobs.pop_front(); Skip(c, job, "sold out or not restocked yet"); return; }
+    run.balance_after.reset();
     auto times = static_cast<std::int32_t>(stock);
     if (job.price != 0) {
         double balance = store.Balance(job.currency);
         if (const auto cap = run.balance_cap.find(job.currency); cap != run.balance_cap.end()) balance = std::min(balance, cap->second);
-        times = static_cast<std::int32_t>(std::min(stock, std::floor(std::max(0.0, balance - job.keep) / job.price)));
+        times = static_cast<std::int32_t>(std::min(stock, std::floor(std::max(0.0, balance - keep) / job.price)));
         if (times < 1) { run.jobs.pop_front(); Skip(c, job, "not enough currency above the reserve"); return; }
-        run.balance_cap[job.currency] = balance - static_cast<double>(times) * job.price;
+        run.balance_after = balance - static_cast<double>(times) * job.price;
     }
     run.stock_before = store.Stock(job.shop, job.goods);
+    run.wait = Run::Wait::Purchase; run.deadline = c.settle_until = now + kReplyTimeout;
     store.Purchase(job.shop, job.goods, times);
-    run.wait = Run::Wait::Purchase; run.deadline = now + kReplyTimeout;
 }
 
 CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
@@ -344,15 +368,15 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
             c.currency_names = std::move(names);
         }
         if (c.stop.exchange(false)) Finish(c);
-        if (c.start.exchange(false)) BeginRun(c);
+        if (now >= c.settle_until && c.start.exchange(false)) BeginRun(c);
         bool buying;
         { std::scoped_lock lock(c.mutex); buying = c.buying; }
         const bool refresh = now >= c.next_balance && (buying || Visible(c, now));
         if (!buying && !refresh) return Ok();
+        if (refresh) c.next_balance = now + kBalanceRefresh;  // advance before reading game state, which may be unavailable during loading
         xlua::Values values(runtime);
         Store store(values);
         if (refresh) {
-            c.next_balance = now + kBalanceRefresh;
             const std::array<std::optional<double>, 2> balances{store.Balance(Currency(Home)), store.Balance(Currency(Uni))};
             std::scoped_lock lock(c.mutex);
             c.balances = balances;
@@ -428,6 +452,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         tab_button(Uni, c.text.Text("tab.uni", "Uni shops"));
         // Currency reserve of the active tab.
         auto& keep = c.settings.tab == Home ? c.settings.keep_home : c.settings.keep_uni;
+        ui->text(ui->user, StringView(c.text.Text("settings.keep", "Keep at least")));
+        ui->same_line(ui->user, 0, -1);
         ui->set_next_item_width(ui->user, 140);
         if (ui->input_uint32(ui->user, StringView("##keep"), &keep, 1000, 10000)) {
             keep = std::min(keep, kMaxKeep);
@@ -437,7 +463,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         const auto& balance = c.balances[c.settings.tab];
         const auto amount = balance ? std::to_string(static_cast<std::int64_t>(*balance)) : std::string("-");
         const std::array<std::string_view, 2> keep_args{c.currency_names[c.settings.tab], amount};
-        ui->text(ui->user, StringView(c.text.Format("settings.keep", "Keep at least {0}, balance {1}", keep_args)));
+        ui->text(ui->user, StringView(c.text.Format("settings.balance", "{0}, balance {1}", keep_args)));
         // Goods list grouped by shop.
         if (!ui->begin_child(ui->user, StringView("auto-shop.goods"), 0, 0, 0)) { ui->end_child(ui->user); return; }
         bool first = true;
@@ -486,11 +512,19 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto config_status = c->config.Bind(host, "auto-shop-settings", Schema());
         if (!Succeeded(config_status)) return config_status;
-        if (const auto value = c->config.Read()) {
-            auto saved = value->get<Settings>();
-            if ((saved.tab == Home || saved.tab == Uni) && saved.goods.size() <= kMaxSelected && saved.keep_home <= kMaxKeep &&
-                saved.keep_uni <= kMaxKeep)
-                c->settings = std::move(saved);
+        // The host validates on write only; an unreadable stored document falls back to defaults.
+        try {
+            if (const auto value = c->config.Read()) {
+                auto saved = value->get<Settings>();
+                std::erase_if(saved.goods, [](std::int32_t id) { return id <= 0; });
+                std::sort(saved.goods.begin(), saved.goods.end());
+                saved.goods.erase(std::unique(saved.goods.begin(), saved.goods.end()), saved.goods.end());
+                if ((saved.tab == Home || saved.tab == Uni) && saved.goods.size() <= kMaxSelected && saved.keep_home <= kMaxKeep &&
+                    saved.keep_uni <= kMaxKeep)
+                    c->settings = std::move(saved);
+            }
+        } catch (const std::exception& error) {
+            Log(*c, std::string("stored settings are unreadable, using defaults: ") + error.what());
         }
         *output = c.release();
         return Ok();
@@ -517,6 +551,11 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.start.store(false);
         c.stop.store(false);
         Finish(c);
+        {
+            std::scoped_lock lock(c.mutex);
+            c.counters = {};
+            c.balances = {};
+        }
         auto result = c.config.Stop() ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         if (c.window.id) {
             const auto status = c.windows->release_window(c.windows->user, c.window);

@@ -3,6 +3,7 @@
 #include "cabbird/plugin_support/automation.hpp"
 
 #include <chrono>
+#include <map>
 #include <set>
 
 namespace entity_overlay {
@@ -10,9 +11,13 @@ using namespace cabbird::plugins::automation;
 
 enum class DetailKind : std::uint32_t { Other, Chest, Collectible, Teleport };
 struct Detail {
+    struct Gene { std::string name; std::uint32_t id{}, level{}; };
+    struct Aptitude { std::uint32_t attribute{}, rank{}; std::int32_t value{}; bool hasValue{}; };
     float hp{}, weakness{};
     bool hasHp{}, hasWeakness{}, shiny{};
     DetailKind kind{};
+    std::vector<Gene> genes;
+    std::vector<Aptitude> aptitudes;
 };
 struct MapMark {
     Vec3 position;
@@ -51,7 +56,7 @@ inline Vec3 ProjectPoint(Vec3 point, const Matrix4& view, const Matrix4& project
 // a callback; metadata identities are runtime-owned and are never engine objects
 class Details final {
 public:
-    Detail Inspect(const Runtime& runtime, Object* data, bool health, bool toughness, bool flash) {
+    Detail Inspect(const Runtime& runtime, Object* data, bool health, bool toughness, bool flash, bool scannedKibo = false) {
         Detail result;
         const auto name = metadata_.Name(runtime, data);
         if (name.find("Chest") != std::string::npos) result.kind = DetailKind::Chest;
@@ -74,6 +79,10 @@ public:
                 }
             }
         }
+        if (scannedKibo && (name == "Lens.Gameplay.Modules.BigWorld.PetData" ||
+                            name == "Lens.Gameplay.Modules.BigWorld.KiBoMonsterData" ||
+                            name == "Lens.Gameplay.Modules.BigWorld.MonsterData"))
+            ReadScan(runtime, data, result);
         return result;
     }
 
@@ -284,7 +293,53 @@ private:
         }
         return mark;
     }
+    void ReadScan(const Runtime& r, Object* data, Detail& result) {
+        constexpr auto manager = "Lens.Gameplay.Modules.Azur.ScanManager";
+        constexpr auto info = "Protocal.Cs.CatchPetInfo";
+        auto uuid = metadata_.Field<std::uint64_t>(r, data, "UUID", "System.UInt64");
+        if (!uuid) return;
+        Root scan(r, metadata_.Invoke(r, metadata_.Resolve(r,
+            metadata_.Find(r, "Lens.Gameplay.Modules.Azur.AzurWorld"), "get_ScanMgr", manager, {}, true)));
+        if (!scan.get()) return;
+        void* args[]{&uuid};
+        Root pet(r, metadata_.Invoke(r, metadata_.Member(r, scan.get(), "OnGetScanMonsterNews",
+            info, {"System.UInt64"}), scan.get(), args));
+        if (!pet.get() || metadata_.Value<std::uint64_t>(r, pet.get(), "get_uuid", "System.UInt64") != uuid)
+            return;
+        const auto list = [&](const char* method, const char* element) {
+            const auto type = std::string("System.Collections.Generic.List<") + element + ">";
+            return metadata_.List(r, metadata_.Invoke(r, metadata_.Member(r, pet.get(), method,
+                type.c_str()), pet.get()), element);
+        };
+        for (const auto& gene : list("get_geneInfos", "Protocal.Cs.NewGeneInfo")) {
+            if (!gene.get()) continue;
+            const auto id = metadata_.Value<std::uint32_t>(r, gene.get(), "get_geneId", "System.UInt32");
+            if (!id || id > static_cast<std::uint32_t>(INT32_MAX)) continue;
+            auto found = geneNames_.find(id);
+            if (found == geneNames_.end()) {
+                auto key = static_cast<std::int32_t>(id);
+                void* nameArgs[]{&key};
+                Root name(r, metadata_.Invoke(r, metadata_.Resolve(r,
+                    metadata_.Find(r, "Lens.Gameplay.UI.WorldMapLvDifficultyContentUtil"), "GetGeneDisplayName",
+                    "System.String", {"System.Int32"}, true), nullptr, nameArgs));
+                const auto label = r.ReadString(name.get()).value_or(std::string{});
+                if (!label.empty()) found = geneNames_.emplace(id, label).first;
+            }
+            result.genes.push_back({found == geneNames_.end() ? std::string{} : found->second, id,
+                metadata_.Value<std::uint32_t>(r, gene.get(), "get_geneLv", "System.UInt32")});
+        }
+        for (const auto& attribute : list("get_comprehensions", "Protocal.Cs.Comprehension")) {
+            if (!attribute.get()) continue;
+            auto* item = attribute.get();
+            const auto id = metadata_.Value<std::uint32_t>(r, item, "get_attrId", "System.UInt32");
+            const auto rank = metadata_.Value<std::uint32_t>(r, item, "get_level", "System.UInt32");
+            const bool hasValue = metadata_.Value<bool>(r, item, "ShouldSerializeValue", "System.Boolean");
+            if (id && (rank || hasValue)) result.aptitudes.push_back({id, rank,
+                hasValue ? metadata_.Value<std::int32_t>(r, item, "get_value", "System.Int32") : 0, hasValue});
+        }
+    }
     Metadata metadata_;
+    std::map<std::uint32_t, std::string> geneNames_;
     std::vector<MapMark> marks_, pending_;
     std::set<std::int32_t> seen_;
     std::int32_t world_{}, index_{};

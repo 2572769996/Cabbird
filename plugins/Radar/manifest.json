@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 2,
+  "id": "carolbicsi.radar",
+  "name": "Radar",
+  "author": "CarolBicsi",
+  "license": "AGPL-3.0-only",
+  "version": "1.0.0",
+  "description": "Minimap, exploration targets, watchlist and session replay",
+  "entry": "plugin.dll",
+  "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
+  "games": ["ap"],
+  "builds": ["ap-*"],
+  "loadPhase": "game-ready",
+  "services": [
+    { "id": "cabbird.core", "minVersion": 1 },
+    { "id": "cabbird.ui", "minVersion": 1 },
+    { "id": "cabbird.window", "minVersion": 1 },
+    { "id": "cabbird.config", "minVersion": 1 },
+    { "id": "cabbird.scheduler", "minVersion": 1 },
+    { "id": "cabbird.localization", "minVersion": 1 },
+    { "id": "cabbird.unity.player", "minVersion": 1, "optional": true },
+    { "id": "cabbird.unity.entities", "minVersion": 1, "optional": true },
+    { "id": "cabbird.unity.il2cpp", "minVersion": 2, "optional": true },
+    { "id": "cabbird.storage", "minVersion": 1, "optional": true }
+  ],
+  "capabilities": [
+    "ui", "ui-window", "ui-overlay", "ui-overlay-persistent", "configuration",
+    "scheduler", "unity-player-snapshot", "unity-entities", "unity-il2cpp", "memory-read", "storage"
+  ]
+}

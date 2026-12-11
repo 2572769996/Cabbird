@@ -5,6 +5,7 @@
 #include "cabbird/plugin_support/native_reply.hpp"
 #include "cabbird/plugin_support/xlua_values.hpp"
 #include "cabbird/sdk/profile.hpp"
+#include "chest_action.hpp"
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -15,6 +16,7 @@
 #include <set>
 #include <string>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace exploration_farm {
@@ -276,7 +278,8 @@ private:
             if(const auto found=objectTypes_.find(name);found!=objectTypes_.end())chestTypes_.insert(found->second);
         normal_=r.Enum(kInteractType,"InteractNormal");collect_=r.Enum(kInteractType,"InteractCollectTool");attacked_=r.Enum(kInteractType,"InteractAttacked");
         constexpr auto interact="Azur.Gameplay.World.WorldInteract.InteractType";
-        for(const char* name:{"dungeonChest","suYaDungeonChest","worldBossChest","randomChest"})
+        // RandomChestAction is a world interaction, not a stamina reward.
+        for(const char* name:{"dungeonChest","suYaDungeonChest","worldBossChest"})
             if(r.TryField(interact,name,interact,true))nativeChestTypes_.insert(r.Enum(interact,name));
         if(r.TryField(interact,"PickupAstraxiom",interact,true))astraType_=r.Enum(interact,"PickupAstraxiom");
         enumsReady_=true;
@@ -472,7 +475,7 @@ private:
             }
         }
         if(options.pickChests&&room()){
-            LiveChests(r,now);const Node* nearest{};double distance=range2;
+            const Node* nearest{};double distance=range2;
             const auto consider=[&](const auto& nodes){for(const auto& node:nodes){
                 if(nativeIds.contains(node.id)||!Ready(node,now))continue;const auto squared=Squared(node.position,position);if(squared>distance)continue;
                 if(State(r,map,node.id).complete){tried_[node.id]=now+60;continue;}
@@ -516,6 +519,56 @@ private:
                 }else{tried_[node.id]=now+12;Interact(r,map,node.id,node.tool==0?attacked_:collect_,node.tool,config,now);}
             }
         }
+    }
+    bool NearKnownChestPlace(const Vec3& point) const {
+        constexpr double radius2=2.5*2.5;
+        const auto matchesChestPlace=[&](const auto& nodes){
+            return std::any_of(nodes.begin(),nodes.end(),[&](const Node& node){
+                return Squared(node.position,point)<=radius2;
+            });
+        };
+        return matchesChestPlace(chests_)||matchesChestPlace(live_);
+    }
+    static bool NamedAsChest(Runtime& r,Object* host) {
+        const auto& api=r.Api().v1;
+        if(!host)return false;
+        const auto isNamedChest=[&](Object* object){
+            if(!object)return false;
+            const auto* getName=api.il2cpp_class_get_method_from_name(api.il2cpp_object_get_class(object),"get_name",0);
+            if(!getName)return false;
+            Object* exception{};
+            auto* text=api.il2cpp_runtime_invoke(getName,object,nullptr,&exception);
+            if(!text||exception)return false;
+            const auto name=r.View().ReadString(text,64);
+            return name&&IsChestModelName(*name);
+        };
+        auto* hostClass=api.il2cpp_object_get_class(host);
+        auto* field=hostClass?api.il2cpp_class_get_field_from_name(hostClass,"m_Go"):nullptr;
+        if(!field)return false;
+        Object* gameObject{};api.il2cpp_field_get_value(host,field,&gameObject);
+        if(isNamedChest(gameObject))return true;
+        if(!gameObject)return false;
+        const auto* getTransform=api.il2cpp_class_get_method_from_name(api.il2cpp_object_get_class(gameObject),"get_transform",0);
+        if(!getTransform)return false;
+        Object* exception{};
+        auto* transform=api.il2cpp_runtime_invoke(getTransform,gameObject,nullptr,&exception);
+        if(!transform||exception)return false;
+        auto* transformClass=api.il2cpp_object_get_class(transform);
+        const auto* getCount=api.il2cpp_class_get_method_from_name(transformClass,"get_childCount",0);
+        const auto* getChild=api.il2cpp_class_get_method_from_name(transformClass,"GetChild",1);
+        if(!getCount||!getChild)return false;
+        exception=nullptr;
+        auto* boxed=api.il2cpp_runtime_invoke(getCount,transform,nullptr,&exception);
+        if(!boxed||exception)return false;
+        auto* unboxed=api.il2cpp_object_unbox(boxed);
+        if(!unboxed)return false;
+        const auto count=std::clamp(*static_cast<std::int32_t*>(unboxed),0,8);
+        for(std::int32_t index{};index<count;++index){
+            void* arguments[]{&index};exception=nullptr;
+            auto* child=api.il2cpp_runtime_invoke(getChild,transform,arguments,&exception);
+            if(!exception&&isNamedChest(child))return true;
+        }
+        return false;
     }
     std::int32_t NativeObjectId(Runtime& r,Object* host) {
         constexpr auto hostType="Azur.Gameplay.World.WorldInteract.WorldInteractHost";
@@ -632,6 +685,13 @@ private:
         if(!options.pickChests&&!options.pickOculus&&!options.pickDungeonRewards)return owned;
         PollDungeonReward(r,options,now);
         if(dungeonReward_)return owned;
+        if(options.pickChests)LiveChests(r,now);
+        std::set<std::int32_t> chestIds;
+        const auto addNearby=[&](const auto& nodes){
+            for(const auto& node:nodes)
+                if(node.id>0&&Squared(node.position,position)<=range2)chestIds.insert(node.id);
+        };
+        if(options.pickChests){addNearby(chests_);addNearby(live_);}
         constexpr auto managerType="Azur.Gameplay.World.WorldInteract.WorldInteractManager";
         constexpr auto objectType="Azur.Gameplay.World.WorldInteract.WorldInteractObject";
         constexpr auto dataType="Azur.Gameplay.World.WorldInteract.WorldInteractData";
@@ -645,25 +705,43 @@ private:
         const auto start=stats_.pickSent;
         for(auto* object:r.Items(list)){
             auto* data=Get(r,object,"Data",dataType);
-            if(!data)continue;
-            const auto action=Property<std::int32_t>(r,data,"InteractType",interactType);
-            const bool astra=astraType_&&action==*astraType_;
-            const bool reward=nativeChestTypes_.contains(action);
+            const auto action=data?Property<std::int32_t>(r,data,"InteractType",interactType):-1;
+            const bool astra=data&&astraType_&&action==*astraType_;
+            const bool reward=data&&nativeChestTypes_.contains(action);
             if(astra){if(!options.pickOculus)continue;}
             else if(reward){if(!dungeon_||!options.pickDungeonRewards)continue;}
-            else continue; // Ordinary and puzzle world chests stay on the upstream pickup path.
+            else if(!options.pickChests)continue;
             auto* host=Get(r,object,"Host",hostType);
             if(!host)continue;
             if(!r.Value<bool>(r.Invoke(r.Method(hostType,"IsHostValid","System.Boolean"),host)))continue;
-            const auto id=NativeObjectId(r,host);
-            // Even a temporarily unavailable native action must not fall back to an
-            // untyped request that loses its pickup animation or reward context.
-            if(reward&&id>0)owned.insert(id);
-            if((id>0&&excluded_.contains(id))||stats_.pickSent-start>=budget)continue;
-            auto sid=Property<std::int32_t>(r,data,"sId","System.Int32");
-            if(const auto tried=nativeTried_.find(sid);tried!=nativeTried_.end()&&now<tried->second)continue;
             const auto point=Position(r,r.Invoke(r.Method(hostType,"GetWorldPosition","UnityEngine.Vector3"),host));
             if(Squared(point,position)>range2||!Property<bool>(r,object,"IsEnabled","System.Boolean"))continue;
+            const bool chest=!astra&&!reward;
+            std::string actionName;
+            if(chest){
+                auto* chestAction=r.Invoke(r.Method(objectType,"GetAction","Azur.Gameplay.World.WorldInteract.WorldInteractActionBase"),object);
+                if(!chestAction)continue;
+                actionName=r.TypeName(chestAction);
+                if(!IsChestInteractionAction(actionName))continue;
+            }
+            auto sid=chest?r.Value<std::int32_t>(r.Invoke(r.Method(objectType,"GetSID","System.Int32"),object)):
+                Property<std::int32_t>(r,data,"sId","System.Int32");
+            if(sid<=0)continue;
+            const auto id=NativeObjectId(r,host);
+            if(chest){
+                const bool knownId=IsChestTargetId(id,chestIds);
+                const bool knownPlace=!knownId&&NearKnownChestPlace(point);
+                const bool namedChest=!knownId&&!knownPlace&&IsGenericChestInteractionAction(actionName)&&NamedAsChest(r,host);
+                if(!IsChestInteractionTarget(id,chestIds,actionName,knownPlace,namedChest)){
+                    nativeTried_[sid]=now+0.75;
+                    continue;
+                }
+            }
+            // Even a temporarily unavailable native action must not fall back to an
+            // untyped request that loses its pickup animation or reward context.
+            if((chest||reward)&&id>0)owned.insert(id);
+            if(const auto tried=nativeTried_.find(sid);tried!=nativeTried_.end()&&now<tried->second)continue;
+            if((id>0&&excluded_.contains(id))||stats_.pickSent-start>=budget)continue;
             if(!r.Value<bool>(r.Invoke(r.Method(objectType,"get_CanTrigger","System.Boolean"),object))){nativeTried_[sid]=now+0.5;continue;}
             Object* rewardAction{};
             if(reward){
@@ -678,6 +756,10 @@ private:
             nativeTried_[sid]=now+2;
             if(r.Value<bool>(r.Invoke(r.Method(managerType,"TryTriggerButtonClick","System.Boolean",{"System.Int32"}),manager,{&sid}))){
                 nativeTried_[sid]=now+8;++stats_.pickSent;
+                if(chest){
+                    if(id>0){tried_[id]=now+8;notes_[id]="native chest interaction accepted; awaiting game completion";}
+                    continue;
+                }
                 if(id>0)notes_[id]="native interaction requested; awaiting game completion";
                 if(rewardAction){
                     dungeonReward_=std::make_unique<DungeonReward>(r,rewardAction,sid,now);

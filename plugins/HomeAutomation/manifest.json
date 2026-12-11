@@ -57,6 +57,11 @@
       "minVersion": 1
     },
     {
+      "id": "cabbird.unity.method-hook",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
       "id": "cabbird.profile",
       "minVersion": 1,
       "optional": true
@@ -74,6 +79,7 @@
     "scheduler",
     "unity-il2cpp",
     "input",
-    "json"
+    "json",
+    "interop-hook"
   ]
 }

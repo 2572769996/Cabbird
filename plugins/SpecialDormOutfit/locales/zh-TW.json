@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "特殊宿舍服裝",
+    "plugin.description": "小玉與米砂專屬宿舍造型、骨骼校正、衣物慣性與分部位不透明度",
+    "action.apply": "套用／重建已選造型",
+    "state.error": "錯誤：{0}",
+    "global.title": "全局設定",
+    "global.enabled": "啟用特殊宿舍服裝",
+    "global.interfaces": "涵蓋角色介面／PV 顯示模型",
+    "global.inertia": "衣物慣性與外部動態",
+    "outfit.section": "{0} — {1}",
+    "outfit.enabled": "是否應用",
+    "outfit.skin": "本地膚色覆蓋",
+    "character.xiaoyu": "塗山小玉",
+    "character.misha": "米砂",
+    "outfit.special": "專屬宿舍皮",
+    "opacity.sleeves": "蕾絲袖子不透明度",
+    "opacity.coat": "外衣與裝飾不透明度",
+    "opacity.underwear": "內褲不透明度",
+    "opacity.stockings": "絲襪不透明度"
+  }
+}

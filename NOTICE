@@ -65,3 +65,20 @@ tools/automation_requirements.txt.
 The bundled StatusBar plugin is ported from Anomaly's StatusBar by b1ank under
 AGPL-3.0-only. Its Material Symbols Rounded font subset is redistributed under
 Apache-2.0, with the full license in the plugin's assets/MaterialSymbols-LICENSE.
+
+Capture Book and Wild Egg HUD use AhKiu69's Lua plugins as behavior references
+and use Cabbird's native game and rendering services. They do not ship the
+reference scripts. The reference projects' copyright notices and license texts
+are preserved in the respective plugin packages.
+https://github.com/AhKiu69/azurpromilia-kibo-capture-book
+https://github.com/AhKiu69/azurpromilia-kibo-egg-hud
+
+Radar uses the design of AzurPromiliaPlugins/AzurPromilia_Radar_Plugin as a
+reference. It does not redistribute that project's generated game catalogs.
+Source: https://github.com/AzurPromiliaPlugins/AzurPromilia_Radar_Plugin
+License: AGPL-3.0-only.
+
+Damage Replay Viewer is a native Cabbird implementation of the saved encounter
+archive from AzurPromiliaPlugins/AzurPromilia_Damage_Plugin by azurpromiliafan.
+Source format and behavior reference: https://github.com/AzurPromiliaPlugins/AzurPromilia_Damage_Plugin/tree/bdf250b4f818a2b91c5bd791425180ed3b917337aa8c082994105db989b75597
+License: AGPL-3.0-only. The viewer does not bundle the upstream artwork or catalogs.

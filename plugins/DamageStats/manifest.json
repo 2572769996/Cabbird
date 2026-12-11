@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 2,
+  "id": "carolbcsi.damage-stats",
+  "name": "Damage Replay Viewer",
+  "author": "CarolBicsi",
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "description": "Import, recover and export Azur Fight records with damage, events, buff coverage, build snapshots and official totals.",
+  "entry": "plugin.dll",
+  "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
+  "games": ["ap"],
+  "builds": ["ap-*"],
+  "loadPhase": "game-ready",
+  "services": [
+    { "id": "cabbird.core", "minVersion": 1 },
+    { "id": "cabbird.ui", "minVersion": 1 },
+    { "id": "cabbird.window", "minVersion": 1 },
+    { "id": "cabbird.config", "minVersion": 1 },
+    { "id": "cabbird.scheduler", "minVersion": 1 },
+    { "id": "cabbird.localization", "minVersion": 1 }
+  ],
+  "capabilities": ["ui", "ui-window", "configuration", "scheduler"]
+}

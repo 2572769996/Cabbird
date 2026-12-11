@@ -113,6 +113,14 @@ cabbird_add_plugin(DormOutfit
     PACKAGE_NAME DormOutfit)
 target_link_libraries(DormOutfit PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(DormOutfit PRIVATE /utf-8)
+
+cabbird_add_plugin(SpecialDormOutfit
+    SOURCES plugins/SpecialDormOutfit/plugin.cpp
+    MANIFEST plugins/SpecialDormOutfit/manifest.json
+    PACKAGE_NAME SpecialDormOutfit)
+target_link_libraries(SpecialDormOutfit PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(SpecialDormOutfit PRIVATE /utf-8)
+
 cabbird_add_plugin(WorldTools
     SOURCES plugins/WorldTools/plugin.cpp
     MANIFEST plugins/WorldTools/manifest.json
@@ -157,6 +165,20 @@ cabbird_add_plugin(TrialKibo
 target_link_libraries(TrialKibo PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(TrialKibo PRIVATE /utf-8)
 
+cabbird_add_plugin(CaptureBook
+    SOURCES plugins/CaptureBook/plugin.cpp
+    MANIFEST plugins/CaptureBook/manifest.json
+    PACKAGE_NAME CaptureBook)
+target_link_libraries(CaptureBook PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(CaptureBook PRIVATE /utf-8)
+
+cabbird_add_plugin(EggHud
+    SOURCES plugins/EggHud/plugin.cpp
+    MANIFEST plugins/EggHud/manifest.json
+    PACKAGE_NAME EggHud)
+target_link_libraries(EggHud PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(EggHud PRIVATE /utf-8)
+
 cabbird_add_plugin(EntityOverlay
     SOURCES plugins/EntityOverlay/plugin.cpp
     MANIFEST plugins/EntityOverlay/manifest.json
@@ -166,6 +188,12 @@ target_link_libraries(EntityOverlay PRIVATE nlohmann_json::nlohmann_json)
 if(WIN32)
     target_link_libraries(EntityOverlay PRIVATE bcrypt)
 endif()
+
+cabbird_add_plugin(Radar
+    SOURCES plugins/Radar/plugin.cpp
+    MANIFEST plugins/Radar/manifest.json
+    PACKAGE_NAME Radar)
+target_link_libraries(Radar PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(UnityDump
     SOURCES plugins/UnityDump/plugin.cpp
@@ -199,6 +227,13 @@ cabbird_add_plugin(DamageReplay
     PACKAGE_NAME DamageReplay)
 
 target_link_libraries(DamageReplay PRIVATE nlohmann_json::nlohmann_json)
+
+cabbird_add_plugin(DamageStats
+    SOURCES plugins/DamageStats/plugin.cpp plugins/DamageStats/encounter.cpp
+    MANIFEST plugins/DamageStats/manifest.json
+    PACKAGE_NAME DamageStats)
+target_link_libraries(DamageStats PRIVATE nlohmann_json::nlohmann_json cabbird_miniz)
+target_compile_options(DamageStats PRIVATE /utf-8)
 
 cabbird_add_plugin(MoveSpeed
     SOURCES plugins/MoveSpeed/plugin.cpp

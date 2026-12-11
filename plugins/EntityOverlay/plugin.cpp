@@ -11,7 +11,7 @@ constexpr std::size_t kEntityLimit = 512;
 constexpr std::size_t kRowLimit = kEntityLimit + 256;
 struct Settings {
     int enabled{1}, boxes{1}, labels{1}, hideUnnamed{1}, showLocal{};
-    int distance{1}, lines{}, health{}, toughness{}, shiny{}, mapMarkers{}, radar{};
+    int distance{1}, lines{}, health{}, toughness{}, shiny{}, scannedKibo{}, mapMarkers{}, radar{};
     std::array<int, 3> worldKinds{1, 1, 1};
     std::string radarSearch;
     float radarWidth{480}, radarHeight{620};
@@ -29,7 +29,7 @@ struct Settings {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, enabled, boxes, labels, hideUnnamed, showLocal, categories,
                                    minimumDistance, maximumDistance, thickness, labelScale, colors,
                                    labelColor, width, height, distance, lines, health, toughness, shiny,
-                                   mapMarkers, radar, worldKinds, radarSearch, radarWidth, radarHeight)
+                                   scannedKibo, mapMarkers, radar, worldKinds, radarSearch, radarWidth, radarHeight)
 Json Schema() {
     auto schema = ObjectSchema({{"enabled", ToggleSchema()},
                          {"boxes", ToggleSchema()},
@@ -46,7 +46,7 @@ Json Schema() {
                          {"width", NumberSchema(100, 8192)},
                          {"height", NumberSchema(100, 8192)},
                          {"distance", ToggleSchema()}, {"lines", ToggleSchema()}, {"health", ToggleSchema()},
-                         {"toughness", ToggleSchema()}, {"shiny", ToggleSchema()}, {"mapMarkers", ToggleSchema()},
+                         {"toughness", ToggleSchema()}, {"shiny", ToggleSchema()}, {"scannedKibo", ToggleSchema()}, {"mapMarkers", ToggleSchema()},
                          {"radar", ToggleSchema()}, {"worldKinds", ArraySchema(3, ToggleSchema())},
                          {"radarSearch", {{"type", "string"}, {"maxLength", 127}}},
                          {"radarWidth", NumberSchema(100, 8192)}, {"radarHeight", NumberSchema(100, 8192)}});
@@ -61,7 +61,7 @@ bool Valid(const Settings& s) {
         !Range(s.thickness, 1, 6) || !Range(s.labelScale, 0.6, 2) || !Range(s.width, 100, 8192) ||
         !Range(s.height, 100, 8192) || !InRange(s.labelColor, 0, 1) ||
         !Toggle(s.distance) || !Toggle(s.lines) || !Toggle(s.health) || !Toggle(s.toughness) ||
-        !Toggle(s.shiny) || !Toggle(s.mapMarkers) || !Toggle(s.radar) ||
+        !Toggle(s.shiny) || !Toggle(s.scannedKibo) || !Toggle(s.mapMarkers) || !Toggle(s.radar) ||
         !std::all_of(s.worldKinds.begin(), s.worldKinds.end(), Toggle) || s.radarSearch.size() > 127 ||
         !Range(s.radarWidth, 100, 8192) || !Range(s.radarHeight, 100, 8192))
         return false;
@@ -109,6 +109,11 @@ struct Context {
     std::atomic<std::shared_ptr<const Settings>> display;
     std::atomic<std::shared_ptr<const Snapshot>> snapshot;
     std::array<LabelMeasure, kRowLimit> measurements;
+    std::vector<const Row*> radarRows;
+    std::shared_ptr<const Snapshot> radarSnapshot;
+    std::shared_ptr<const Settings> radarSettings;
+    std::string radarFilter;
+    std::chrono::steady_clock::time_point radarRefreshed{};
     std::size_t radarPage{};
     std::array<char, 128> radarSearch{};
     std::uint32_t readFailure{};
@@ -202,6 +207,22 @@ std::string Caption(Context& c, const Settings& s, const Row& row, bool radar) {
         append(Format(c.text, "label.weakness", "W {0}", {Rounded(row.detail.weakness)}));
     if ((s.distance || radar) && std::isfinite(row.entity.distance_meters))
         append(Format(c.text, "label.distance", "{0} m", {Rounded(row.entity.distance_meters)}));
+    if (s.scannedKibo) {
+        for (const auto& gene : row.detail.genes) {
+            const auto name = gene.name.empty()
+                ? Format(c.text, "label.gene_id", "Gene #{0}", {std::to_string(gene.id)}) : gene.name;
+            append(gene.level ? Format(c.text, "label.gene_level", "{0} Lv. {1}",
+                {name, std::to_string(gene.level)}) : name);
+        }
+        constexpr std::array ranks{"", "F", "E", "D", "C", "B", "A", "S", "SS", "SSS"};
+        for (const auto& aptitude : row.detail.aptitudes) {
+            const auto name = Format(c.text, "label.attribute_id", "Attribute #{0}", {std::to_string(aptitude.attribute)});
+            const auto rank = aptitude.rank < ranks.size() ? std::string(ranks[aptitude.rank]) : std::to_string(aptitude.rank);
+            const auto label = rank.empty() ? name : Format(c.text, "label.aptitude_rank", "{0} {1}", {name, rank});
+            append(aptitude.hasValue ? Format(c.text, "label.aptitude_value", "{0}: {1}",
+                {label, std::to_string(aptitude.value)}) : label);
+        }
+    }
     return caption;
 }
 struct DetailWork {
@@ -219,12 +240,14 @@ CabbirdStatusV1 CABBIRD_CALL ReadDetails(void* raw, const CabbirdIl2CppApiV1* ap
         Require(ApiAvailable(api), "Entity detail invocation API is unavailable");
         const Runtime runtime(*api);
         const auto now = std::chrono::steady_clock::now();
+        const auto detailDeadline = now + std::chrono::milliseconds(1);
         bool detailFailed{};
         std::set<std::uint64_t> live;
         for (const auto& row : work.snapshot.rows) live.insert(row.entity.entity_id);
         std::erase_if(c.detailCache, [&](const auto& item) { return !live.contains(item.first); });
         const auto count = work.snapshot.rows.size();
         for (std::size_t step{}; step < std::min<std::size_t>(count, 16); ++step) {
+            if (step && std::chrono::steady_clock::now() >= detailDeadline) break;
             auto& row = work.snapshot.rows[c.detailCursor++ % count];
             if ((row.entity.flags & CABBIRD_UNITY_ENTITY_V1_STALE) || !row.entity.entity_data) continue;
             auto& cached = c.detailCache[row.entity.entity_id];
@@ -232,9 +255,11 @@ CabbirdStatusV1 CABBIRD_CALL ReadDetails(void* raw, const CabbirdIl2CppApiV1* ap
             try {
                 Root data(runtime, reinterpret_cast<Object*>(static_cast<std::uintptr_t>(row.entity.entity_data)));
                 if (!data.get()) continue;
-                cached.value = c.details.Inspect(runtime, data.get(), s.health != 0, s.toughness != 0, s.shiny != 0);
+                cached.value = c.details.Inspect(runtime, data.get(), s.health != 0, s.toughness != 0, s.shiny != 0,
+                    s.scannedKibo != 0);
             } catch (const std::exception& error) {
                 detailFailed = true;
+                cached.value = {};
                 DetailFailure(c, error.what());
             }
             cached.refreshed = now;
@@ -413,7 +438,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 : std::numeric_limits<double>::quiet_NaN();
             next->rows.push_back(row);
         }
-        if (c.il2cpp && (settings->health || settings->toughness || settings->shiny || settings->mapMarkers ||
+        if (c.il2cpp && (settings->health || settings->toughness || settings->shiny || settings->scannedKibo || settings->mapMarkers ||
                         !std::all_of(settings->worldKinds.begin(), settings->worldKinds.end(), [](int v) { return v != 0; }))) {
             DetailWork work{c, *next, *settings, camera};
             static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, ReadDetails, &work));
@@ -453,6 +478,7 @@ void DrawContent(Context& c) {
     check("settings.health", "Draw health", s.health);
     check("settings.toughness", "Draw toughness", s.toughness);
     check("settings.shiny", "Highlight shiny kibo", s.shiny);
+    check("settings.scanned_kibo", "Show scanned Kibo details", s.scannedKibo);
     check("settings.map", "Draw map objects", s.mapMarkers);
     const int oldRadar = s.radar;
     check("settings.radar", "Show radar list", s.radar);
@@ -494,37 +520,65 @@ void DrawContent(Context& c) {
     }
     c.hotkeys.Draw(ui);
 }
+void ClearRadarRows(Context& c) {
+    c.radarRows.clear();
+    c.radarSnapshot.reset();
+    c.radarSettings.reset();
+}
+void RefreshRadarRows(Context& c, const std::shared_ptr<const Snapshot>& snapshot,
+                      const std::shared_ptr<const Settings>& effective) {
+    constexpr auto refreshInterval = std::chrono::milliseconds(200);
+    const auto now = std::chrono::steady_clock::now();
+    if (c.radarSnapshot && c.radarSettings == effective && c.radarFilter == c.settings.radarSearch &&
+        now - c.radarRefreshed < refreshInterval) return;
+
+    ClearRadarRows(c);
+    c.radarFilter = c.settings.radarSearch;
+    c.radarRows.reserve(snapshot->rows.size());
+    for (const auto& row : snapshot->rows) {
+        if (Allowed(*effective, *snapshot, row) && (c.radarFilter.empty() ||
+            row.radarText.find(c.radarFilter) != std::string::npos)) c.radarRows.push_back(&row);
+    }
+    const auto sortDistance = [](const Row* row) {
+        const auto distance = row->entity.distance_meters;
+        return std::isfinite(distance) ? distance : std::numeric_limits<double>::infinity();
+    };
+    std::sort(c.radarRows.begin(), c.radarRows.end(), [&](const Row* first, const Row* second) {
+        const auto firstDistance = sortDistance(first);
+        const auto secondDistance = sortDistance(second);
+        // All rows are from the same snapshot vector. Keep its order for ties.
+        return firstDistance == secondDistance ? first < second : firstDistance < secondDistance;
+    });
+    c.radarSnapshot = snapshot;
+    c.radarSettings = effective;
+    c.radarRefreshed = now;
+}
 void DrawRadar(Context& c) {
     auto& s = c.settings;
     const auto effective = c.display.load();
     const auto* ui = c.ui;
     CabbirdWindowStateV1 state{sizeof(state)};
     if (!c.radarWindow.id || !Succeeded(c.windows->state(c.windows->user, c.radarWindow, &state))) return;
-    if (!effective || !effective->radar) {
+    if (!s.radar || !state.open) {
         if (state.open) static_cast<void>(c.windows->set_open(c.windows->user, c.radarWindow, 0));
+        ClearRadarRows(c);
         return;
     }
-    if (!state.open) return;
     const cabbird::plugins::automation::WindowFrame window(c.windows, c.radarWindow);
     if (!window) return;
+    if (!effective || !effective->radar) return;
     if (ui->input_text && ui->input_text(ui->user, StringView(c.text.Text("radar.search", "Search")),
         c.radarSearch.data(), c.radarSearch.size(), 0)) {
         s.radarSearch = c.radarSearch.data();
         c.radarPage = 0;
     }
     const auto snapshot = c.snapshot.load();
-    if (!snapshot) return;
-    std::vector<const Row*> rows;
-    for (const auto& row : snapshot->rows) {
-        if (Allowed(*effective, *snapshot, row) && (s.radarSearch.empty() ||
-            row.radarText.find(s.radarSearch) != std::string::npos)) rows.push_back(&row);
+    if (!snapshot) {
+        ClearRadarRows(c);
+        return;
     }
-    std::stable_sort(rows.begin(), rows.end(), [](const Row* first, const Row* second) {
-        const auto distance = [](const Row* row) {
-            return std::isfinite(row->entity.distance_meters) ? row->entity.distance_meters : std::numeric_limits<double>::infinity();
-        };
-        return distance(first) < distance(second);
-    });
+    RefreshRadarRows(c, snapshot, effective);
+    const auto& rows = c.radarRows;
     constexpr std::size_t pageSize = 64;
     const auto pages = std::max<std::size_t>(1, (rows.size() + pageSize - 1) / pageSize);
     c.radarPage = std::min(c.radarPage, pages - 1);

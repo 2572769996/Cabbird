@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "捕捉图鉴",
+    "plugin.description": "显示附近尚未完成图鉴的可捕捉奇波及进度",
+    "range.label": "范围（米）",
+    "debug.label": "记录扫描结果",
+    "mark.live": "{0}  {1}/{2}  {3} 米",
+    "mark.estimated": "{0}  {1}/{2}  约 {3} 米"
+  }
+}

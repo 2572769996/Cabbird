@@ -31,11 +31,13 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kConfig = "settings";
 constexpr std::int32_t kKiboEggCategoryId = std::numeric_limits<std::int32_t>::max();
 constexpr std::int32_t kBerryCategoryId = kKiboEggCategoryId - 1;
+constexpr std::int32_t kBerryFruitTreeCategoryId = kKiboEggCategoryId - 8;
 constexpr std::int32_t kMedicinalCategoryId = kKiboEggCategoryId - 2;
 constexpr std::int32_t kFlowerCategoryId = kKiboEggCategoryId - 3;
 constexpr std::int32_t kFoodCategoryId = kKiboEggCategoryId - 4;
 constexpr std::int32_t kBuildingMaterialWoodCategoryId = kKiboEggCategoryId - 5;
 constexpr std::int32_t kBuildingMaterialOreCategoryId = kKiboEggCategoryId - 6;
+constexpr std::int32_t kBuildingMaterialTextileCategoryId = kKiboEggCategoryId - 9;
 constexpr std::int32_t kStarLawCategoryId = kKiboEggCategoryId - 7;
 constexpr std::uint32_t kUnsortedColumn = 11;
 constexpr std::uint32_t kSortableColumnCount = 10;
@@ -83,33 +85,35 @@ bool Valid(const Settings& s) {
         s.nameFilter.size() <= 127 && s.page <= 1000000 &&
         s.sortColumn <= kUnsortedColumn && (s.sortAscending == 0 || s.sortAscending == 1);
 }
-enum class NamedCategory { None, Food, Berry, BuildingMaterialWood, BuildingMaterialOre, StarLaw };
+enum class NamedCategory { None, Food, Berry, BerryFruitTree, BuildingMaterialWood, BuildingMaterialOre, BuildingMaterialTextile, StarLaw };
 struct KnownCollectible {
     std::int32_t spawnerId;
     NamedCategory category;
     std::string_view nameKey;
     std::string_view fallbackName;
 };
-constexpr std::array<KnownCollectible, 26> kKnownCollectibles{{
+constexpr std::array<KnownCollectible, 28> kKnownCollectibles{{
     {10650, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
     {10651, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
     {10652, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
     {10653, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
-    {11000, NamedCategory::Berry, "name.red_fruit", "Red Fruit"},
-    {11001, NamedCategory::Berry, "name.red_fruit", "Red Fruit"},
-    {11002, NamedCategory::Berry, "name.red_fruit", "Red Fruit"},
-    {11003, NamedCategory::Berry, "name.red_fruit", "Red Fruit"},
+    {11000, NamedCategory::BerryFruitTree, "name.red_fruit", "Red Fruit"},
+    {11001, NamedCategory::BerryFruitTree, "name.red_fruit", "Red Fruit"},
+    {11002, NamedCategory::BerryFruitTree, "name.red_fruit", "Red Fruit"},
+    {11003, NamedCategory::BerryFruitTree, "name.red_fruit", "Red Fruit"},
     {11010, NamedCategory::Berry, "name.kuyang_fruit", "Kuyang Fruit"},
-    {11020, NamedCategory::Berry, "name.tao_li_zi", "Taolizi"},
+    {11020, NamedCategory::BerryFruitTree, "name.tao_li_zi", "Taolizi"},
     {11090, NamedCategory::BuildingMaterialWood, "name.youdang_tree", "You Dang Tree"},
     {11190, NamedCategory::None, "name.shrub", "Shrub"},
     {11200, NamedCategory::None, "name.shrub", "Shrub"},
+    {11201, NamedCategory::None, "name.shrub", "Shrub"},
+    {11210, NamedCategory::None, "name.shrub", "Shrub"},
     {11220, NamedCategory::None, "name.shrub", "Shrub"},
     {11230, NamedCategory::BuildingMaterialWood, "name.shrub", "Shrub"},
     {11460, NamedCategory::BuildingMaterialWood, "name.fengfeng_tree", "Fengfeng Tree"},
     {11480, NamedCategory::Berry, "name.qingyue_fruit", "Qingyue Fruit"},
     {11500, NamedCategory::BuildingMaterialOre, "name.flash_tin_ore", "Flash Tin Ore"},
-    {11510, NamedCategory::Food, "name.moonhemp", "Moonhemp"},
+    {11510, NamedCategory::BuildingMaterialTextile, "name.moonhemp", "Moonhemp"},
     {11594, NamedCategory::BuildingMaterialWood, "name.autumn_oak", "Autumn Oak"},
     {11595, NamedCategory::BuildingMaterialWood, "name.xinye_tree", "Xinye Tree"},
     {11596, NamedCategory::Food, "name.paipai_tree", "Paipai Tree"},
@@ -289,6 +293,21 @@ bool IsBerry(Context& c, const Target& target) {
         return name == c.text.Text(item.key, item.fallback);
     });
 }
+bool IsBerryFruitTree(Context& c, const Target& target) {
+    if (const auto* known = KnownCollectibleFor(target.spawnerId);
+        known && known->category == NamedCategory::BerryFruitTree) return true;
+    const auto name = NameText(c, target);
+    constexpr std::array<BerryName, 5> names{{
+        {"name.red_fruit", "Red Fruit"},
+        {"name.tao_li_zi", "Taolizi"},
+        {"name.zhi_shi", "Zhishi"},
+        {"name.zhi_guo", "Zhi Fruit"},
+        {"name.zhi_guo_variant", "Zhiguo"},
+    }};
+    return std::any_of(names.begin(), names.end(), [&](const BerryName& item) {
+        return name == c.text.Text(item.key, item.fallback);
+    });
+}
 bool IsMedicinal(Context& c, const Target& target) {
     if (target.official && target.categoryId > 0) return target.categoryId == 2;
     if (!target.categoryLabel.empty() &&
@@ -336,8 +355,21 @@ bool IsBuildingMaterialWood(Context& c, const Target& target) {
         return name == c.text.Text(item.key, item.fallback);
     });
 }
+bool IsBuildingMaterialTextile(Context& c, const Target& target) {
+    if (const auto* known = KnownCollectibleFor(target.spawnerId);
+        known && known->category == NamedCategory::BuildingMaterialTextile) return true;
+    const auto name = NameText(c, target);
+    constexpr std::array<BerryName, 2> names{{
+        {"name.moonhemp", "Moonhemp"},
+        {"name.cloud_cotton", "Cloud Cotton"},
+    }};
+    return std::any_of(names.begin(), names.end(), [&](const BerryName& item) {
+        return name == c.text.Text(item.key, item.fallback);
+    });
+}
 bool IsBuildingMaterialOre(Context& c, const Target& target) {
     if (IsBuildingMaterialWood(c, target)) return false;
+    if (IsBuildingMaterialTextile(c, target)) return false;
     if (const auto* known = KnownCollectibleFor(target.spawnerId);
         known && known->category == NamedCategory::BuildingMaterialOre) return true;
     if (target.categoryLabel.empty()) return false;
@@ -348,11 +380,13 @@ bool IsBuildingMaterialOre(Context& c, const Target& target) {
 std::int32_t EffectiveCategoryId(Context& c, const Target& target) {
     if (IsStarLaw(target)) return kStarLawCategoryId;
     if (IsKiboEgg(target)) return kKiboEggCategoryId;
+    if (IsBerryFruitTree(c, target)) return kBerryFruitTreeCategoryId;
     if (IsBerry(c, target)) return kBerryCategoryId;
     if (IsMedicinal(c, target)) return kMedicinalCategoryId;
     if (IsFlower(c, target)) return kFlowerCategoryId;
     if (IsBuildingMaterialWood(c, target)) return kBuildingMaterialWoodCategoryId;
     if (IsBuildingMaterialOre(c, target)) return kBuildingMaterialOreCategoryId;
+    if (IsBuildingMaterialTextile(c, target)) return kBuildingMaterialTextileCategoryId;
     if (IsFood(c, target)) return kFoodCategoryId;
     return target.categoryId;
 }
@@ -433,6 +467,8 @@ void RebuildCategories(Context& c) {
             row.label = c.text.Text("category.starlaw", "Star Law");
         else if (IsKiboEgg(target))
             row.label = c.text.Text("category.kibo_egg", "Kibo Egg");
+        else if (IsBerryFruitTree(c, target))
+            row.label = c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)");
         else if (IsBerry(c, target))
             row.label = c.text.Text("category.berry", "Berries");
         else if (IsMedicinal(c, target))
@@ -443,6 +479,8 @@ void RebuildCategories(Context& c) {
             row.label = c.text.Text("category.material_wood", "Building materials (wood)");
         else if (IsBuildingMaterialOre(c, target))
             row.label = c.text.Text("category.material_ore", "Building materials (ore)");
+        else if (IsBuildingMaterialTextile(c, target))
+            row.label = c.text.Text("category.material_textile", "Building materials (textile)");
         else if (IsFood(c, target))
             row.label = c.text.Text("category.food", "Food");
         else if (row.label.empty()) row.label = target.categoryLabel;
@@ -1064,6 +1102,7 @@ std::string PositionText(const Target& target) {
 std::string CategoryText(Context& c, const Target& target) {
     if (IsStarLaw(target)) return c.text.Text("category.starlaw", "Star Law");
     if (IsKiboEgg(target)) return c.text.Text("category.kibo_egg", "Kibo Egg");
+    if (IsBerryFruitTree(c, target)) return c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)");
     if (IsBerry(c, target)) return c.text.Text("category.berry", "Berries");
     if (IsMedicinal(c, target)) return c.text.Text("category.medicinal", "Medicinal herbs");
     if (IsFlower(c, target)) return c.text.Text("category.flower", "Flowers");
@@ -1071,6 +1110,8 @@ std::string CategoryText(Context& c, const Target& target) {
         return c.text.Text("category.material_wood", "Building materials (wood)");
     if (IsBuildingMaterialOre(c, target))
         return c.text.Text("category.material_ore", "Building materials (ore)");
+    if (IsBuildingMaterialTextile(c, target))
+        return c.text.Text("category.material_textile", "Building materials (textile)");
     if (IsFood(c, target)) return c.text.Text("category.food", "Food");
     if (target.official) {
         if (!target.categoryLabel.empty()) return target.categoryLabel;

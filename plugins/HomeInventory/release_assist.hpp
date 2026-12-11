@@ -63,12 +63,20 @@ struct Config final {
     bool protectSSDim{true};
     // A pet with two comprehensions of S or better is kept.
     bool protectDoubleS{true};
+    // Protect a pet when any of its six aptitude ranks reaches this level.
+    bool protectAptitudeThreshold{};
+    int minAptitudeRank{7};
     // How many gold words a pet must have.
     int minNonInnateGoldGenes{2};
     // How many of the best of the warehouse are kept for their work.
     int laborTopN{5};
     // A pet with a talent of the third level that suits its work is kept.
     bool protectMatchedLv3Talent{true};
+    // Protect selected talents when they reach the chosen level.
+    bool protectSelectedTalents{};
+    int minSelectedTalentLevel{3};
+    // Representative row IDs; the protection applies to their whole talent group.
+    std::vector<int> protectedTalentIds;
     // How many of the best of the warehouse are kept for that talent.
     int matchedTalentLaborTopN{15};
     // The smallest speed of a mount that is kept, in hundredths of a percent.
@@ -77,7 +85,7 @@ struct Config final {
     bool protectFastestPerMount{true};
     // One pet of every species is kept.
     bool keepOnePerSpecies{true};
-    // The species that are never given away.
+    // The selected pet types that are never given away. IDs are game pet IDs.
     std::vector<int> whitelistSpeciesIds;
     std::vector<int> protectedPetIds{
         500258, 500259, 500260, 500244, 500245, 500246, 500261, 500262,
@@ -168,11 +176,16 @@ struct Tables final {
 // game does not say it, and the names of the talents cannot be read for it,
 // for they hold a mistake and a letter that is twice.
 int LaborOfTalent(int talentId);
+// The CN and JP home_talent tables encode the group in the row ID.
+constexpr int TalentGroup(int talentId) noexcept { return talentId / 100; }
 
 // The first pets of the game.  The lines of their evolution are protected as
 // well, and the lines are found in the table of the game.
 extern const int kStarterIds[];
 extern const std::size_t kStarterCount;
+
+// Evaluates the independent user protections for both the scan and live requests.
+std::vector<Reason> CustomProtection(const Config& config, const Tables& tables, const Pet& pet);
 
 // Puts every pet into its tier.  The verdict of every pet is returned in
 // the order of the pets: the pets of the lines of the first pets of the game

@@ -120,6 +120,19 @@ struct ReleaseRow final {
     std::string reasons;
 };
 
+struct ProtectSpeciesOption final {
+    int id{};
+    std::string name;
+    std::size_t count{};
+};
+
+struct ProtectTalentOption final {
+    int id{};
+    int level{};
+    std::string name;
+    std::size_t count{};
+};
+
 struct Context final {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
     cabbird::sdk::Localizer text;
@@ -161,6 +174,8 @@ struct Context final {
     std::atomic_bool releaseRejudgeRequested{false};
     std::vector<::homeinventory::release::Pet> releasePets;
     std::vector<::homeinventory::release::Verdict> releaseVerdicts;
+    std::vector<ProtectSpeciesOption> releaseSpeciesOptions;
+    std::vector<ProtectTalentOption> releaseTalentOptions;
     // Whether the pet of the row is chosen to be given away.
     std::vector<int> releaseChosen;
     // The rows of the list, as they are shown.  They are built when the scan
@@ -405,6 +420,51 @@ void RunReleaseScan(Context& c) {
     }
 }
 
+using ReleaseGuard = cabbird::plugins::inventory::Release::Guard;
+
+ReleaseGuard RecheckCustomProtection(Context& c) {
+    return [&c](cabbird::plugins::native::Runtime& r, CabbirdIl2CppObjectV1* object) {
+        namespace rules = ::homeinventory::release;
+        using cabbird::plugins::inventory::Call;
+        rules::Config config;
+        {
+            std::scoped_lock lock(c.stateMutex);
+            config = c.releaseConfig;
+        }
+        if (config.whitelistSpeciesIds.empty() && !config.protectAptitudeThreshold &&
+            (!config.protectSelectedTalents || config.protectedTalentIds.empty()))
+            return true;
+
+        rules::Pet pet;
+        pet.petId = r.Read<std::int32_t>(object, "configId", "System.Int32");
+        if (pet.petId <= 0) return false;
+        if (config.protectAptitudeThreshold) {
+            auto* attributes = r.Ref(object, "comprehension",
+                "System.Collections.Generic.List<Protocal.Cs.Comprehension>");
+            if (!attributes) return false;
+            for (auto* attribute : r.Items(attributes)) {
+                if (!attribute) return false;
+                const auto level = r.Value<std::uint32_t>(Call(r, attribute, "get_level", "System.UInt32"));
+                if (!level || level > 9) return false;
+                pet.comprehensionLevels.push_back(static_cast<int>(level));
+            }
+        }
+        if (config.protectSelectedTalents && !config.protectedTalentIds.empty()) {
+            auto* talents = r.Ref(object, "talentIds", "System.Collections.Generic.List<System.UInt32>");
+            if (!talents) return false;
+            for (auto* talent : r.Items(talents)) {
+                if (!talent) return false;
+                pet.talentIds.push_back(static_cast<int>(r.Value<std::uint32_t>(talent)));
+            }
+        }
+        // The scan's tables name the talents and describe their levels. A
+        // selected talent with no known level blocks the release.
+        std::scoped_lock lock(c.stateMutex);
+        if (c.releaseRejudgeRequested.load()) return false;
+        return rules::CustomProtection(config, c.releaseTables, pet).empty();
+    };
+}
+
 // Native batches retain a managed callback inbox, never a plugin closure
 CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(user);
@@ -418,7 +478,7 @@ CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV2* api) noexcep
             c.releaseStatus = c.text.Format("release.sending", "Releasing {0} pets",
                 std::array<std::string_view, 1>{std::to_string(pending.size())});
         }
-        c.nativeRelease.Begin(runtime, c.scanData.owner, pending, GetTickCount64());
+        c.nativeRelease.Begin(runtime, c.scanData.owner, pending, GetTickCount64(), RecheckCustomProtection(c));
         c.releaseDeadline = GetTickCount64() + 15000 + pending.size() * 12000;
         return Success();
     } catch (const std::exception& e) { ReleaseFailure(c, e.what()); }
@@ -508,7 +568,7 @@ CabbirdStatusV1 ReleaseCheckStep(void* user, const CabbirdIl2CppApiV2* api) noex
     auto& c = *static_cast<Context*>(user);
     try {
         cabbird::plugins::native::Runtime runtime(*api, &c.runtimeMetadata);
-        c.nativeRelease.Tick(runtime, GetTickCount64());
+        c.nativeRelease.Tick(runtime, GetTickCount64(), RecheckCustomProtection(c));
         ApplyReleaseReceipt(c, c.nativeRelease.Receipt());
     } catch (...) {
         // Earlier groups remain confirmed when a later request or read fails
@@ -548,6 +608,12 @@ std::string ReasonText(const sdk::Localizer& text, const std::string& key,
         return text.Text("release.reason.starter", "one of the first pets of the game");
     if (key == "release.reason.whitelist")
         return text.Text("release.reason.whitelist", "of a species that is kept");
+    if (key == "release.reason.aptitude_unknown")
+        return text.Text("release.reason.aptitude_unknown", "six-dimension aptitude data is incomplete");
+    if (key == "release.reason.talent_unknown" && arguments.size() >= 1) {
+        const std::array<std::string_view, 1> values{arguments[0]};
+        return text.Format("release.reason.talent_unknown", "selected talent {0} has no rank data", values);
+    }
     if (key == "release.reason.game_says_no")
         return text.Text("release.reason.game_says_no", "the game says it cannot be given away");
     if (key == "release.reason.uncertain")
@@ -558,6 +624,14 @@ std::string ReasonText(const sdk::Localizer& text, const std::string& key,
         return text.Text("release.reason.ss", "of SS or SSS");
     if (key == "release.reason.doubles")
         return text.Text("release.reason.doubles", "of two S or better");
+    if (key == "release.reason.aptitude_threshold" && arguments.size() >= 1) {
+        const std::array<std::string_view, 1> values{arguments[0]};
+        return text.Format("release.reason.aptitude_threshold", "six-dimension aptitude {0}", values);
+    }
+    if (key == "release.reason.selected_talent" && arguments.size() >= 2) {
+        const std::array<std::string_view, 2> values{arguments[0], arguments[1]};
+        return text.Format("release.reason.selected_talent", "selected talent {0} Lv.{1}", values);
+    }
     if (key == "release.reason.fastest")
         return text.Text("release.reason.fastest", "the fastest mount of its species");
     if (key == "release.reason.one_gold")
@@ -629,6 +703,8 @@ std::string TierText(const sdk::Localizer& text, ::homeinventory::release::Tier 
 void RebuildReleaseRows(Context& c) {
     std::vector<ReleaseRow> rows;
     std::uint32_t counts[4]{};
+    std::map<int, ProtectSpeciesOption> species;
+    std::map<int, ProtectTalentOption> talents;
     const auto tierOf = [](::homeinventory::release::Tier tier) {
         switch (tier) {
             case ::homeinventory::release::Tier::HardProtect: return 0;
@@ -639,6 +715,28 @@ void RebuildReleaseRows(Context& c) {
         return 3;
     };
     for (std::size_t index = 0; index < c.releasePets.size(); ++index) {
+        const auto& pet = c.releasePets[index];
+        if (pet.petId > 0) {
+            auto& option = species[pet.petId];
+            option.id = pet.petId;
+            if (option.name.empty()) option.name = pet.name;
+            ++option.count;
+        }
+        std::set<int> petTalents;
+        for (const auto id : pet.talentIds) {
+            if (id <= 0) continue;
+            const auto group = ::homeinventory::release::TalentGroup(id);
+            auto& option = talents[group];
+            if (petTalents.insert(group).second) ++option.count;
+            if (option.id && option.id <= id) continue;
+            option.id = id;
+            option.name.clear();
+            option.level = 0;
+            for (const auto& row : c.releaseTables.talentNames)
+                if (row.first == id) { option.name = row.second; break; }
+            for (const auto& row : c.releaseTables.talentLevel)
+                if (row.first == id) { option.level = row.second; break; }
+        }
         const auto tier = tierOf(c.releaseVerdicts[index].tier);
         ++counts[tier];
         if (c.releaseTierFilter >= 0 && tier != c.releaseTierFilter) continue;
@@ -669,6 +767,12 @@ void RebuildReleaseRows(Context& c) {
         rows = std::move(kept);
     }
     c.releaseRows = std::move(rows);
+    c.releaseSpeciesOptions.clear();
+    c.releaseSpeciesOptions.reserve(species.size());
+    for (auto& [id, option] : species) { (void)id; c.releaseSpeciesOptions.push_back(std::move(option)); }
+    c.releaseTalentOptions.clear();
+    c.releaseTalentOptions.reserve(talents.size());
+    for (auto& [id, option] : talents) { (void)id; c.releaseTalentOptions.push_back(std::move(option)); }
     for (int index = 0; index < 4; ++index) c.releaseTierCounts[index] = counts[index];
 }
 
@@ -699,7 +803,12 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
     if (!status.empty()) ui->text(ui->user, StringView(status));
 
     ::homeinventory::release::Config rules;
-    { std::scoped_lock lock(c.stateMutex); rules = c.releaseConfig; }
+    std::vector<ProtectSpeciesOption> speciesOptions;
+    std::vector<ProtectTalentOption> talentOptions;
+    { std::scoped_lock lock(c.stateMutex);
+      rules = c.releaseConfig;
+      speciesOptions = c.releaseSpeciesOptions;
+      talentOptions = c.releaseTalentOptions; }
     const auto beforeRules = rules.to_json();
     // The rules the player may change.
     if (ui->input_uint32 && ui->checkbox) {
@@ -748,10 +857,32 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                             "Keep two S or higher aptitudes")), &doubleS)) {
             rules.protectDoubleS = doubleS != 0;
         }
+        auto aptitude = rules.protectAptitudeThreshold ? 1 : 0;
+        if (ui->checkbox(ui->user, StringView(c.text.Text("release.protect_aptitude_threshold",
+                            "Protect pets with an aptitude at or above the selected rank")), &aptitude)) {
+            rules.protectAptitudeThreshold = aptitude != 0;
+        }
+        if (rules.protectAptitudeThreshold) {
+            auto rank = static_cast<std::uint32_t>(rules.minAptitudeRank);
+            if (ui->input_uint32(ui->user, StringView(c.text.Text("release.min_aptitude_rank",
+                                    "Minimum aptitude rank (1 F, 7 S, 8 SS, 9 SSS)")), &rank, 1, 1) &&
+                rank >= 1 && rank <= 9) rules.minAptitudeRank = static_cast<int>(rank);
+        }
         auto matched = rules.protectMatchedLv3Talent ? 1 : 0;
         if (ui->checkbox(ui->user, StringView(c.text.Text("release.protect_matched_talent",
                             "Keep matching level 3 work talents")), &matched)) {
             rules.protectMatchedLv3Talent = matched != 0;
+        }
+        auto selectedTalents = rules.protectSelectedTalents ? 1 : 0;
+        if (ui->checkbox(ui->user, StringView(c.text.Text("release.protect_selected_talents",
+                            "Protect selected talents")), &selectedTalents)) {
+            rules.protectSelectedTalents = selectedTalents != 0;
+        }
+        if (rules.protectSelectedTalents) {
+            auto level = static_cast<std::uint32_t>(rules.minSelectedTalentLevel);
+            if (ui->input_uint32(ui->user, StringView(c.text.Text("release.min_selected_talent_level",
+                                    "Minimum talent level to protect")), &level, 1, 1) &&
+                level >= 1 && level <= 3) rules.minSelectedTalentLevel = static_cast<int>(level);
         }
         auto one = rules.keepOnePerSpecies ? 1 : 0;
         if (ui->checkbox(ui->user, StringView(c.text.Text("release.keep_one",
@@ -763,6 +894,46 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                             "Keep the fastest mount of every species")), &fastest)) {
             rules.protectFastestPerMount = fastest != 0;
         }
+    }
+
+    if (ui->checkbox && !speciesOptions.empty()) {
+        ui->text(ui->user, StringView(c.text.Text("release.protected_species_title", "Kibo types to protect")));
+        const bool child = ui->begin_child && ui->end_child;
+        if (child) ui->begin_child(ui->user, StringView("home-inventory-protected-species"), 0.0f, 100.0f, 0);
+        for (const auto& option : speciesOptions) {
+            int selected = std::find(rules.whitelistSpeciesIds.begin(), rules.whitelistSpeciesIds.end(), option.id) !=
+                rules.whitelistSpeciesIds.end();
+            const auto name = option.name.empty() ? std::to_string(option.id) : option.name;
+            const auto label = c.text.Format("release.protected_species_option", "{0} #{1} ({2})",
+                std::array<std::string_view, 3>{name, std::to_string(option.id), std::to_string(option.count)}) +
+                "##protect-species-" + std::to_string(option.id);
+            if (ui->checkbox(ui->user, StringView(label), &selected)) {
+                if (selected) rules.whitelistSpeciesIds.push_back(option.id);
+                else std::erase(rules.whitelistSpeciesIds, option.id);
+            }
+        }
+        if (child) ui->end_child(ui->user);
+    }
+
+    if (ui->checkbox && rules.protectSelectedTalents && !talentOptions.empty()) {
+        ui->text(ui->user, StringView(c.text.Text("release.protected_talents_title", "Talents to protect")));
+        const bool child = ui->begin_child && ui->end_child;
+        if (child) ui->begin_child(ui->user, StringView("home-inventory-protected-talents"), 0.0f, 100.0f, 0);
+        for (const auto& option : talentOptions) {
+            const auto matchesGroup = [&](int id) {
+                return ::homeinventory::release::TalentGroup(id) == ::homeinventory::release::TalentGroup(option.id);
+            };
+            int selected = std::ranges::any_of(rules.protectedTalentIds, matchesGroup);
+            const auto name = option.name.empty() ? std::to_string(option.id) : option.name;
+            const auto label = c.text.Format("release.protected_talent_option", "{0} Lv.{1} #{2}",
+                std::array<std::string_view, 3>{name, std::to_string(option.level), std::to_string(option.id)}) +
+                "##protect-talent-" + std::to_string(option.id);
+            if (ui->checkbox(ui->user, StringView(label), &selected)) {
+                if (selected) rules.protectedTalentIds.push_back(option.id);
+                else std::erase_if(rules.protectedTalentIds, matchesGroup);
+            }
+        }
+        if (child) ui->end_child(ui->user);
     }
 
     if (const auto document = rules.to_json(); document != beforeRules) {

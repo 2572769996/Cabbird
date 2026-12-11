@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "野外奇波蛋",
+    "plugin.description": "显示当前地图中可拾取的野外奇波蛋、距离及已知品质",
+    "range.label": "范围（米）",
+    "debug.label": "记录扫描结果",
+    "mark.live": "{0}  {1} 米",
+    "mark.estimated": "{0}  约 {1} 米",
+    "mark.egg": "野外奇波蛋"
+  }
+}
