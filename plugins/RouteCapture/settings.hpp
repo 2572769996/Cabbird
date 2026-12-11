@@ -9,6 +9,9 @@
 
 namespace route_capture {
 using Json = nlohmann::json;
+inline constexpr std::array<std::uint32_t, 10> kCardIds{
+    1000001, 1000002, 1000003, 1000004, 1000005,
+    1000006, 1000007, 1000008, 1000009, 1000091};
 // The WorkKibo plugin is built from these sources too.
 #if defined(AZUR_WORK_KIBO)
 inline constexpr bool kWorkKibo = true;
@@ -98,6 +101,7 @@ struct Settings {
     int scanBatch{4};           // creatures read per frame while scanning
     int captureLimit{0};        // stop after this many captures in one run, 0 = no limit
     int releaseCaught{0};       // release this run's ordinary captures with the game's own request
+    int upkeepPreview{0};       // show native release/crafting decisions without sending requests
     int craftQuick{1};          // card crafting uses the game's quick production
     std::uint32_t craftItem{0}; // card to craft, 0 = the card in use
     int dualMap{kBossKibo ? 1 : 0};  // stops: rounds alternate between the two large maps
@@ -238,6 +242,7 @@ void VisitSettings(Self& settings, Visitor&& field) {
     field("scanBatch", settings.scanBatch);
     field("captureLimit", settings.captureLimit);
     field("releaseCaught", settings.releaseCaught);
+    field("upkeepPreview", settings.upkeepPreview);
     field("craftQuick", settings.craftQuick);
     field("craftItem", settings.craftItem);
     field("dualMap", settings.dualMap);
@@ -280,6 +285,15 @@ void from_json(const Json& document, Settings& settings) {
     VisitSettings(settings, [&](std::string_view key, auto& value) {
         if (const auto found = document.find(key); found != document.end()) found->get_to(value);
     });
+    // The backup branch used these names before upstream added native upkeep.
+    if (!document.contains("releaseCaught"))
+        if (const auto old = document.find("releaseWeak"); old != document.end()) old->get_to(settings.releaseCaught);
+    if (!document.contains("craftItem")) {
+        if (const auto old = document.find("craftCard"); old != document.end()) {
+            const auto index = old->get<int>();
+            if (index >= 0 && index < static_cast<int>(kCardIds.size())) settings.craftItem = kCardIds[index];
+        }
+    }
 }
 
 }

@@ -114,6 +114,19 @@ const Kind kKinds[] = {
     {"starvein", "Star vein", 2},
     {"build", "Bonus building", 9},
     {"elite", "Elite enemy", 26},
+    {"boss", "Boss", 11},
+    {"reborn_door", "Rebirth gate", 28},
+    {"sub_transfer", "Secondary transfer point", 44},
+    {"monster_boss", "Monster boss", 96},
+    {"specialpet", "Special kibo", 99},
+    {"mythicalpet", "Mythical kibo", 97},
+    {"kiboduel", "Kibo duel group", 5},
+    {"kibo_duel", "Kibo duel", 18},
+    {"area_level", "Area level", 40},
+    {"npc", "NPC", 3},
+    {"tasknpc", "Task NPC", 34},
+    {"entrust", "Entrust", 19},
+    {"wild_buff", "Wild buff building", 21},
     {"photo", "Photo spot", kPhotoKind},
     {"chest", "Chest", kChestKind},
     {"egg", "Kibo egg", kEggKind},
@@ -128,20 +141,6 @@ constexpr std::int32_t kNodeBudget = 64;
 // How many markers one Game frame asks the world about before it gives the
 // frame back.
 constexpr std::int32_t kMarkerBudget = 32;
-
-// The kinds the player asked for. They come first, in this order.
-constexpr std::int32_t kWanted[] = {
-    23,  // 奇波解密
-    22,  // 探索挑战
-    25,  // 乌咪
-    90,  // 星律
-    2,   // 星脉激活
-    9,   // 建造增效设施
-    26,  // 强敌挑战
-    kPhotoKind,  // 拍照点
-    kChestKind,   // 宝箱
-    kEggKind,    // 奇波蛋
-};
 
 // ---------------------------------------------------------------------------
 // Small helpers over the game's objects
@@ -5425,7 +5424,7 @@ void Publish(Context& c) {
     // Only the goals the player has not finished yet.
     for (const auto& marker : c.markers_) {
         bool wanted = false;
-        for (const auto index : kWanted) if (index == marker.kind) { wanted = true; break; }
+        for (const auto& kind : kKinds) if (kind.type == marker.kind) { wanted = true; break; }
         if (!wanted) continue;
         // Only the map the player is in.
         if (settings.currentMapOnly && worldId && marker.mapId != worldId) continue;
@@ -5489,9 +5488,9 @@ void Publish(Context& c) {
             if (left.mapId != right.mapId) return left.mapId < right.mapId;
             if (left.area != right.area) return left.area < right.area;
             const auto kind = [](std::int32_t type) {
-                for (std::size_t index = 0; index < std::size(kWanted); ++index)
-                    if (kWanted[index] == type) return static_cast<std::int32_t>(index);
-                return static_cast<std::int32_t>(std::size(kWanted));
+                for (std::size_t index = 0; index < std::size(kKinds); ++index)
+                    if (kKinds[index].type == type) return static_cast<std::int32_t>(index);
+                return static_cast<std::int32_t>(std::size(kKinds));
             };
             const auto ka = kind(left.kind);
             const auto kb = kind(right.kind);
@@ -6405,7 +6404,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 int on = enabled ? 1 : 0;
                 if (c.ui->checkbox(c.ui->user, StringView(label), &on)) {
                     const int value = on;
-                    Change(c, [type = kind.type, value](Settings& settings) { settings.enabled[type] = value; });
+                    Change(c, [type = kind.type, value](Settings& settings) {
+                        settings.enabled[type] = value;
+                        settings.page = 0;
+                    });
                     c.publishRequested.store(true);
                 }
             }
@@ -6417,7 +6419,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             if (c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.current_map",
                     "Only the map I am in")), &on)) {
                 const int value = on;
-                Change(c, [value](Settings& settings) { settings.currentMapOnly = value != 0; });
+                Change(c, [value](Settings& settings) { settings.currentMapOnly = value != 0; settings.page = 0; });
                 c.publishRequested.store(true);
             }
         }
@@ -6428,7 +6430,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             if (c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.hide_done",
                     "Only what is not finished")), &on)) {
                 const int value = on;
-                Change(c, [value](Settings& settings) { settings.hideDone = value != 0; });
+                Change(c, [value](Settings& settings) { settings.hideDone = value != 0; settings.page = 0; });
                 c.publishRequested.store(true);
             }
         }
@@ -6484,6 +6486,27 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         // The markers, grouped by the map they stand in, and by the kind they
         // belong to. The map the player is in comes first.
         if (model && !model->markers.empty()) {
+            constexpr std::size_t pageSize = 100;
+            const auto pageCount = (model->markers.size() + pageSize - 1) / pageSize;
+            const auto oldPage = Snapshot(c).page;
+            auto page = static_cast<std::uint32_t>(std::min<std::size_t>(oldPage, pageCount - 1));
+            if (c.ui->button_enabled(c.ui->user,
+                    StringView(c.text.Text("action.previous_page", "Previous") + "##previous_page"),
+                    0, 0, page > 0)) --page;
+            c.ui->same_line(c.ui->user, 0, 6);
+            if (c.ui->button_enabled(c.ui->user,
+                    StringView(c.text.Text("action.next_page", "Next") + "##next_page"),
+                    0, 0, page + 1 < pageCount)) ++page;
+            c.ui->same_line(c.ui->user, 0, 6);
+            const auto pageText = std::to_string(page + 1);
+            const auto countText = std::to_string(pageCount);
+            const auto totalText = std::to_string(model->markers.size());
+            const std::string_view pageArgs[]{pageText, countText, totalText};
+            c.ui->text(c.ui->user, StringView(c.text.Format("state.page",
+                "Page {0}/{1} ({2} markers)", pageArgs)));
+            if (oldPage != page) Change(c, [page](Settings& settings) { settings.page = page; });
+            const auto pageBegin = page * pageSize;
+            const auto pageEnd = std::min(model->markers.size(), pageBegin + pageSize);
             std::string previous;
             std::string previousArea;
             std::int32_t previousMap = -1;
@@ -6498,7 +6521,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 cell(c.text.Text("table.name", "Name"));
                 cell(c.text.Text("table.position", "World coordinates"));
                 cell(c.text.Text("table.action", "Action"));
-                for (const auto& marker : model->markers) {
+                for (auto index = pageBegin; index < pageEnd; ++index) {
+                    const auto& marker = model->markers[index];
                     // The map and the area the marker stands in. They are the
                     // title of the rows that follow.
                     if (marker.mapId != previousMap || marker.area != previousArea) {

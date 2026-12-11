@@ -68,7 +68,7 @@ constexpr bool kRoute = false;
 constexpr std::string_view kContract = "sakuya.capture.v1", kId = "sakuya.capture", kName = "Capture",
                            kConfigId = "capture-settings", kWindowId = "azur-capture";
 #endif
-constexpr std::string_view kVersion = route_capture::kWorkKibo || route_capture::kBossKibo ? "0.1.0" : "0.4.4";
+constexpr std::string_view kVersion = route_capture::kWorkKibo || route_capture::kBossKibo ? "0.1.1" : "0.4.5";
 // The builds whose stops come from a fixed choice instead of the route planner and the name lists.
 constexpr bool kFixedRoute = route_capture::kWorkKibo || route_capture::kBossKibo;
 constexpr std::string_view kAuthor = route_capture::kWorkKibo ? "Sakuya, Lienchu / CarolBicsi" : "Sakuya / CarolBicsi";
@@ -95,8 +95,7 @@ constexpr auto kTransferRetry = 15s;  // asks again when the game has not begun 
 constexpr int kTransferTries = 3;
 
 // Star knot cards on the JP client (common_item type 410). Names come from the locale.
-constexpr std::array<std::uint32_t, 10> kCardIds{1000001, 1000002, 1000003, 1000004, 1000005,
-                                                 1000006, 1000007, 1000008, 1000009, 1000091};
+using route_capture::kCardIds;
 struct StatusText {
     const char* key;
     const char* english;
@@ -170,7 +169,7 @@ Json Schema() {
         {"routeTargets", ToggleSchema()}, {"routeAction", IntegerSchema(0, 1)},
         {"hideDamageText", ToggleSchema()}, {"spotLandSeconds", NumberSchema(0, 15)},
         {"scanGapSeconds", NumberSchema(0.2, 10)}, {"scanBatch", IntegerSchema(1, 32)},
-        {"captureLimit", IntegerSchema(0, 9999)}, {"releaseCaught", ToggleSchema()},
+        {"captureLimit", IntegerSchema(0, 9999)}, {"releaseCaught", ToggleSchema()}, {"upkeepPreview", ToggleSchema()},
         {"craftQuick", ToggleSchema()}, {"craftItem", IntegerSchema(0, 99999999)},
         {"dualMap", ToggleSchema()}, {"mineMap", {{"type", "integer"}, {"enum", {0, kRotation[0], kRotation[1]}}}},
         {"mineOres", IntegerSchema(0, route_capture::kAllOres)}, {"minePause", IntegerSchema(0, 10)},
@@ -203,7 +202,7 @@ Json Schema() {
         "verifyCapture", "spotAttempts", "spotBatch", "groupKill", "spotStagger", "waitPoints", "targetFilter",
         "routeFilter", "addToKill", "skipSpecialTypes", "specialMask", "mapRadius", "dexRadius", "mapWait",
         "dexWait", "spotKillRadius", "spotKillHits", "ballList", "catalogPetId", "hideDamageText", "spotLandSeconds",
-        "scanGapSeconds", "scanBatch", "captureLimit", "releaseCaught", "craftQuick", "craftItem", "tpLoadSeconds", "shinyPrismatic",
+        "scanGapSeconds", "scanBatch", "captureLimit", "releaseCaught", "upkeepPreview", "craftQuick", "craftItem", "tpLoadSeconds", "shinyPrismatic",
         "tpRetries", "tpRetryGap", "smallWindow", "dualMap", "mineMap", "mineOres",
         "minePause", "mapTrip", "mapSettle", "mapTimeout", "mapArrive",
         "mineSettle", "mineTimeout", "mineArrive"};
@@ -211,6 +210,8 @@ Json Schema() {
     std::erase_if(required.get_ref<Json::array_t&>(), [&](const Json& key) {
         return std::find(std::begin(added), std::end(added), key.get<std::string>()) != std::end(added);
     });
+    schema["properties"]["releaseWeak"] = ToggleSchema();
+    schema["properties"]["craftCard"] = IntegerSchema(-1, static_cast<int>(kCardIds.size()) - 1);
     return schema;
 }
 
@@ -220,7 +221,7 @@ bool Valid(const Settings& s) {
                           s.killOthers, s.killSkipUnfilled, s.skipSpecial, s.killOnFull, s.resumeTimer,
                           s.routeLine, s.routeTargets, s.autoEnter, s.autoRelease, s.autoCraft,
                           s.idleMine, s.verifyCapture, s.spotBatch, s.groupKill, s.addToKill, s.skipSpecialTypes,
-                          s.hideDamageText, s.releaseCaught, s.craftQuick, s.dualMap, s.mapArrive, s.mineArrive, s.workRelease,
+                          s.hideDamageText, s.releaseCaught, s.upkeepPreview, s.craftQuick, s.dualMap, s.mapArrive, s.mineArrive, s.workRelease,
                           s.bossKill, s.bossDaily, s.bossGod};
     if (!std::all_of(toggles.begin(), toggles.end(), Toggle)) return false;
     if (std::find(kModes.begin(), kModes.end(), s.mode) == kModes.end()) return false;
@@ -2818,6 +2819,7 @@ void DrawOther(Context& c) {
     Check(c, c.w.Text("set.mute_toasts", "Mute game toast popups while capturing"), s.muteToasts);
     Check(c, c.w.Text("set.hide_damage_text", "Hide damage numbers while capturing"), s.hideDamageText);
     Check(c, c.w.Text("set.release_caught", "Release this run's ordinary captures"), s.releaseCaught);
+    Check(c, c.w.Text("set.upkeep_preview", "Preview native release and card crafting"), s.upkeepPreview);
     Check(c, c.w.Text("set.auto_enter", "Enter the game automatically"), s.autoEnter);
     Check(c, c.w.Text("set.auto_release", "Release selected kibo when storage is full"), s.autoRelease);
     if (s.autoRelease || s.killOnFull)
@@ -2831,6 +2833,13 @@ void DrawOther(Context& c) {
         SliderInt(c, c.w.Text("set.craft_threshold", "Card threshold"), s.craftThreshold, 0, 999999);
         Check(c, c.w.Text("set.craft_quick", "Use the game's quick production"), s.craftQuick);
         if (route_capture::QuickCraft(s)) {
+            if (Selected(c, c.w.Text("set.craft_card.auto", "The card the plugin uses") + "##craft-auto", s.craftItem == 0))
+                s.craftItem = 0;
+            for (std::size_t i = 0; i < kCardIds.size(); ++i) {
+                if (i % 3) SameLine(c);
+                if (Selected(c, CardName(c, kCardIds[i]) + "##craft" + std::to_string(i), s.craftItem == kCardIds[i]))
+                    s.craftItem = kCardIds[i];
+            }
             c.ui->set_next_item_width(c.ui->user, 160);
             c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.craft_item", "Card ID to make (0 is the card in use)")), &s.craftItem, 1, 10);
             s.craftItem = std::min<std::uint32_t>(s.craftItem, 99999999);

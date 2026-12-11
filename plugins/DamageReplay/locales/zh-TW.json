@@ -4,7 +4,7 @@
   "messages": {
     "hotkeys.unavailable": "此快捷鍵無法使用，請改用其他組合",
     "window.title": "倍攻",
-    "plugin.description": "分別選擇自己和兩名連線隊友的傷害倍攻",
+    "plugin.description": "分別設定自己和兩名連線隊友的傷害倍率及零傷害，選擇怪物傷害作用對象",
     "settings.enabled": "啟用",
     "settings.self": "自己",
     "settings.player": "{0}（{1}）",
@@ -49,6 +49,15 @@
     "hotkeys.hold": "按住",
     "hotkeys.unbound": "未綁定",
     "hotkeys.key-code": "按鍵 {0}",
-    "hotkeys.mouse": "滑鼠 {0}"
+    "hotkeys.mouse": "滑鼠 {0}",
+    "diagnostic.monster-reports": "怪物傷害上報觀察：來源玩家={0}，接收者={1}，額外呼叫={2}，原始上報={3}，額外上報={4}，副本匹配上報={5}，額外扣血值={6}；{7}",
+    "settings.monster-count": "怪物每次命中的傷害事件執行次數（0 遮蔽）",
+    "settings.player-count": "{0}（{1}）每次命中的傷害事件執行次數（0 遮蔽）",
+    "settings.player-monster-target": "怪物攻擊作用於 {0}（{1}）",
+    "settings.self-count": "自己每次命中的傷害事件執行次數（0 遮蔽）",
+    "settings.self-monster-target": "怪物攻擊作用於自己",
+    "status.monster-field": "怪物實體欄位與日服相容資料不一致：{0}",
+    "status.monster-method": "怪物來源識別不可用：{0}",
+    "status.monster-profile": "怪物傷害控制不可用：{0}"
   }
 }

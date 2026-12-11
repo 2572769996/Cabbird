@@ -38,6 +38,7 @@
 | 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya / CarolBicsi | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
+| 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador / CarolBicsi | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
 | 家园奇波排班（Home Kibo Planner） | `cabbird.home-kibo-planner` | 帕鲁 | 扫描家园岗位、推荐并执行派驻、一键撤回在岗奇波 |
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
 | 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya / CarolBicsi | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
@@ -524,6 +525,9 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 设置每种作物保留数量，整台石磨做完后一次领取，并列出背包中的家园物品及其 ID。
 石磨与工坊页可勾选“重新上线后继续正在运行的任务”（默认开启）：关游戏时仍在运行的任务连同剩余目标一起保存，
 下次上线自动接续，已下的订单不会重复；重新登录期间家园尚未加载时等待而不是停止。
+
+自动购买从家园与尤尼 NPC 商店读取商品和库存，按勾选项、剩余可购数量与货币保留额依次购买；扫描不到商品时可重新扫描。
+
 世界工具提供钓鱼、时间天气、战斗镜头、伤害数字、游戏界面、星脉恢复、迷雾、轮廓与常用界面入口。
 停用时在游戏线程恢复插件仍持有的临时状态。
 

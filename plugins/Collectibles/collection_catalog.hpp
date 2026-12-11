@@ -5,11 +5,11 @@
 
 namespace collectibles {
 struct CatalogEntry {
-    std::int32_t collectionId{}, typeId{};
-    std::string category, name;
+    std::int32_t collectionId{}, typeId{}, itemId{};
+    std::string category, name, nameKey;
 };
 struct CatalogMethods {
-    const Method *typeId{}, *typeName{}, *typeShow{}, *collectionId{}, *collectionType{}, *collectionName{}, *spawners{}, *langValue{}, *tableReady{};
+    const Method *typeId{}, *typeName{}, *typeShow{}, *collectionId{}, *collectionType{}, *collectionItemId{}, *collectionName{}, *spawners{}, *langValue{}, *tableReady{};
 };
 class CollectionCatalog final {
 public:
@@ -83,13 +83,14 @@ public:
             } else {
                 CatalogEntry entry;
                 if (!StructValue(runtime, methods_.collectionId, rowRoot.get(), entry.collectionId) ||
+                    !StructValue(runtime, methods_.collectionItemId, rowRoot.get(), entry.itemId) ||
                     !StructValue(runtime, methods_.collectionType, rowRoot.get(), entry.typeId)) { StopTable(runtime, "TDWorldCollecting getters failed"); continue; }
                 ++collectionRows_;
                 const auto category = types_.find(entry.typeId);
                 // The game's collection tabs expose only show == 1 types.
                 if (typesReady_ && category == types_.end()) { ++hiddenRows_; continue; }
                 if (category != types_.end()) entry.category = category->second;
-                entry.name = RowName(runtime, rowRoot.get(), methods_.collectionName);
+                entry.name = RowName(runtime, rowRoot.get(), methods_.collectionName, &entry.nameKey);
                 Object* list{};
                 if (!StructInvoke(runtime, methods_.spawners, rowRoot.get(), list)) { StopTable(runtime, "TDWorldCollecting.get_spawnerId failed"); continue; }
                 if (!list) continue;
@@ -107,15 +108,18 @@ private:
         const auto [found, inserted] = entries_.try_emplace(spawner, entry);
         if (inserted) return;
         auto& previous = found->second;
-        if (previous.collectionId == entry.collectionId && previous.typeId == entry.typeId &&
-            previous.category == entry.category && previous.name == entry.name) return;
+        if (previous.collectionId == entry.collectionId && previous.typeId == entry.typeId && previous.itemId == entry.itemId &&
+            previous.category == entry.category && previous.name == entry.name &&
+            previous.nameKey == entry.nameKey) return;
         // A spawner can represent more than one catalogue item. Keep its proven
         // collectibility, but never choose a label by table enumeration order.
         ambiguous_.insert(spawner);
         if (previous.collectionId != entry.collectionId) previous.collectionId = 0;
+        if (previous.itemId != entry.itemId) previous.itemId = 0;
         if (previous.typeId != entry.typeId) { previous.typeId = 0; previous.category.clear(); }
         if (previous.category != entry.category) previous.category.clear();
         if (previous.name != entry.name) previous.name.clear();
+        if (previous.nameKey != entry.nameKey) previous.nameKey.clear();
     }
     static void Free(const Runtime& runtime, CabbirdIl2CppGCHandleV1& handle) {
         if (handle) runtime.Functions().il2cpp_gchandle_free(handle);
@@ -314,12 +318,14 @@ private:
         enumerator_ = runtime.Functions().il2cpp_gchandle_new(root.get(), false);
         return enumerator_ != nullptr;
     }
-    std::string RowName(const Runtime& runtime, Object* row, const Method* getter) {
+    std::string RowName(const Runtime& runtime, Object* row, const Method* getter, std::string* key = nullptr) {
+        if (key) key->clear();
         Object* lang{};
         if (!StructInvoke(runtime, getter, row, lang) || !lang) { ++missingNames_; return {}; }
         Root root(runtime, lang); Object* group{};
         if (!FieldObject(runtime, root.get(), "group", "System.String", group) || !group) { ++missingNames_; return {}; }
         const auto name = runtime.ReadString(group, 256);
+        if (name && key) *key = *name;
         if (!name || (!readyGroups_.contains(*name) && (absentGroups_.contains(*name) || !LanguageReady(runtime, group)))) {
             if (name) absentGroups_.insert(*name); ++missingNames_; return {};
         }

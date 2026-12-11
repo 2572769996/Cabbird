@@ -104,6 +104,7 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
         pet.isFlash = Bool(row.value("is_flash", Json(false)));
         pet.isSpecial = Bool(row.value("is_special", Json(false)));
         pet.canNotRelease = Bool(row.value("can_not_release", Json(false)));
+        pet.uncertain = Bool(row.value("uncertain", Json(false)));
         pet.special = Int(row.value("special", Json(0)));
         pet.mountSpeed = Int(row.value("mount_speed", Json(0)));
         pet.speed = Int(row.value("speed", Json(0)));

@@ -9,6 +9,7 @@
 #include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/player_motion.h"
 #include "farm.hpp"
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <locale>
@@ -21,19 +22,45 @@ namespace {
 namespace sdk = cabbird::sdk;
 using namespace cabbird::plugins;
 using namespace cabbird::plugins::automation;
+using exploration::kAllProgressMetrics;
+using exploration::MetricBit;
+using exploration::MetricMask;
+using exploration::ProgressMetric;
 using sdk::StringView;
 using sdk::Succeeded;
 constexpr auto kId = "cabbird.exploration-tools";
+struct TargetSelection {
+    int scene{};
+    MetricMask metrics{};
+    int collectionGroup{-1};
+    bool operator==(const TargetSelection&) const = default;
+};
 struct Settings {
     int waypoints{1}, oculi{1}, chests{1}, puzzles{1}, books{1}, claim{1};
-    int guide{}, hideDone{1}, availableOnly{1}, rareOnly{}, area{}, eggFilter{}, scene{}, metric{1}, collectionGroup{-1};
+    int guide{}, hideDone{1}, availableOnly{1}, rareOnly{}, area{}, eggFilter{}, scene{}, collectionGroup{-1};
+    MetricMask metrics{MetricBit(ProgressMetric::Puzzles)};
     std::uint32_t page{};
     float delay{0.5f};
     std::string filter, gatherName;
+    TargetSelection Selection() const { return {scene, collectionGroup < 0 ? metrics : 0, collectionGroup}; }
     bool operator==(const Settings&) const = default;
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, waypoints, oculi, chests, puzzles, books, claim,
-    guide, hideDone, availableOnly, rareOnly, area, eggFilter, scene, metric, collectionGroup, page, delay, filter, gatherName)
+    guide, hideDone, availableOnly, rareOnly, area, eggFilter, scene, metrics, collectionGroup, page, delay, filter, gatherName)
+std::optional<Settings> ReadSettings(const Json& saved) {
+    if (const auto metrics = saved.find("metrics"); metrics != saved.end()) {
+        if (!metrics->is_number_integer() || metrics->get<std::uint64_t>() > kAllProgressMetrics) return {};
+        return saved.get<Settings>();
+    }
+    auto settings = saved.get<Settings>();
+    if (const auto legacy = saved.find("metric"); legacy != saved.end()) {
+        if (!legacy->is_number_integer()) return {};
+        const auto metric = legacy->get<std::uint64_t>();
+        if (metric == 0 || metric > static_cast<unsigned>(ProgressMetric::KiboEggs)) return {};
+        settings.metrics = MetricBit(static_cast<ProgressMetric>(metric));
+    }
+    return settings;
+}
 Json Schema() {
     auto schema = ObjectSchema({{"waypoints", ToggleSchema()}, {"oculi", ToggleSchema()}, {"chests", ToggleSchema()},
         {"puzzles", ToggleSchema()}, {"books", ToggleSchema()}, {"claim", ToggleSchema()}, {"guide", ToggleSchema()},
@@ -42,33 +69,39 @@ Json Schema() {
         {"eggFilter", {{"type", "integer"}, {"minimum", 0}, {"maximum", 3}}},
         {"gatherName", {{"type", "string"}, {"maxLength", 255}}},
         {"scene", {{"type", "integer"}, {"enum", {0, 100, 101, 200}}}},
-        {"metric", {{"type", "integer"}, {"minimum", 1}, {"maximum", 11}}},
+        {"metric", {{"type", "integer"}, {"minimum", 1}, {"maximum", static_cast<unsigned>(ProgressMetric::KiboEggs)}}},
+        {"metrics", {{"type", "integer"}, {"minimum", 0}, {"maximum", kAllProgressMetrics}}},
         {"collectionGroup", {{"type", "integer"}, {"minimum", -1}, {"maximum", 7}}},
         {"page", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000000}}},
         {"delay", NumberSchema(0.35, 6)}, {"filter", {{"type", "string"}, {"maxLength", 127}}}});
-    schema["required"].erase(std::remove(schema["required"].begin(), schema["required"].end(), "collectionGroup"), schema["required"].end());
+    auto& required = schema["required"];
+    required.erase(std::remove_if(required.begin(), required.end(), [](const Json& key) {
+        return key == "collectionGroup" || key == "metric" || key == "metrics";
+    }), required.end());
     return schema;
 }
 bool Valid(const Settings& s) {
     return Toggle(s.waypoints) && Toggle(s.oculi) && Toggle(s.chests) && Toggle(s.puzzles) && Toggle(s.books) &&
         Toggle(s.claim) && Toggle(s.guide) && Toggle(s.hideDone) && Toggle(s.availableOnly) && Toggle(s.rareOnly) &&
         s.area >= 0 && s.eggFilter >= 0 && s.eggFilter <= 3 && s.gatherName.size() <= 255 && Range(s.delay, 0.35, 6) &&
-        (s.scene == 0 || s.scene == 100 || s.scene == 101 || s.scene == 200) && s.metric >= 1 && s.metric <= 11 &&
+        (s.scene == 0 || s.scene == 100 || s.scene == 101 || s.scene == 200) &&
         s.collectionGroup >= -1 && s.collectionGroup <= 7 && s.page <= 1000000 && s.filter.size() <= 127;
 }
 struct Metric { const char* id; const char* key; const char* fallback; };
-constexpr Metric kMetrics[]{
-    {"puzzles", "metric.puzzles", "Kibo puzzles"}, {"challenges", "metric.challenges", "Exploration challenges"},
-    {"umi", "metric.umi", "Umi"}, {"star_oculi", "metric.star-oculi", "Star laws"},
-    {"starlinks", "metric.starlinks", "Star-bond kibo"}, {"waypoints", "metric.waypoints", "Star-vein waypoints"},
-    {"facilities", "metric.facilities", "Bonus facilities"}, {"strong_enemies", "metric.strong-enemies", "Strong enemies"},
-    {"photo_spots", "metric.photo-spots", "Photo spots"}, {"gatherables", "metric.gatherables", "Gatherables"},
-    {"kibo_eggs", "metric.kibo-eggs", "Kibo eggs"}
+constexpr std::pair<const char*, const char*> kMetricLabels[]{
+    {"metric.puzzles", "Kibo puzzles"}, {"metric.challenges", "Exploration challenges"},
+    {"metric.umi", "Umi"}, {"metric.star-oculi", "Star laws"}, {"metric.starlinks", "Star-bond kibo"},
+    {"metric.waypoints", "Star-vein waypoints"}, {"metric.facilities", "Bonus facilities"},
+    {"metric.strong-enemies", "Strong enemies"}, {"metric.photo-spots", "Photo spots"},
+    {"metric.gatherables", "Gatherables"}, {"metric.kibo-eggs", "Kibo eggs"}
 };
+static_assert(std::size(kMetricLabels) == static_cast<unsigned>(ProgressMetric::KiboEggs));
+using VisitedTargets = std::set<std::pair<ProgressMetric, std::int64_t>>;
 enum class Command { None, Start, Waypoints, Stop, Claim, Refresh, Teleport, NextTarget, ResetVisited, Radar };
 struct Intent { Command command{}; double position[3]{}; std::uint64_t generation{}; int scene{}; };
 struct Model {
     Json report = Json::object();
+    TargetSelection selection;
     CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
     bool automatic{}, guideValid{}, minimapValid{}, radarFailed{}, reportFailed{};
     double target[3]{};
@@ -105,8 +138,9 @@ struct Context {
     bool automatic{};
     std::uint32_t revision{1};
     ULONGLONG nextSnapshot{};
+    TargetSelection snapshotSelection;
     int phase{}, done{}, skipped{}, total{};
-    std::map<int, std::set<std::int64_t>> visited;
+    std::map<int, VisitedTargets> visited;
     std::atomic_bool running{}, visible{};
     std::atomic_bool noNextTarget{};
     std::atomic_bool automaticFailed{};
@@ -125,6 +159,17 @@ void Failure(Context& c, std::string_view reason) noexcept {
         const auto line = "ExplorationTools: UNAVAILABLE: " + std::string(reason);
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(line));
     } catch (...) {}
+}
+void RestoreSettings(Context& c) {
+    try {
+        const auto saved = c.config.Read();
+        if (!saved) return;
+        if (auto settings = ReadSettings(*saved); settings && Valid(*settings)) {
+            c.settings = std::move(*settings);
+            return;
+        }
+    } catch (const Json::exception&) {}
+    Failure(c, "Stored exploration settings failed validation");
 }
 void Queue(Context& c, Command command) { c.intent.store(std::make_shared<Intent>(Intent{command})); }
 CabbirdStatusV1 BindHotkeys(Context& c, const CabbirdHostApiV1* host) {
@@ -166,6 +211,14 @@ void StopRun(Context& c, exploration::Access& access) {
     c.automatic = false;
 }
 bool Completed(const Json& row) { return row.contains("completed") && row["completed"].is_boolean() && row["completed"].get<bool>(); }
+bool Available(const Json& row) {
+    const auto active = row.find("active");
+    return !Completed(row) && (active == row.end() || !active->is_boolean() || active->get<bool>());
+}
+ProgressMetric RowMetric(const Json& row) {
+    return static_cast<ProgressMetric>(row.value("progress_metric", 0u));
+}
+VisitedTargets::key_type TargetKey(const Json& row) { return {RowMetric(row), row.value<std::int64_t>("id", 0)}; }
 std::string RowName(const Context& c, const Json& row) {
     if (const auto name = row.find("name"); name != row.end() && name->is_string() && !name->get_ref<const std::string&>().empty())
         return name->get<std::string>();
@@ -177,16 +230,17 @@ std::string Fold(std::string value) {
     for (auto& c : value) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     return value;
 }
-bool MatchesTarget(const Context& c, const Json& row, const Settings& settings) {
+bool MatchesTarget(const Context& c, const Json& row, const Settings& settings, std::string_view foldedFilter) {
     if (settings.collectionGroup >= 0) {
         const auto group = row.value("group", 0);
         if (settings.collectionGroup && group != settings.collectionGroup) return false;
         if (group == 6 && !row.value("known", false)) return false;
         if (settings.availableOnly && (Completed(row) || !row.value("active", false))) return false;
     } else {
-        if (settings.metric == 10) {
+        const auto metric = RowMetric(row);
+        if (metric == ProgressMetric::Gatherables) {
             if (!settings.gatherName.empty() && RowName(c, row) != settings.gatherName) return false;
-        } else if (settings.metric == 11) {
+        } else if (metric == ProgressMetric::KiboEggs) {
             const auto tier = row.value("egg_tier", 0);
             if ((settings.eggFilter == 1 && tier != 1) || (settings.eggFilter == 2 && tier != 2) ||
                 (settings.eggFilter == 3 && tier != 0)) return false;
@@ -194,40 +248,46 @@ bool MatchesTarget(const Context& c, const Json& row, const Settings& settings) 
             const auto area = row.find("area_id");
             if (area == row.end() || !area->is_number_integer() || area->get<int>() != settings.area) return false;
         }
-        if (settings.metric == 5) {
+        if (metric == ProgressMetric::Starlinks) {
             if (settings.rareOnly && !row.value("rare", false)) return false;
         } else if (settings.hideDone) {
             const auto done = row.find("completed");
             if (done == row.end() || !done->is_boolean() || done->get<bool>()) return false;
         }
     }
-    if (settings.filter.empty()) return true;
-    const auto filter = Fold(settings.filter);
-    return Fold(RowName(c, row)).find(filter) != std::string::npos ||
-        std::to_string(row.value<std::int64_t>("id", 0)).find(filter) != std::string::npos;
+    if (foldedFilter.empty()) return true;
+    return Fold(RowName(c, row)).find(foldedFilter) != std::string::npos ||
+        std::to_string(row.value<std::int64_t>("id", 0)).find(foldedFilter) != std::string::npos;
 }
 bool HasPosition(const Json& row) {
     return row.contains("x") && row["x"].is_number() && row.contains("y") && row["y"].is_number() &&
         row.contains("z") && row["z"].is_number() && std::isfinite(row["x"].get<double>()) &&
         std::isfinite(row["y"].get<double>()) && std::isfinite(row["z"].get<double>());
 }
-void PickGuide(Context& c, Model& model, const Settings& settings) {
-    if (!settings.guide || !PlayerValid(model.player) || !model.report.contains("details")) return;
-    const auto& detail = model.report["details"];
-    if (!detail.is_object() || !detail.contains("items") || !detail["items"].is_array()) return;
+const Json* NearestTarget(const Context& c, const Json& items, const Settings& settings,
+                          const CabbirdUnityPlayerSnapshotV1& player, const VisitedTargets* visited = nullptr) {
+    const auto filter = Fold(settings.filter);
+    const bool onlyAvailable = !visited || (settings.collectionGroup < 0 && settings.availableOnly);
+    const Json* selected{};
     double best = std::numeric_limits<double>::infinity();
-    for (const auto& row : detail["items"]) {
-        if (Completed(row) || !HasPosition(row)) continue;
-        if (row.contains("active") && row["active"].is_boolean() && !row["active"].get<bool>()) continue;
-        const auto name = RowName(c, row);
-        if (!MatchesTarget(c, row, settings)) continue;
-        const double point[]{row["x"].get<double>(), row["y"].get<double>(), row["z"].get<double>()};
+    constexpr const char* fields[]{"x", "y", "z"};
+    for (const auto& row : items) {
+        if ((onlyAvailable && !Available(row)) || (visited && visited->contains(TargetKey(row))) ||
+            !HasPosition(row) || !MatchesTarget(c, row, settings, filter)) continue;
         double distance{};
-        for (int i{}; i < 3; ++i) { const auto d = point[i] - model.player.position[i]; distance += d * d; }
+        for (int i{}; i < 3; ++i) { const auto d = row[fields[i]].get<double>() - player.position[i]; distance += d * d; }
         if (distance >= best) continue;
-        best = distance; std::copy(std::begin(point), std::end(point), model.target);
-        model.targetName = name; model.guideRow = row; model.guideValid = true;
+        best = distance;
+        selected = &row;
     }
+    return selected;
+}
+void PickGuide(const Context& c, Model& model, const Settings& settings) {
+    if (!settings.guide || !PlayerValid(model.player) || !model.report.contains("details")) return;
+    const auto* row = NearestTarget(c, model.report.at("details").at("items"), settings, model.player);
+    if (!row) return;
+    model.target[0] = row->at("x").get<double>(); model.target[1] = row->at("y").get<double>(); model.target[2] = row->at("z").get<double>();
+    model.targetName = RowName(c, *row); model.guideRow = *row; model.guideValid = true;
 }
 bool GameOwned(const Context& c) noexcept {
     return c.targets.Owned() || c.radar.Owned() || c.explorer.Owned() || c.farm.Owned() || c.explorer.Running() || c.farm.Running();
@@ -259,17 +319,13 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
         exploration::native::Runtime runtime(*api,&c.nativeCache);
         exploration::Access access(runtime);
         const auto* settings=&c.effective;
+        const auto selection = settings->Selection();
         const auto player=ReadPlayer(c.player);
         const auto intent=c.intent.exchange(nullptr);
         const bool dungeon=access.Boolean(access.StaticCall("Lens.Gameplay.UI.Util.GameUtil","IsInDungeon"));
-        if(dungeon&&PlayerValid(player)){
-            if(c.explorer.Running()||c.explorer.Owned())c.explorer.Stop(access,true);
-            if(c.radar.Owned())c.radar.Stop(runtime);
-            if(c.targets.Owned())c.targets.Reset(runtime);
-            c.farm.TickDungeon(access);
-            c.automatic=false;c.model.store(nullptr);c.busy.Set(c.farm.Busy());
-            return Ok();
-        }
+        const bool dungeonFarmTicked=dungeon&&PlayerValid(player);
+        // Keep native dungeon rewards active without skipping the shared puzzle/minigame tick.
+        if(dungeonFarmTicked)c.farm.TickDungeon(access);
         auto* map = PlayerValid(player) ? access.Map() : nullptr;
         if (!map || !access.Boolean(access.Get(map, "IsScenePrepared"))) {
             // Either stop control counts here: the explorer intent, or the collection panel's Stop, which
@@ -305,23 +361,16 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
         if(c.farm.StartRequested()) StopRun(c,access);
         if(intent) {
             if(intent->command==Command::ResetVisited) { c.visited.clear(); c.noNextTarget.store(false); }
-            else if(intent->command==Command::NextTarget) {
+            else if(intent->command==Command::NextTarget && (selection.metrics || selection.collectionGroup >= 0)) {
                 const auto model=c.model.load();
                 Require(model && PlayerValid(player) && model->player.generation==player.generation,"Collection target snapshot belongs to a previous scene");
-                Require(!model->reportFailed && model->report.contains("details"), "Refresh the selected collection target list before requesting a target");
+                Require(model->selection == selection && !model->reportFailed && model->report.contains("details"),
+                    "Refresh the selected target list before requesting a target");
                 const auto& detail=model->report.at("details");
-                Require(detail.value("metric",std::string{})==(settings->collectionGroup>=0?"collection":kMetrics[settings->metric-1].id),"Refresh the selected collection category before requesting a target");
                 const auto scene=model->report.at("region").value("scene_id",0);
                 Require(scene==access.Scene(),"Collection target snapshot belongs to a previous world");
-                const Json* selected{};double best=std::numeric_limits<double>::infinity();
-                for(const auto& row:detail.at("items")) {
-                    const auto id=row.value<std::int64_t>("id",0);
-                    if(c.visited[scene].contains(id)||!HasPosition(row)||!MatchesTarget(c,row,*settings))continue;
-                    if(settings->collectionGroup<0&&settings->availableOnly&&(Completed(row)||(row.contains("active")&&row["active"].is_boolean()&&!row["active"].get<bool>())))continue;
-                    double distance{};const char* fields[]{"x","y","z"};
-                    for(int i{};i<3;++i){const auto delta=row[fields[i]].get<double>()-player.position[i];distance+=delta*delta;}
-                    if(distance<best){best=distance;selected=&row;}
-                }
+                auto& visited = c.visited[scene];
+                const auto* selected = NearestTarget(c, detail.at("items"), *settings, player, &visited);
                 c.noNextTarget.store(selected==nullptr);
                 if(selected) {
                     c.farm.Halt(access);StopRun(c,access);
@@ -332,7 +381,7 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                         request.position[0]=point.x;request.position[1]=point.y;request.position[2]=point.z;
                     }
                     Require(Succeeded(c.teleport->teleport(c.teleport->user,&request)),"Next collection target teleport was refused");
-                    c.visited[scene].insert(selected->at("id").get<std::int64_t>());
+                    visited.insert(TargetKey(*selected));
                 }
             } else if(intent->command==Command::Radar)c.radar.Start(access);
             else if(intent->command==Command::Stop) { StopRun(c,access); c.automaticFailed.store(false); }
@@ -359,25 +408,33 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
         }
         c.explorer.Tick(access,c.targets,c.report);
         const std::int32_t explorerTarget=c.explorer.TargetId();
-        c.farm.SetExcluded(explorerTarget>0?std::span<const std::int32_t>(&explorerTarget,1):std::span<const std::int32_t>{});
-        c.farm.Tick(access,c.targets);
+        if(!dungeonFarmTicked){
+            c.farm.SetExcluded(explorerTarget>0?std::span<const std::int32_t>(&explorerTarget,1):std::span<const std::int32_t>{});
+            c.farm.Tick(access,c.targets);
+        }
         c.automatic=c.explorer.Running();c.phase=c.explorer.Phase();c.done=c.explorer.Done();c.skipped=c.explorer.Skipped();c.total=c.explorer.Total();
         c.busy.Set(c.explorer.Busy()||c.farm.Busy());
         c.radar.Poll(access);
         if(!c.explorer.Error().empty()) {
             Failure(c,c.explorer.Error());
         }
-        if(intent||GetTickCount64()>=c.nextSnapshot) {
+        if(intent||selection!=c.snapshotSelection||GetTickCount64()>=c.nextSnapshot) {
             c.nextSnapshot=GetTickCount64()+(settings->guide?500:1000);
+            c.snapshotSelection = selection;
             auto model=std::make_shared<Model>();
+            model->selection = selection;
             model->player=player;model->automatic=c.automatic;model->phase=c.phase;model->done=c.done;model->skipped=c.skipped;model->total=c.total;
             try {
-                model->report=c.report.Snapshot(access,c.targets,settings->scene,settings->metric,settings->collectionGroup,c.revision);
-                const bool creatures=settings->collectionGroup==0||settings->collectionGroup==5;
-                const auto scene=model->report.at("region").value("scene_id",0);
-                if(((settings->collectionGroup<0&&settings->metric==5)||creatures)&&(!settings->scene||settings->scene==scene)&&model->report.contains("details")) {
+                model->report=c.report.Snapshot(access,c.targets,selection.scene,selection.metrics,selection.collectionGroup,c.revision);
+                const bool starlinks = (selection.metrics & MetricBit(ProgressMetric::Starlinks)) != 0;
+                const bool creatures = selection.collectionGroup == 0 || selection.collectionGroup == 5;
+                const auto scene = model->report.at("region").value("scene_id", 0);
+                if ((starlinks || creatures) && (!selection.scene || selection.scene == scene) && model->report.contains("details")) {
                     auto rows=c.radar.Items(access,c.targets);
-                    for(auto& row:rows)model->report["details"]["items"].push_back(std::move(row));
+                    for (auto& row : rows) {
+                        if (starlinks) row["progress_metric"] = static_cast<unsigned>(ProgressMetric::Starlinks);
+                        model->report["details"]["items"].push_back(std::move(row));
+                    }
                     model->radarFailed=!c.radar.Error().empty();if(model->radarFailed)Failure(c,c.radar.Error());
                 }
                 PickGuide(c,*model,*settings);if(model->guideValid)Minimap(access,*model);
@@ -447,11 +504,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if(c->farm.Configured())c->explorer.Bind(host,c->text,c->farm.AuraCompatibility(),c->farm.TipCodes(),c->farm.StateMessage());
         status = c->config.Bind(host, "exploration-tools-settings", Schema());
         if (!Succeeded(status)) return status;
-        if (const auto saved = c->config.Read()) {
-            const auto settings = saved->get<Settings>();
-            if (Valid(settings)) c->settings = settings;
-            else Failure(*c, "Stored exploration settings failed validation");
-        }
+        RestoreSettings(*c);
         c->options.store(std::make_shared<const Settings>(c->settings));
         c->effective = c->settings;
         status = BindHotkeys(*c, host);
@@ -514,12 +567,15 @@ std::string CountText(const Json& value, const char* key) {
     return found != value.end() && found->is_number() ? found->dump() : "-";
 }
 void DrawDetailFilters(Context& c, const CabbirdUiServiceV1* ui, const Model* model) {
-    if (c.settings.metric == 5) {
+    const auto metrics = c.settings.metrics;
+    constexpr auto gatherables = MetricBit(ProgressMetric::Gatherables);
+    constexpr auto eggs = MetricBit(ProgressMetric::KiboEggs);
+    if (metrics & MetricBit(ProgressMetric::Starlinks)) {
         ui->checkbox(ui->user, StringView(c.text.Text("filter.rare", "Rare kibo only")), &c.settings.rareOnly);
         if (ui->button(ui->user, StringView(c.text.Text("action.radar", "Refresh whole-map kibo radar")), 0, 0)) Queue(c, Command::Radar);
         if (model && model->radarFailed) ui->text(ui->user, StringView(c.text.Text("error.radar", "Radar search failed; refresh to retry")));
     }
-    if (c.settings.metric == 11) {
+    if (metrics & eggs) {
         const std::string labels[]{c.text.Text("filter.all", "All"), c.text.Text("egg.shiny", "Shining eggs"),
             c.text.Text("egg.special", "Unusual eggs"), c.text.Text("egg.normal", "Normal eggs")};
         for (int tier{}; tier < 4; ++tier) {
@@ -528,28 +584,30 @@ void DrawDetailFilters(Context& c, const CabbirdUiServiceV1* ui, const Model* mo
                 ui->button(ui->user, StringView(label), 0, 0) != 0;
             if (clicked) { c.settings.eggFilter = tier; c.settings.page = 0; }
         }
-        return;
     }
     if (!model || !ui->begin_menu || !ui->end_menu) return;
     const auto all = c.text.Text("filter.all", "All");
-    if (c.settings.metric == 10) {
+    if (metrics & gatherables) {
         const std::string_view args[]{c.settings.gatherName.empty() ? std::string_view(all) : std::string_view(c.settings.gatherName)};
         const auto label = c.text.Format("filter.resource", "Resource: {0}", args);
-        if (!ui->begin_menu(ui->user, StringView(label), 1)) return;
-        if (ui->button(ui->user, StringView(all), 0, 0)) { c.settings.gatherName.clear(); c.settings.page = 0; }
-        std::set<std::string> names;
-        if (model->report.contains("details") && model->report["details"].contains("items")) {
-            for (const auto& row : model->report["details"]["items"]) {
-                const auto name = row.find("name");
-                if (name != row.end() && name->is_string() && !name->get_ref<const std::string&>().empty())
-                    names.insert(name->get<std::string>());
+        if (ui->begin_menu(ui->user, StringView(label), 1)) {
+            if (ui->button(ui->user, StringView(all), 0, 0)) { c.settings.gatherName.clear(); c.settings.page = 0; }
+            std::set<std::string> names;
+            if (model->report.contains("details")) {
+                for (const auto& row : model->report["details"]["items"]) {
+                    if (RowMetric(row) != ProgressMetric::Gatherables) continue;
+                    const auto name = row.find("name");
+                    if (name != row.end() && name->is_string() && !name->get_ref<const std::string&>().empty())
+                        names.insert(name->get<std::string>());
+                }
             }
+            for (const auto& name : names) {
+                if (ui->button(ui->user, StringView(name), 0, 0)) { c.settings.gatherName = name; c.settings.page = 0; }
+            }
+            ui->end_menu(ui->user);
         }
-        for (const auto& name : names) {
-            if (ui->button(ui->user, StringView(name), 0, 0)) { c.settings.gatherName = name; c.settings.page = 0; }
-        }
-        ui->end_menu(ui->user);
-    } else if (model->report.contains("areas") && model->report["areas"].is_array()) {
+    }
+    if ((metrics & ~(gatherables | eggs)) && model->report.contains("areas") && model->report["areas"].is_array()) {
         auto selected = all;
         for (const auto& area : model->report["areas"]) {
             if (area.value("id", 0) == c.settings.area && area.contains("name") && area["name"].is_string())
@@ -575,7 +633,7 @@ void DrawDetailFilters(Context& c, const CabbirdUiServiceV1* ui, const Model* mo
 }
 void DrawGuide(Context& c, const CabbirdUiServiceV1* ui, const Model& model) {
     if (!model.guideValid || !model.minimapValid || model.mapRadius <= 10 || !ui->overlay_line || !ui->overlay_circle || !ui->overlay_text) return;
-    if (!MatchesTarget(c, model.guideRow, c.settings)) return;
+    if (model.selection != c.settings.Selection() || !MatchesTarget(c, model.guideRow, c.settings, Fold(c.settings.filter))) return;
     const auto player = ReadPlayer(c.player);
     if (!PlayerValid(player) || player.generation != model.player.generation) return;
     const auto dx = model.target[0] - player.position[0], dy = model.target[1] - player.position[1], dz = model.target[2] - player.position[2];
@@ -667,20 +725,32 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             Json metrics = Json::object();
             if (model && model->report.contains("area_overview") && model->report["area_overview"].is_object())
                 metrics = model->report["area_overview"].value("metrics", Json::object());
-            for (std::size_t index{}; index < std::size(kMetrics); ++index) {
-                const auto& metric = kMetrics[index];
-                auto label = c.text.Text(metric.key, metric.fallback);
-                if (metrics.contains(metric.id)) {
-                    const auto count = CountText(metrics[metric.id], "count"), total = CountText(metrics[metric.id], "total");
-                    const std::string_view args[]{label, count, total}; label = c.text.Format("metric.count", "{0}: {1}/{2}", args);
-                }
+            std::array<std::string, std::size(kMetricLabels)> metricNames;
+            for (std::size_t index{}; index < std::size(kMetricLabels); ++index) {
+                const auto metric = static_cast<ProgressMetric>(index + 1);
+                const auto& [key, fallback] = kMetricLabels[index];
+                const auto id = exploration::MetricKey(metric);
+                const auto bit = MetricBit(metric);
+                auto& name = metricNames[index];
+                name = c.text.Text(key, fallback);
+                std::string label;
+                if (const auto counts = metrics.find(id); counts != metrics.end()) {
+                    const auto count = CountText(*counts, "count"), total = CountText(*counts, "total");
+                    const std::string_view args[]{name, count, total}; label = c.text.Format("metric.count", "{0}: {1}/{2}", args);
+                } else label = name;
                 label += "##metric-" + std::to_string(index);
-                const bool clicked = ui->button_selected ? ui->button_selected(ui->user, StringView(label), 0, 0, c.settings.collectionGroup < 0 && c.settings.metric == static_cast<int>(index + 1), 1) != 0 :
-                    ui->button(ui->user, StringView(label), 0, 0) != 0;
-                if (clicked) { c.settings.collectionGroup = -1; c.settings.metric = static_cast<int>(index + 1); c.settings.page = 0; Queue(c, Command::Refresh); }
+                int selected = c.settings.collectionGroup < 0 && (c.settings.metrics & bit);
+                const bool clicked = ui->button_selected ? ui->button_selected(ui->user, StringView(label), 0, 0, selected, 1) != 0 :
+                    ui->checkbox(ui->user, StringView(label), &selected) != 0;
+                if (clicked) {
+                    if (c.settings.collectionGroup >= 0) c.settings.metrics |= bit;
+                    else c.settings.metrics ^= bit;
+                    c.settings.collectionGroup = -1;
+                    c.settings.page = 0;
+                }
             }
             if (ui->button(ui->user, StringView(c.text.Text("collection.targets", "Collection targets")), 0, 0)) {
-                c.settings.collectionGroup = 0; c.settings.page = 0; Queue(c, Command::Refresh);
+                c.settings.collectionGroup = 0; c.settings.page = 0;
             }
             if (c.settings.collectionGroup >= 0) {
                 const Metric groups[]{
@@ -692,12 +762,12 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     const auto label = c.text.Text(groups[group].key, groups[group].fallback) + "##collect-group-" + groups[group].id;
                     const bool clicked = ui->button_selected ? ui->button_selected(ui->user, StringView(label), 0, 0, c.settings.collectionGroup == group, 1) != 0 :
                         ui->button(ui->user, StringView(label), 0, 0) != 0;
-                    if (clicked) { c.settings.collectionGroup = group; c.settings.page = 0; Queue(c, Command::Refresh); }
+                    if (clicked) { c.settings.collectionGroup = group; c.settings.page = 0; }
                 }
                 if (c.settings.collectionGroup == 0 || c.settings.collectionGroup == 5) {
                     if (ui->button(ui->user, StringView(c.text.Text("action.radar", "Refresh whole-map kibo radar")), 0, 0)) Queue(c, Command::Radar);
                 }
-            } else DrawDetailFilters(c, ui, model.get());
+            } else DrawDetailFilters(c, ui, model && model->selection == c.settings.Selection() ? model.get() : nullptr);
             ui->checkbox(ui->user, StringView(c.text.Text("settings.hide-done", "Hide completed targets")), &c.settings.hideDone);
             ui->checkbox(ui->user, StringView(c.text.Text("settings.available-only", "Next target: active and incomplete only")), &c.settings.availableOnly);
             ui->checkbox(ui->user, StringView(c.text.Text("settings.guide", "Minimap guide to nearest target")), &c.settings.guide);
@@ -705,18 +775,21 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 c.settings.filter = c.filter.data(); c.settings.page = 0;
             }
             const auto nextLabel = c.text.Text("action.next-target", "Teleport to next matching target");
-            const bool targetsReady = model && !model->reportFailed && model->report.contains("details");
+            const auto selection = c.settings.Selection();
+            const bool targetsReady = model && model->selection == selection && !model->reportFailed && model->report.contains("details");
             const bool next = ui->button_enabled ? ui->button_enabled(ui->user, StringView(nextLabel), 0, 0, targetsReady) != 0 :
                 ui->button(ui->user, StringView(nextLabel), 0, 0) != 0;
             if (next && targetsReady) Queue(c, Command::NextTarget);
             if (ui->button(ui->user, StringView(c.text.Text("action.reset-visited", "Reset visited targets")), 0, 0)) Queue(c, Command::ResetVisited);
-            if (c.noNextTarget.load()) ui->text(ui->user, StringView(c.text.Text("error.no-target", "No unvisited target matches the filters")));
-            if (model && model->report.contains("details")) {
+            if (targetsReady && c.noNextTarget.load()) ui->text(ui->user, StringView(c.text.Text("error.no-target", "No unvisited target matches the filters")));
+            if (targetsReady) {
                 const auto& detail = model->report["details"];
                 if (detail.contains("items") && detail["items"].is_array() && ui->begin_table && ui->table_next_row && ui->table_next_column && ui->end_table) {
+                    const bool showCategory = std::popcount(selection.metrics) > 1;
                     std::vector<const Json*> rows;
+                    const auto filter = Fold(c.settings.filter);
                     for (const auto& row : detail["items"]) {
-                        if (!MatchesTarget(c, row, c.settings)) continue;
+                        if (!MatchesTarget(c, row, c.settings, filter)) continue;
                         rows.push_back(&row);
                     }
                     constexpr std::uint32_t pageSize = 40;
@@ -732,15 +805,22 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         for (std::size_t index = c.settings.page * pageSize; index < end; ++index) {
                             const auto& row = *rows[index];
                             const auto id = row.value<std::int64_t>("id", 0);
+                            const auto metric = RowMetric(row);
+                            auto name = RowName(c, row);
+                            if (showCategory && MetricBit(metric)) {
+                                const std::string_view args[]{name, metricNames[static_cast<unsigned>(metric) - 1]};
+                                name = c.text.Format("target.with-category", "{0} ({1})", args);
+                            }
                             ui->table_next_row(ui->user);
-                            ui->table_next_column(ui->user); ui->text(ui->user, StringView(RowName(c, row)));
+                            ui->table_next_column(ui->user); ui->text(ui->user, StringView(name));
                             ui->table_next_column(ui->user); ui->text(ui->user, StringView(std::to_string(id)));
                             ui->table_next_column(ui->user);
                             if (row.contains("completed") && row["completed"].is_boolean())
                                 ui->text(ui->user, StringView(Completed(row) ? c.text.Text("state.complete", "Completed") : c.text.Text("state.incomplete", "Incomplete")));
                             ui->table_next_column(ui->user);
                             if (HasPosition(row)) {
-                                const auto label = c.text.Text("action.teleport", "Teleport") + "##explore-" + std::to_string(id);
+                                const auto category = std::to_string(static_cast<unsigned>(metric));
+                                const auto label = c.text.Text("action.teleport", "Teleport") + "##explore-" + category + "-" + std::to_string(id);
                                 if (ui->button(ui->user, StringView(label), 0, 0)) {
                                     auto intent = std::make_shared<Intent>(); intent->command = Command::Teleport;
                                     intent->position[0] = row["x"].get<double>(); intent->position[1] = row["y"].get<double>(); intent->position[2] = row["z"].get<double>();
@@ -757,6 +837,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             }
         });
         if (before != c.settings) {
+            c.noNextTarget.store(false);
             c.options.store(std::make_shared<const Settings>(c.settings));
             if (!c.config.Queue(Json(c.settings))) Failure(c, "Exploration settings could not be queued for saving");
         }
@@ -781,6 +862,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         sdk::StringView(kId), sdk::StringView("Exploration Tools"), sdk::StringView("Cabbird / sunxiaoshou / Sakuya / CarolBicsi"),
-        sdk::StringView("1.1.2"), Load, Start, Stop, Unload, Update, Draw};
+        sdk::StringView("1.1.4"), Load, Start, Stop, Unload, Update, Draw};
     return sdk::Ok();
 }

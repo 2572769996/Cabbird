@@ -99,6 +99,14 @@ cabbird_add_plugin(HomeAutomation
     PACKAGE_NAME HomeAutomation)
 target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomation PRIVATE /utf-8)
+
+cabbird_add_plugin(AutoShop
+    SOURCES plugins/AutoShop/plugin.cpp
+    MANIFEST plugins/AutoShop/manifest.json
+    PACKAGE_NAME AutoShop)
+target_link_libraries(AutoShop PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(AutoShop PRIVATE /utf-8)
+
 cabbird_add_plugin(DormOutfit
     SOURCES plugins/DormOutfit/plugin.cpp
     MANIFEST plugins/DormOutfit/manifest.json

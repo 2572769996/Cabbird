@@ -101,7 +101,7 @@ bool ReadMapDetails(const Runtime& runtime, Context& c, std::int32_t scene) {
             if (!viewpoints.at(expand)) continue;
             Marker marker;
             marker.id = marker.worldMapId = id;
-            marker.kind = marker.type = 34;
+            marker.kind = marker.type = kPhotoKind;
             marker.mapId = marker.sceneId = scene;
             marker.hasPosition = StructValue(runtime, Member(runtime, rowRoot.get(), "get_Position", {},
                 "UnityEngine.Vector3"), rowRoot.get(), marker.position);

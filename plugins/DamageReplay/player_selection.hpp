@@ -24,7 +24,89 @@ struct PlayerRoster {
 struct PlayerSelection {
     std::uint32_t id{};
     bool enabled{true};
+    std::uint32_t replay_count{};
+    bool has_replay_count{};
+    bool monster_target_enabled{};
 };
+
+struct PlayerReplaySettings {
+    bool enabled{};
+    std::uint32_t replay_count{};
+};
+
+inline PlayerReplaySettings ResolvePlayerReplaySettings(
+    const std::array<PlayerSelection, 2>& selections, std::uint32_t id,
+    bool default_enabled, std::uint32_t default_count) noexcept {
+    for (const auto& selection : selections) {
+        if (selection.id == id)
+            return {selection.enabled, selection.has_replay_count ? selection.replay_count : default_count};
+    }
+    return {default_enabled, default_count};
+}
+
+enum class RecipientSlot : std::uint8_t { Unknown, Self, Peer0, Peer1 };
+
+inline RecipientSlot ResolveRecipientSlot(
+    std::int32_t receiver_entity, std::int32_t controlled_entity,
+    const PlayerRoster& roster) noexcept {
+    if (receiver_entity <= 0 || controlled_entity <= 0 || roster.count > roster.peers.size())
+        return RecipientSlot::Unknown;
+
+    RecipientSlot match = receiver_entity == controlled_entity ? RecipientSlot::Self : RecipientSlot::Unknown;
+    for (std::size_t i{}; i < roster.count; ++i) {
+        const auto peer_entity = roster.peers[i].controlled_entity;
+        if (peer_entity <= 0 || peer_entity != receiver_entity) continue;
+        if (match != RecipientSlot::Unknown) return RecipientSlot::Unknown;
+        match = i == 0 ? RecipientSlot::Peer0 : RecipientSlot::Peer1;
+    }
+    return match;
+}
+
+inline constexpr bool IsMonsterEntityType(std::int32_t entity_type) noexcept {
+    return entity_type == 2 || entity_type == 14 || entity_type == 18;
+}
+
+enum class DamageSourceSlot : std::uint8_t { Unknown, Self, Peer0, Peer1, Monster };
+
+inline DamageSourceSlot ResolveDamageSourceSlot(
+    std::int32_t source_player, std::int32_t source_entity, std::int32_t attacker_entity,
+    bool attacker_type_known, std::int32_t attacker_entity_type,
+    std::int32_t controlled_entity, std::int32_t controlled_player,
+    const PlayerRoster& roster) noexcept {
+    if (roster.count > roster.peers.size()) return DamageSourceSlot::Unknown;
+    auto match = DamageSourceSlot::Unknown;
+    const auto matches = [&](std::int32_t candidate, std::int32_t identity) {
+        return candidate > 0 && identity > 0 && candidate == identity;
+    };
+    if (matches(source_player, controlled_entity) || matches(source_player, controlled_player) ||
+        matches(source_entity, controlled_entity) || matches(source_entity, controlled_player) ||
+        matches(attacker_entity, controlled_entity) || matches(attacker_entity, controlled_player))
+        match = DamageSourceSlot::Self;
+    for (std::size_t i{}; i < roster.count; ++i) {
+        const auto& peer = roster.peers[i];
+        if (!matches(source_player, peer.player_entity) && !matches(source_player, peer.controlled_entity) &&
+            !matches(source_entity, peer.player_entity) &&
+            !matches(source_entity, peer.controlled_entity) && !matches(attacker_entity, peer.player_entity) &&
+            !matches(attacker_entity, peer.controlled_entity)) continue;
+        if (match != DamageSourceSlot::Unknown) return DamageSourceSlot::Unknown;
+        match = i == 0 ? DamageSourceSlot::Peer0 : DamageSourceSlot::Peer1;
+    }
+    if (source_player == 0 && attacker_type_known && IsMonsterEntityType(attacker_entity_type))
+        return match == DamageSourceSlot::Unknown ? DamageSourceSlot::Monster : DamageSourceSlot::Unknown;
+    return match;
+}
+
+inline bool MatchesDamagePlayerIdentity(
+    std::int32_t source_player, std::int32_t source_entity, std::int32_t attacker_entity,
+    std::int32_t player_entity, std::int32_t controlled_entity) noexcept {
+    const auto matches = [](std::int32_t value, std::int32_t identity) {
+        return value > 0 && identity > 0 && value == identity;
+    };
+    return matches(source_player, player_entity) ||
+        matches(source_player, controlled_entity) || matches(source_entity, player_entity) ||
+        matches(source_entity, controlled_entity) || matches(attacker_entity, player_entity) ||
+        matches(attacker_entity, controlled_entity);
+}
 
 // Read only in with_runtime on Game. Cache metadata identities, never managed
 // objects. Render and damage admission consume copied account/entity identities.

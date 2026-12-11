@@ -212,6 +212,7 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     // The game itself says that the pet cannot be given away, and the game
     // is the one who knows.
     if (pet.canNotRelease) reasons.push_back({"release.reason.game_says_no", {}});
+    if (pet.uncertain) reasons.push_back({"release.reason.uncertain", {}});
     if (std::find(config.protectedPetIds.begin(), config.protectedPetIds.end(), pet.petId) !=
         config.protectedPetIds.end())
         reasons.push_back({"release.reason.protected_name", {}});
@@ -271,6 +272,9 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
                                 {std::to_string(config.matchedTalentLaborTopN), label}});
         else if (config.protectMatchedLv3Talent)
             reasons.push_back({"release.reason.talent", {label}});
+        else
+            optional.push_back({"release.reason.talent_unprotected",
+                                {std::to_string(config.matchedTalentLaborTopN), label}});
     }
     if (pet.mountSpeed > 0) {
         if (pet.speed >= config.minMountSpeedCoeff)

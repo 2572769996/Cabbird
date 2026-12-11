@@ -75,6 +75,9 @@
     "filter.close": "關閉",
     "filter.progress_open": "抓了一些（還沒抓滿）",
     "filter.progress_done": "已經抓滿",
-    "filter.progress_none": "還沒抓過（0/M）"
+    "filter.progress_none": "還沒抓過（0/M）",
+    "settings.categories_normal": "普通奇波",
+    "settings.categories_rare": "稀有奇波",
+    "settings.filters_all": "重置篩選"
   }
 }

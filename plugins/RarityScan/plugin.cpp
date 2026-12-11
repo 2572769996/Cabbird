@@ -178,10 +178,7 @@ constexpr auto kEntityType = "Lens.Gameplay.Modules.BigWorld.Entity";
 // needs a moment to travel and to load the area the pet stands in.
 constexpr ULONGLONG kCatchTravelMs = 800;
 
-// Searching or travelling to an unloaded target must not stall a whole attempt.
-constexpr ULONGLONG kCatchSearchMs = 3000;
-
-// An owned capture transaction keeps its full server response window.
+// How long the answer of the server is waited for, in milliseconds.
 constexpr ULONGLONG kCatchAnswerMs = 20000;
 
 // How many times a catch is tried at the place of a row before the plugin
@@ -7438,7 +7435,7 @@ void TryCatchAgain(Context& c) {
     c.catchPollUntil_.store(0);
     c.catchAsked_.store(false);
     c.catchEarliest_.store(GetTickCount64() + kCatchRetryMs);
-    c.catchDeadline_.store(GetTickCount64() + kCatchSearchMs);
+    c.catchDeadline_.store(GetTickCount64() + kCatchAnswerMs);
 }
 
 // Counts a try of the catch.
@@ -8441,8 +8438,9 @@ void CABBIRD_CALL OnScanHotkey(void* raw, CabbirdGenerationHandleV1 handle,
         // A scan that is running is not started again: the button is greyed
         // out while it runs, and the key behaves the same way.
         const auto model = c.model.load();
-        const bool busy = model && (model->phase == Phase::Binding || model->phase == Phase::Catalogue ||
-            model->phase == Phase::Scanning);
+        const bool busy = (model && (model->phase == Phase::Binding || model->phase == Phase::Catalogue ||
+            model->phase == Phase::Scanning)) || c.sweepRunning_.load() ||
+            c.sweepStartRequested_.load() || c.sweepStopRequested_.load();
         if (c.core && c.core->log) {
             const std::string detail = std::string("RarityScan: the scan key fired") +
                 (busy ? ", a scan is running" : "");
@@ -8684,8 +8682,32 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 }
             }
             if (c.ui->button_enabled(c.ui->user, StringView(c.words.Text("settings.categories_all", "Select all")),
-                    0, 0, !c.uiSettings.categories.empty()))
+                    0, 0, !c.uiSettings.categories.empty())) {
                 c.uiSettings.categories.clear();
+                c.uiSettings.page = 0;
+            }
+            c.ui->same_line(c.ui->user, 0, -1);
+            if (c.ui->button_enabled(c.ui->user, StringView(c.words.Text("settings.categories_normal", "Ordinary pets")), 0, 0, true)) {
+                c.uiSettings.categories = {0};
+                c.uiSettings.page = 0;
+            }
+            c.ui->same_line(c.ui->user, 0, -1);
+            if (c.ui->button_enabled(c.ui->user, StringView(c.words.Text("settings.categories_rare", "Rare pets")), 0, 0, true)) {
+                c.uiSettings.categories.clear();
+                for (std::int32_t rarity = 1; rarity < kRarityCount; ++rarity) c.uiSettings.categories.push_back(rarity);
+                c.uiSettings.page = 0;
+            }
+            c.ui->same_line(c.ui->user, 0, -1);
+            if (c.ui->button_enabled(c.ui->user, StringView(c.words.Text("settings.filters_all", "Reset filters")), 0, 0, true)) {
+                c.uiSettings.categories.clear();
+                c.uiSettings.states.clear();
+                c.uiSettings.sources.clear();
+                c.uiSettings.maps.clear();
+                c.uiSettings.progress.clear();
+                c.uiSettings.nameFilter.clear();
+                c.uiSettings.page = 0;
+                c.nameBuffer[0] = '\0';
+            }
         }
 
         // The name search. It runs over the pets' own names, so typing part of
@@ -9592,7 +9614,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 c.catchEntityId_.store(catchRow.kind == "entity" ? catchRow.objectId : 0);
                 c.catchConfigId_.store(catchRow.enemyId);
                 c.catchRarity_.store(catchRow.specialType);
-                c.catchDeadline_.store(GetTickCount64() + kCatchSearchMs);
+                c.catchDeadline_.store(GetTickCount64() + kCatchAnswerMs);
                 c.catchEarliest_.store(GetTickCount64() + kCatchTravelMs);
                 c.catchAsked_.store(false);
                 c.catchTries_.store(0);
@@ -9994,6 +10016,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         cabbird::sdk::StringView("carolbicsi.rarity-scan"), cabbird::sdk::StringView("Rarity Scan"),
-        cabbird::sdk::StringView("CarolBicsi"), cabbird::sdk::StringView("1.3.3"), Load, Start, Stop, Unload, Update, Draw};
+        cabbird::sdk::StringView("CarolBicsi"), cabbird::sdk::StringView("1.3.4"), Load, Start, Stop, Unload, Update, Draw};
     return {CABBIRD_STATUS_V1_OK, 0, {nullptr, 0}};
 }

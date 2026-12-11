@@ -25,7 +25,9 @@
     "attackerPositionOffset": 644,
     "attackerForwardOffset": 656,
     "performanceCollisionsOffset": 704,
-    "collisionInfoSize": 48
+    "collisionInfoSize": 48,
+    "entityDataOffset": 24,
+    "entityTypeOffset": 320
   },
   "symbols": [
     {

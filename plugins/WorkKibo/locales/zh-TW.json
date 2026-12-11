@@ -449,6 +449,10 @@
     "work.on_map": "這張圖抓得到（{0} 種）",
     "work.on_both": "這兩張圖抓得到（{0} 種）",
     "work.off_map": "要去別張圖（{0} 種）",
-    "set.work_land": "落地後開始捕捉的等待（秒）"
+    "set.work_land": "落地後開始捕捉的等待（秒）",
+    "set.upkeep_preview": "僅預覽原生放生與製卡",
+    "set.craft_card.auto": "插件目前使用的卡",
+    "upkeep.preview.release": "預計放生 {0} 隻（預覽，未執行）",
+    "upkeep.preview.craft": "預計製作 {0} 張（預覽，未執行）"
   }
 }

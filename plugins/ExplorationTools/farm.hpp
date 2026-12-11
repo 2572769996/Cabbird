@@ -21,7 +21,7 @@ struct Settings {
     int groups{30};
     std::string keyword;
     float stay{6}, settle{1.5f};
-    int pick{1}, pickItems{1}, pickChests{1}, pickOculus{1}, pickBreakable{}, pickIdle{}, pickMaxSends{3}, pickDungeonRewards{};
+    int pick{1}, pickItems{1}, pickChests{1}, pickOculus{1}, pickBreakable{}, pickIdle{}, pickMaxSends{3}, pickDungeonRewards{}, dungeonRewardMultiplier{1};
     float pickRange{10}, pickInterval{0.5f};
     int aura{1}, auraTargets{8}, auraHits{24}, auraFlash{}, auraColorful{}, auraIdle{};
     float auraRadius{25}, auraInterval{0.6f};
@@ -29,22 +29,25 @@ struct Settings {
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, groups, keyword, stay, settle, pick, pickItems, pickChests,
     pickOculus, pickBreakable, pickIdle, pickMaxSends, pickRange, pickInterval, aura, auraTargets, auraHits,
-    auraFlash, auraColorful, auraIdle, auraRadius, auraInterval, pickDungeonRewards)
+    auraFlash, auraColorful, auraIdle, auraRadius, auraInterval, pickDungeonRewards, dungeonRewardMultiplier)
 inline Json Integer(int low, int high) { return {{"type", "integer"}, {"minimum", low}, {"maximum", high}}; }
 inline Json Schema() {
-    return ObjectSchema({{"groups", Integer(0, 30)}, {"keyword", {{"type", "string"}, {"maxLength", 63}}},
+    auto schema=ObjectSchema({{"groups", Integer(0, 30)}, {"keyword", {{"type", "string"}, {"maxLength", 63}}},
         {"stay", NumberSchema(1.5, 120)}, {"settle", NumberSchema(0.5, 10)}, {"pick", ToggleSchema()},
         {"pickItems", ToggleSchema()}, {"pickChests", ToggleSchema()}, {"pickOculus", ToggleSchema()},
         {"pickBreakable", ToggleSchema()}, {"pickIdle", ToggleSchema()}, {"pickMaxSends", Integer(1, 8)}, {"pickDungeonRewards", ToggleSchema()},
         {"pickRange", NumberSchema(3, 70)}, {"pickInterval", NumberSchema(0.1, 3)}, {"aura", ToggleSchema()},
         {"auraTargets", Integer(1, 20)}, {"auraHits", Integer(1, 64)}, {"auraFlash", ToggleSchema()},
         {"auraColorful", ToggleSchema()}, {"auraIdle", ToggleSchema()}, {"auraRadius", NumberSchema(1, 200)},
-        {"auraInterval", NumberSchema(0.2, 2)}});
+        {"auraInterval", NumberSchema(0.2, 2)}, {"dungeonRewardMultiplier",Integer(1,INT32_MAX)}});
+    auto& required=schema["required"];
+    required.erase(std::remove(required.begin(),required.end(),"dungeonRewardMultiplier"),required.end());
+    return schema;
 }
 inline bool Valid(const Settings& s) {
     return s.groups >= 0 && (s.groups & ~30) == 0 && s.keyword.size() <= 63 && Range(s.stay, 1.5, 120) &&
         Range(s.settle, 0.5, 10) && Toggle(s.pick) && Toggle(s.pickItems) && Toggle(s.pickChests) && Toggle(s.pickOculus) &&
-        Toggle(s.pickBreakable) && Toggle(s.pickIdle) && Toggle(s.pickDungeonRewards) && s.pickMaxSends >= 1 && s.pickMaxSends <= 8 &&
+        Toggle(s.pickBreakable) && Toggle(s.pickIdle) && Toggle(s.pickDungeonRewards) && s.dungeonRewardMultiplier>=1 && s.pickMaxSends >= 1 && s.pickMaxSends <= 8 &&
         Range(s.pickRange, 3, 70) && Range(s.pickInterval, 0.1, 3) && Toggle(s.aura) && Toggle(s.auraFlash) &&
         Toggle(s.auraColorful) && Toggle(s.auraIdle) && s.auraTargets >= 1 && s.auraTargets <= 20 &&
         s.auraHits >= 1 && s.auraHits <= 64 && Range(s.auraRadius, 1, 200) && Range(s.auraInterval, 0.2, 2);
@@ -247,6 +250,21 @@ public:
             check("farm.pick", "Range pickup", desired_.pick); check("farm.pick-items", "Collectibles and kibo eggs", desired_.pickItems);
             check("farm.pick-chests", "Pick up chests", desired_.pickChests); check("farm.pick-oculus", "Pick up oculi", desired_.pickOculus);
             check("farm.pick-dungeon", "Claim dungeon rewards (spends stamina)", desired_.pickDungeonRewards);
+            if(desired_.pickDungeonRewards){
+                number("farm.reward-multiplier","Preferred reward multiplier",desired_.dungeonRewardMultiplier,1,INT32_MAX);
+                if(const auto snapshot=model_.load();snapshot&&snapshot->contains("rewardMultipliers")){
+                    for(const auto& choice:snapshot->at("rewardMultipliers")){
+                        const auto multiplier=choice.get<int>();
+                        const auto amount=std::to_string(multiplier);
+                        const std::string_view args[]{amount};
+                        const auto label=text_->Format("farm.reward-choice","{0}x",args)+"##dungeon-reward-"+amount;
+                        const bool selected=desired_.dungeonRewardMultiplier==multiplier;
+                        const bool clicked=ui->button_selected?ui->button_selected(ui->user,sdk::StringView(label),0,0,selected,1)!=0:
+                            ui->button(ui->user,sdk::StringView(label),0,0)!=0;
+                        if(clicked)desired_.dungeonRewardMultiplier=multiplier;
+                    }
+                }
+            }
             check("farm.pick-breakable", "Harvest trees, ores and crates", desired_.pickBreakable); check("farm.pick-idle", "Pick up while stopped", desired_.pickIdle);
             slider("farm.pick-range", "Pickup range (m)", desired_.pickRange, 3, 70); slider("farm.pick-interval", "Pickup interval (s)", desired_.pickInterval, 0.1f, 3);
             number("farm.pick-budget", "Pickup requests per pass", desired_.pickMaxSends, 1, 8);
@@ -279,7 +297,7 @@ private:
     struct Area {bool active{};std::uint64_t riding{};ULONGLONG backAt{};};
     WorkerOptions Options()const {
         return {effective_.pick,effective_.pickItems,effective_.pickChests,effective_.pickOculus,effective_.pickBreakable,effective_.pickIdle,effective_.pickMaxSends,
-            effective_.pickRange,effective_.pickInterval,effective_.aura,effective_.auraTargets,effective_.auraHits,effective_.auraFlash,effective_.auraColorful,effective_.auraIdle,effective_.auraRadius,effective_.auraInterval,effective_.pickDungeonRewards};
+            effective_.pickRange,effective_.pickInterval,effective_.aura,effective_.auraTargets,effective_.auraHits,effective_.auraFlash,effective_.auraColorful,effective_.auraIdle,effective_.auraRadius,effective_.auraInterval,effective_.pickDungeonRewards,effective_.dungeonRewardMultiplier};
     }
     static std::string Fold(std::string value){for(auto& ch:value)if(ch>='A'&&ch<='Z')ch=static_cast<char>(ch-'A'+'a');return value;}
     // Splits the keyword field into several terms: ASCII space/comma/semicolon/pipe and the full-width
@@ -420,7 +438,7 @@ private:
     void Publish(){
         const auto stats=effects_.Stats();
         model_.store(std::make_shared<Json>(Json{{"running",running_},{"phase",static_cast<int>(phase_)},{"target",current_?current_->name:std::string{}},
-            {"done",done_},{"gone",gone_},{"remaining",remaining_},{"pickSent",stats.pickSent},{"auraHits",stats.auraHits},{"auraKills",stats.auraKills}}));
+            {"done",done_},{"gone",gone_},{"remaining",remaining_},{"pickSent",stats.pickSent},{"auraHits",stats.auraHits},{"auraKills",stats.auraKills},{"rewardMultipliers",effects_.RewardMultipliers()}}));
     }
     bool Ground(const Runtime& runtime, const CabbirdIl2CppApiV2& extended, Vec3 target, Vec3& result) {
         static_assert(sizeof(Vec3) == sizeof(float) * 3);

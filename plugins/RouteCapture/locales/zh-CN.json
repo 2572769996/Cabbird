@@ -390,6 +390,10 @@
     "log.mine_done": "挖矿结束：在{1}挖了 {0} 个矿",
     "boss.linger": "首领已倒下，等待下一条血（{0} 秒）",
     "boss.live": "本图在场首领：计划点 {0} 个（{1} 个还在等刷新），当日首领 {2} 个，目录外首领 {3} 个",
-    "boss.no_points": "▲ 这张地图没有勾选的首领，请在「首领」页勾选"
+    "boss.no_points": "▲ 这张地图没有勾选的首领，请在「首领」页勾选",
+    "set.upkeep_preview": "仅预览原生放生与制卡",
+    "set.craft_card.auto": "插件当前使用的卡",
+    "upkeep.preview.release": "预计放生 {0} 只（预览，未执行）",
+    "upkeep.preview.craft": "预计制作 {0} 张（预览，未执行）"
   }
 }

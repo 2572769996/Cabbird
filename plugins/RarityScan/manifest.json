@@ -4,7 +4,7 @@
   "name": "Rarity Scan",
   "author": "CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "description": "Scans the whole map for wild pets and shows their rarity (ordinary, colour, flash, star colour), with a teleport and a catch action for each one.",
   "entry": "plugin.dll",
   "api": {

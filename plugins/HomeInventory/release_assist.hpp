@@ -108,6 +108,8 @@ struct Pet final {
     bool isSpecial{};
     // The game itself says that the pet cannot be given away.
     bool canNotRelease{};
+    // The native export could not read a value used by the release rules
+    bool uncertain{};
     int special{};
     int mountSpeed{};
     int speed{};

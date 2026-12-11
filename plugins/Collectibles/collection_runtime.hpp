@@ -36,13 +36,14 @@ struct TargetPresence { CompletionState completion{CompletionState::Unavailable}
 enum class PickupKind { None, Collection, Book, Special };
 struct Target {
     std::int32_t mapId{};
+    std::int32_t spawnerId{};
     std::array<double, 3> position{};
     bool chest{};
     CompletionState completion{CompletionState::Unknown};
     RouteState route{RouteState::Queued};
     std::string kind;
-    std::int32_t collectionId{}, categoryId{};
-    std::string categoryLabel, name;
+    std::int32_t collectionId{}, categoryId{}, itemId{};
+    std::string categoryLabel, name, nameKey;
     bool official{};
     PickupKind nativePickup{PickupKind::None};
     bool livePosition{};
@@ -66,7 +67,7 @@ constexpr auto kList = "System.Collections.Generic.List<System.Int32>";
 enum class Call : std::size_t {
     World, WorldId, Scene, MapManager, InteractManager, Prepared, Objects, Position, Completion,
     Host, WorldEntity, WorldGuid, Sid, Enabled, CanTrigger, Action, HasInteractionAction, Trigger, DirectChest, CompleteChest,
-    MapRow, MapSpawner, CollectId, CollectType, CollectName, CollectSpawners, CategoryId, CategoryName, CategoryShow, LangValue, TableReady,
+    MapRow, MapSpawner, CollectId, CollectType, CollectItemId, CollectName, CollectSpawners, CategoryId, CategoryName, CategoryShow, LangValue, TableReady,
     Aoi, UpdateAoi, HostValid, WorldUnitManager, WorldUnit, UnitMapId,
     InstanceUnitId, ComponentInParent, NativeChestClick, EnumParse,
     RunningGraphs, GraphTarget, GraphEntity, GraphMapId, GraphBinder, GraphNodes, GraphRunning, GraphPaused, NewFlow, FinishPuzzle, LegacyPuzzleFinish, Response, FlowOutputCall, PortConnected, GateInput, ImmediateChestAction, PortParent,
@@ -109,6 +110,7 @@ inline const Shape kShapes[] = {
     {"Azur.Gameplay.Table", "TDWorldmap", "get_spawnerId", "System.Int32", false, {}, "mapSpawner"},
     {"Azur.Gameplay.Table", "TDWorldCollecting", "get_id", "System.Int32", false, {}, "collectId"},
     {"Azur.Gameplay.Table", "TDWorldCollecting", "get_type", "System.Int32", false, {}, "collectType"},
+    {"Azur.Gameplay.Table", "TDWorldCollecting", "get_itemId", "System.Int32"},
     {"Azur.Gameplay.Table", "TDWorldCollecting", "get_name", "Lens.Gameplay.Modules.BigWorld.Config.LangString", false, {}, "collectName"},
     {"Azur.Gameplay.Table", "TDWorldCollecting", "get_spawnerId", kList, false, {}, "collectSpawners"},
     {"Azur.Gameplay.Table", "TDWorldCollectingType", "get_id", "System.Int32", false, {}, "categoryId"},
@@ -216,11 +218,12 @@ inline bool ClassifyTarget(Target& target, const CatalogEntry* entry, PickupKind
     if (entry) {
         target.official = true;
         target.collectionId = entry->collectionId; target.categoryId = entry->typeId;
-        target.categoryLabel = entry->category; target.name = entry->name;
+        target.itemId = entry->itemId;
+        target.categoryLabel = entry->category; target.name = entry->name; target.nameKey = entry->nameKey;
         return true;
     }
     if (native != PickupKind::None) { target.nativePickup = native; return true; }
-    return target.kind == "Oculus" || target.kind == "KiboEgg";
+    return target.kind == "Oculus" || target.kind == "KiboEgg" || target.kind == "KiboEggI";
 }
 
 class Collector final {
@@ -385,8 +388,9 @@ public:
         auto* kind = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "EWorldObjectType");
         if (!kind) return Error(std::string(kObjectType) + " class unavailable");
         chests_.clear(); collections_.clear(); actions_.clear(); chestActions_.clear();
-        const auto add = [&](const char* name, std::vector<ScanType>& destination, bool chest) {
+        const auto add = [&](const char* name, std::vector<ScanType>& destination, bool chest, bool optional = false) {
             auto* field = runtime.FindField(kind, name);
+            if (!field && optional) return true;
             if (!field || runtime.TypeName(api.il2cpp_field_get_type(field)) != kObjectType ||
                 (api.il2cpp_field_get_flags(field) & 0x40u) == 0) return Error(std::string(kObjectType) + '.' + name + " literal unavailable");
             std::int32_t value{}; api.il2cpp_field_static_get_value(field, &value);
@@ -398,6 +402,7 @@ public:
             if (!add(name, chests_, true)) return false;
         for (const auto* name : {"Item", "BreakableItem", "PlayableBreakableItem", "Oculus", "KiboEgg"})
             if (!add(name, collections_, false)) return false;
+        if (!add("KiboEggI", collections_, false, true)) return false;
         auto* completeState = runtime.FindClassAnyImage("Azur.Gameplay.World.Service.Map", "EObjectServerCompleteState");
         if (!completeState) return Error("Azur.Gameplay.World.Service.Map.EObjectServerCompleteState class unavailable");
         auto* completeField = runtime.FindField(completeState, "Complete");
@@ -428,7 +433,7 @@ public:
         if (!receipt_.Validate(runtime, metadata_) || !receipt_.Install(entries_[static_cast<std::size_t>(Call::Response)])) return Error("native reward response observer unavailable");
         ready_ = true;
         catalog_.Bind({Get(Call::CategoryId), Get(Call::CategoryName), Get(Call::CategoryShow),
-            Get(Call::CollectId), Get(Call::CollectType), Get(Call::CollectName), Get(Call::CollectSpawners),
+            Get(Call::CollectId), Get(Call::CollectType), Get(Call::CollectItemId), Get(Call::CollectName), Get(Call::CollectSpawners),
             Get(Call::LangValue), Get(Call::TableReady)});
         failure_.clear();
         return true;
@@ -508,6 +513,7 @@ public:
                     if (!Invoke(runtime, Get(Call::MapRow), nullptr, rowArgs, row) || !row) return ScanError("TDWorldmapTable.GetData current-map invocation failed");
                     Root rowRoot(runtime, row); std::int32_t spawner{};
                     if (!StructValue(runtime, Get(Call::MapSpawner), rowRoot.get(), spawner)) return ScanError("TDWorldmap.get_spawnerId invocation failed");
+                    target.spawnerId = spawner;
                     const auto* entry = catalog_.Find(spawner);
                     const auto native = loadedPickups_.find(id);
                     if (!ClassifyTarget(target, entry, native == loadedPickups_.end() ? PickupKind::None : native->second)) {

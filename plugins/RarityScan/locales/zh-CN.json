@@ -3,9 +3,9 @@
   "locale": "zh-CN",
   "messages": {
     "window.title": "稀有度扫描",
-      "map.100": "新芽山谷",
-      "map.101": "弗利斯城邦",
-      "map.200": "夏露露村",
+    "map.100": "新芽山谷",
+    "map.101": "弗利斯城邦",
+    "map.200": "夏露露村",
     "rarity.normal": "普通奇波",
     "rarity.color": "异色奇波",
     "rarity.flash": "闪光奇波",
@@ -75,6 +75,9 @@
     "filter.close": "关闭",
     "filter.progress_open": "抓了一些（还没抓满）",
     "filter.progress_done": "已经抓满",
-    "filter.progress_none": "还没抓过（0/M）"
+    "filter.progress_none": "还没抓过（0/M）",
+    "settings.categories_normal": "普通奇波",
+    "settings.categories_rare": "稀有奇波",
+    "settings.filters_all": "重置筛选"
   }
 }

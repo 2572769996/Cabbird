@@ -55,6 +55,22 @@
     "traced.source.current": "当前追踪",
     "traced.source.explore": "探索追踪",
     "traced.source.mark": "地图标记",
-    "window.title": "地图标记"
+    "window.title": "地图标记",
+    "kind.boss": "首领",
+    "kind.reborn_door": "重生门",
+    "kind.sub_transfer": "次级传送点",
+    "kind.monster_boss": "怪物首领",
+    "kind.specialpet": "特殊奇波",
+    "kind.mythicalpet": "传说奇波",
+    "kind.kiboduel": "奇波对决组",
+    "kind.kibo_duel": "奇波对决",
+    "kind.area_level": "区域等级",
+    "kind.npc": "NPC",
+    "kind.tasknpc": "任务 NPC",
+    "kind.entrust": "委托 NPC",
+    "kind.wild_buff": "野外增益设施",
+    "action.previous_page": "上一页",
+    "action.next_page": "下一页",
+    "state.page": "第 {0}/{1} 页（{2} 个标记）"
   }
 }

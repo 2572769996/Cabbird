@@ -2,9 +2,9 @@
   "schemaVersion": 2,
   "id": "cabbird.dorm-outfit",
   "name": "Dorm Outfit",
-  "author": "Sakuya",
+  "author": "Sakuya, CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Heroes wear the look their dorm shows them in outside the dorm, on this client only.",
   "entry": "plugin.dll",
   "api": {

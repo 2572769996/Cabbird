@@ -55,6 +55,22 @@
     "traced.source.current": "目前追蹤",
     "traced.source.explore": "探索追蹤",
     "traced.source.mark": "地圖標記",
-    "window.title": "地圖標記"
+    "window.title": "地圖標記",
+    "kind.boss": "首領",
+    "kind.reborn_door": "重生門",
+    "kind.sub_transfer": "次級傳送點",
+    "kind.monster_boss": "怪物首領",
+    "kind.specialpet": "特殊奇波",
+    "kind.mythicalpet": "傳說奇波",
+    "kind.kiboduel": "奇波對決組",
+    "kind.kibo_duel": "奇波對決",
+    "kind.area_level": "區域等級",
+    "kind.npc": "NPC",
+    "kind.tasknpc": "任務 NPC",
+    "kind.entrust": "委託 NPC",
+    "kind.wild_buff": "野外增益設施",
+    "action.previous_page": "上一頁",
+    "action.next_page": "下一頁",
+    "state.page": "第 {0}/{1} 頁（{2} 個標記）"
   }
 }

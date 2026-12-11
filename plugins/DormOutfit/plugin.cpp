@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -162,7 +163,9 @@ struct Context {
     Settings settings;            // guarded by mutex
     std::vector<HeroRow> rows;    // guarded by mutex
     std::string error;            // guarded by mutex
+    std::string inspectionError;  // game thread: diagnostics must not interrupt outfit switching
     UnitMap applied;              // game thread
+    std::set<int> inspectedModels; // game thread: one diagnostic per instantiated formation model
     bool reload{};                // game thread: the formation still has to reload
     Clock::time_point next;       // game thread
 };
@@ -282,6 +285,109 @@ std::shared_ptr<const Swap> BuildSwap(native::Runtime& r, const CabbirdIl2CppSer
 void Log(Context& c, std::uint32_t level, const std::string& line) {
     c.core->log(c.core->user, level, cabbird::sdk::StringView(line));
 }
+
+// Read the actual, completed formation model. Registered cloth maps alone cannot distinguish a
+// missing simulation asset from a prefab with embedded components that were never registered.
+// Keep this bounded to our formation, once per instance, without changing bones or cloth state.
+void InspectModels(Context& c, native::Runtime& r) {
+    constexpr auto avatarTypes = "Lens.Gameplay.Managers.CostumeChangeManager.";
+    auto* players = r.Invoke(r.Method(kWorld, "get_playerMgr", "Azur.Gameplay.PlayerModule.PlayerManager", {}, true));
+    auto* mine = players ? Call(r, players, "get_myPlayerData", "Azur.Gameplay.PlayerModule.MyPlayerData") : nullptr;
+    if (!mine) return;
+    for (auto* formation : r.Items(r.Ref(mine, "formationHeroes",
+             "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.PlayerModule.FormationHero>"), 16)) {
+        auto* handle = Call(r, formation, "GetHeroEntity", "Lens.Gameplay.Modules.BigWorld.EntityHandle");
+        if (!handle || !r.Value<bool>(Call(r, handle, "IsValid", "System.Boolean"))) continue;
+        auto* entity = Call(r, handle, "get_entity", "Lens.Gameplay.Modules.BigWorld.Entity");
+        if (!entity || !r.Value<bool>(Call(r, entity, "get_isReady", "System.Boolean"))) continue;
+        auto* avatar = Call(r, entity, "get_biologyAvatar", (std::string(avatarTypes) + "BiologyAvatar").c_str());
+        if (!avatar) continue;
+        const auto instance = Int(r, avatar, "GetInstanceID");
+        if (c.inspectedModels.contains(instance)) continue;
+        auto* parts = Call(r, avatar, "get_part", (std::string(avatarTypes) + "PartSerializeData").c_str());
+        if (!parts || !r.Value<bool>(Call(r, parts, "IsAllLoaded", "System.Boolean"))) continue;
+        auto* cloth = Call(r, avatar, "get_magicaCloth2", (std::string(avatarTypes) + "MagicaCloth2SerializeData").c_str());
+        if (!cloth || r.Value<bool>(Call(r, cloth, "get_IsAssembling", "System.Boolean"))) continue;
+        c.inspectedModels.insert(instance);
+        try {
+            auto emit = [&](const char* kind, Json data) {
+                data["modelInstance"] = instance;
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string("Dorm outfit ") + kind + ": " + data.dump());
+            };
+            auto entries = [&](Object* hashList, std::size_t limit) {
+                // HashList.Values is a value type; enumerating HashList itself yields key/value
+                // pairs. Its existing list getter gives the actual part/component objects.
+                return r.Items(Call(r, hashList, "get_luaList", "@ref"), limit);
+            };
+            auto* bone = Call(r, avatar, "get_bone", (std::string(avatarTypes) + "BoneSerializeData").c_str());
+            auto* go = Call(r, avatar, "get_gameObject", "UnityEngine.GameObject");
+            bool includeInactive = true;
+            const auto* children = r.Method("UnityEngine.GameObject", "GetComponentsInChildren", "UnityEngine.Component[]",
+                {"System.Type", "System.Boolean"});
+            auto* oldCloth = Call(r, avatar, "get_magicaCloth", (std::string(avatarTypes) + "MagicaClothSerializeData").c_str());
+            emit("model", {{"entity", r.Read<std::int32_t>(formation, "heroEntityId", "System.Int32")},
+                {"unit", Int(r, entity, "get_unitId")},
+                {"registeredCloth2", entries(r.Ref(cloth, "clothMap"), 1024).size()},
+                {"registeredCloth1", oldCloth ? entries(r.Ref(oldCloth, "clothMap"), 1024).size() : 0},
+                {"clothActive", r.Read<bool>(cloth, "isActive", "System.Boolean")},
+                {"clothWeight", r.Value<float>(Call(r, cloth, "get_blendWeight", "System.Single"))}});
+            for (const auto type : {"MagicaCloth2.MagicaCloth", "Lens.Gameplay.Tools.MagicaCloth.BaseCloth", "UnityEngine.Cloth"}) {
+                const auto components = r.Items(r.Invoke(children, go, {r.SystemType(type), &includeInactive}), 1024);
+                emit("components", {{"type", type}, {"count", components.size()}});
+                for (auto* component : components) {
+                    Json data{{"type", type}, {"name", r.View().ReadString(Call(r, component, "get_name", "System.String")).value_or("")},
+                        {"enabled", r.Value<bool>(Call(r, component, "get_enabled", "System.Boolean"))}};
+                    if (std::string_view(type) == "MagicaCloth2.MagicaCloth") {
+                        data["weight"] = r.Read<float>(component, "blendWeightProperty", "System.Single");
+                        // Read the field: get_Process lazily constructs a process in some builds.
+                        auto* process = r.Ref(component, "process", "MagicaCloth2.ClothProcess");
+                        if (process) {
+                            data["team"] = Int(r, process, "get_TeamId");
+                            data["running"] = r.Value<bool>(Call(r, process, "IsRunning", "System.Boolean"));
+                            data["result"] = r.View().ReadString(Call(r,
+                                Call(r, process, "get_InitDataResult", "MagicaCloth2.ResultCode"),
+                                "ToString", "System.String")).value_or("");
+                        } else data["process"] = nullptr;
+                    }
+                    emit("component", std::move(data));
+                }
+            }
+            struct Vector3 { float x, y, z; };
+            auto vector = [](Vector3 value) { return Json::array({value.x, value.y, value.z}); };
+            for (auto* part : entries(r.Ref(parts, "avatarPartMap"), 256)) {
+                const auto name = r.View().ReadString(r.Ref(part, "partName", "System.String")).value_or("");
+                const auto path = "Character/MagicaCloth2/ast_" + name + ".asset";
+                const auto available = r.Value<bool>(r.Invoke(r.Method("Lens.Framework.AzurAssets", "CheckLocationValid",
+                    "System.Boolean", {"System.String"}, true), nullptr, {r.String(path)}));
+                emit("part", {{"name", name}, {"cloth2Resource", available}});
+                for (auto* mesh : r.Items(Call(r, part, "get_meshDatas", (std::string(avatarTypes) + "MeshData[]").c_str()), 128)) {
+                    for (auto* rest : r.Items(r.Ref(mesh, "bones", (std::string(avatarTypes) + "BoneData[]")), 2048)) {
+                        const auto boneName = r.View().ReadString(r.Ref(rest, "boneName", "System.String")).value_or("");
+                        auto lower = boneName;
+                        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                        if (lower.find("foot") == std::string::npos && lower.find("toe") == std::string::npos &&
+                            lower.find("ankle") == std::string::npos && lower.find("heel") == std::string::npos) continue;
+                        auto hash = r.Read<std::int32_t>(rest, "boneHash", "System.Int32");
+                        auto* transform = Call(r, bone, "GetBone", "UnityEngine.Transform", {"System.Int32"}, {&hash});
+                        Json data{{"part", name}, {"bone", boneName}, {"bound", transform != nullptr},
+                            {"restPosition", vector(r.Read<Vector3>(rest, "localPosition", "UnityEngine.Vector3"))},
+                            {"restEuler", vector(r.Read<Vector3>(rest, "localEulerAngles", "UnityEngine.Vector3"))},
+                            {"restScale", vector(r.Read<Vector3>(rest, "localScale", "UnityEngine.Vector3"))}};
+                        if (transform) {
+                            data["position"] = vector(r.Value<Vector3>(Call(r, transform, "get_localPosition", "UnityEngine.Vector3"), "UnityEngine.Vector3"));
+                            data["euler"] = vector(r.Value<Vector3>(Call(r, transform, "get_localEulerAngles", "UnityEngine.Vector3"), "UnityEngine.Vector3"));
+                            data["scale"] = vector(r.Value<Vector3>(Call(r, transform, "get_localScale", "UnityEngine.Vector3"), "UnityEngine.Vector3"));
+                        }
+                        emit("foot", std::move(data));
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "Dorm outfit model inspection: " + std::string(e.what()));
+        }
+    }
+}
+
 void Fail(Context& c, std::string message) {
     {
         std::scoped_lock lock(c.mutex);
@@ -320,6 +426,16 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             c.reload = true;
         }
         if (c.reload && ReloadFormation(r)) c.reload = false;
+        if (settings.enabled && !c.reload) {
+            try { InspectModels(c, r); }
+            catch (const std::exception& e) {
+                if (c.inspectionError != e.what()) {
+                    c.inspectionError = e.what();
+                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "Dorm outfit model inspection: " + c.inspectionError);
+                }
+            }
+        }
+        else if (!settings.enabled) c.inspectedModels.clear();
         return Ok();
     } catch (const std::exception& e) {
         Fail(c, e.what());
@@ -504,6 +620,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         cabbird::sdk::StringView("cabbird.dorm-outfit"), cabbird::sdk::StringView("Dorm Outfit"),
-        cabbird::sdk::StringView("Sakuya"), cabbird::sdk::StringView("0.1.5"), Load, Start, Stop, Unload, Update, Draw};
+        cabbird::sdk::StringView("Sakuya, CarolBicsi"), cabbird::sdk::StringView("0.1.6"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

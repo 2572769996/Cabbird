@@ -408,6 +408,10 @@
     "boss.live": "本图在场首领：计划点 {0} 个（{1} 个还在等刷新），当日首领 {2} 个，目录外首领 {3} 个",
     "boss.god": "巡回时无敌（不受伤害）",
     "map.halo": "夏露露村",
-    "map.number": "地图 {0}"
+    "map.number": "地图 {0}",
+    "set.upkeep_preview": "仅预览原生放生与制卡",
+    "set.craft_card.auto": "插件当前使用的卡",
+    "upkeep.preview.release": "预计放生 {0} 只（预览，未执行）",
+    "upkeep.preview.craft": "预计制作 {0} 张（预览，未执行）"
   }
 }

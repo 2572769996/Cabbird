@@ -23,7 +23,7 @@ struct WorkerOptions {
     float pickRange{},pickInterval{};
     int aura{},auraTargets{},auraHits{},auraFlash{},auraColorful{},auraIdle{};
     float auraRadius{},auraInterval{};
-    int pickDungeonRewards{};
+    int pickDungeonRewards{},dungeonRewardMultiplier{1};
 };
 struct WorkerStats { std::uint64_t pickSent{},auraHits{},auraKills{}; };
 
@@ -48,6 +48,7 @@ class NativeWorkers final {
         std::int32_t sid{},chest{};
         double deadline{};
         bool sent{};
+        std::vector<int> multipliers;
         DungeonReward(Runtime& r,Object* object,std::int32_t interaction,double now)
             :action(r,object),sid(interaction),deadline(now+8){}
     };
@@ -68,6 +69,9 @@ public:
     bool AuraNative() const noexcept { return loaded_; }
     bool Owned() const noexcept { return errorSet_||!requests_.empty()||dungeonReward_||aura_.Owned(); }
     WorkerStats Stats() const noexcept { return stats_; }
+    const std::vector<int>& RewardMultipliers() const noexcept {
+        return dungeonReward_&&!dungeonReward_->multipliers.empty()?dungeonReward_->multipliers:rewardMultipliers_;
+    }
     // Diagnostics for the traversal: why the pickup worker did or did not collect a target.
     std::string Note(std::int32_t id) const {
         if(const auto found=notes_.find(id);found!=notes_.end())return found->second;
@@ -114,8 +118,18 @@ public:
         const bool pickup=options.pick&&(traversalRunning||options.pickIdle)&&
             (options.pickItems||options.pickChests||options.pickOculus||options.pickBreakable||options.pickDungeonRewards);
         const bool aura=options.aura&&(traversalRunning||options.auraIdle);
-        if(!pickup&&!aura&&!Owned()&&!auraActive_){ClearPickup();return;}
         Runtime r(api,&cache_);
+        if(options.pickDungeonRewards&&rewardMultipliers_.empty()){
+            cabbird::plugins::xlua::Values values(r);
+            auto* templates=values.GetGlobal("L_GameTpl");
+            const auto constants=values.CallMethod(templates,"getGameConstTpl");
+            Require(!constants.empty(),"Dungeon reward configuration is unavailable");
+            const auto configured=values.CallMethod(constants.front(),"getEntrustStaminaReward");
+            Require(!configured.empty(),"Dungeon reward multipliers are unavailable");
+            rewardMultipliers_=ReadRewardMultipliers(values,configured.front());
+            if(std::find(rewardMultipliers_.begin(),rewardMultipliers_.end(),1)==rewardMultipliers_.end())rewardMultipliers_.insert(rewardMultipliers_.begin(),1);
+        }
+        if(!pickup&&!aura&&!Owned()&&!auraActive_){ClearPickup();return;}
         std::exception_ptr failure;
         const auto part=[&](auto&& operation){try{operation();}catch(...){if(!failure)failure=std::current_exception();}};
         part([&] {
@@ -258,14 +272,12 @@ private:
         // bind the names this client has and skip the rest instead of failing the whole collection.
         for(const char* name:{"Item","KiboEgg","Wumi","BreakableItem","PlayableBreakableItem","TreasureChest","Chest","ChestWooden","ChestSilver","ChestIron","ChestGold","PuzzleChestItem","ChestEnemies","Oculus"})
             if(r.TryField(kObjectType,name,kObjectType,true))objectTypes_.emplace(name,r.Enum(kObjectType,name));
-        normal_=r.Enum(kInteractType,"InteractNormal");collect_=r.Enum(kInteractType,"InteractCollectTool");attacked_=r.Enum(kInteractType,"InteractAttacked");
         for(const char* name:{"TreasureChest","Chest","ChestWooden","ChestSilver","ChestIron","ChestGold","PuzzleChestItem","ChestEnemies"})
             if(const auto found=objectTypes_.find(name);found!=objectTypes_.end())chestTypes_.insert(found->second);
+        normal_=r.Enum(kInteractType,"InteractNormal");collect_=r.Enum(kInteractType,"InteractCollectTool");attacked_=r.Enum(kInteractType,"InteractAttacked");
         constexpr auto interact="Azur.Gameplay.World.WorldInteract.InteractType";
         for(const char* name:{"dungeonChest","suYaDungeonChest","worldBossChest","randomChest"})
             if(r.TryField(interact,name,interact,true))nativeChestTypes_.insert(r.Enum(interact,name));
-        for(const char* name:{"Default","ChangeUnitState","DirectSendMessage","InteractSetComplete"})
-            if(r.TryField(interact,name,interact,true))nativeWorldTypes_.insert(r.Enum(interact,name));
         if(r.TryField(interact,"PickupAstraxiom",interact,true))astraType_=r.Enum(interact,"PickupAstraxiom");
         enumsReady_=true;
     }
@@ -505,12 +517,10 @@ private:
             }
         }
     }
-    std::int32_t NativeObjectId(Runtime& r,Object* host,bool& sceneHost,bool& chest) {
+    std::int32_t NativeObjectId(Runtime& r,Object* host) {
         constexpr auto hostType="Azur.Gameplay.World.WorldInteract.WorldInteractHost";
-        sceneHost=false;
         if(auto* entity=r.Invoke(r.Method(hostType,"GetWorldEntity","Lens.Gameplay.Modules.BigWorld.WorldEntity"),host))
             return r.Value<std::int32_t>(r.Invoke(r.Method(ClassOf(r,entity),"GetWorldGuid","System.Int32"),entity));
-        sceneHost=true;
         // Some puzzle and reward chests are scene WorldInstances, not WorldEntities.
         auto* go=r.Ref(host,"m_Go","UnityEngine.GameObject");
         if(!go)return 0;
@@ -523,8 +533,19 @@ private:
         auto* units=r.Invoke(r.Method(kWorld,"get_worldUnitMgr","Azur.Gameplay.Units.WorldUnitMgr",{},true));
         auto* unit=units?r.Invoke(r.Method(ClassOf(r,units),"GetWorldUnit","Azur.Gameplay.Units.World.WorldUnit",{"System.UInt64"}),units,{&unitId}):nullptr;
         if(!unit)return 0;
-        chest=chestTypes_.contains(r.Read<std::int32_t>(unit,"ObjectType",kObjectType));
         return Property<std::int32_t>(r,unit,"WorldMapId","System.Int32");
+    }
+    static std::vector<int> ReadRewardMultipliers(cabbird::plugins::xlua::Values& values,Object* table) {
+        Require(table&&values.Type(table)=="XLua.LuaTable","Dungeon reward multiplier list is unavailable");
+        const auto count=values.Length(table);
+        Require(count>0&&count<=128,"Dungeon reward multiplier list is invalid");
+        std::vector<int> result;
+        for(int index=1;index<=count;++index){
+            const auto value=values.Integer(values.Get(table,values.Box<std::int32_t>(index)));
+            Require(value>0&&value<=INT32_MAX,"Dungeon reward multiplier is invalid");
+            result.push_back(static_cast<int>(value));
+        }
+        return result;
     }
     void PollDungeonReward(Runtime& r,const WorkerOptions& options,double now) {
         if(!dungeonReward_)return;
@@ -546,14 +567,61 @@ private:
         }
         const auto chest=r.Read<std::int32_t>(action,"m_StaminaChestId","System.Int32");
         Require(chest>0,"Native dungeon reward has no stamina chest identity");
+        const auto pages=values.CallMethod(ui,"getPage",{page});
+        Require(!pages.empty(),"Dungeon reward page is unavailable");
+        auto* rewardPage=values.Get(pages.front(),"cls");
+        Require(rewardPage&&values.Integer(values.Get(rewardPage,"_staminaChestId"))==static_cast<std::uint64_t>(chest),
+            "Dungeon reward page belongs to a different chest");
+        const auto first=values.Boolean(values.Get(rewardPage,"isFirst"));
+        const auto multiple=values.Boolean(values.Path(rewardPage,{"bind","go_rewardTimeOpen"}));
+        const auto allowed=first||!multiple?std::vector<int>{1}:ReadRewardMultipliers(values,values.Get(rewardPage,"staminaReward"));
+        dungeonReward_->multipliers=allowed;
         auto* store=r.Invoke(r.Method("Lens.Gameplay.Managers.LuaShitManager","get_L_MultiDungeonStore","XLua.LuaTable",{},true));
-        // ModuleChallengeAutoBattle uses this exact game API after preparing the
-        // DungeonChestAction listener. Request one reward; the game checks and
-        // deducts stamina. Never synthesize a world-map interaction for it.
+        auto* chestTpl=values.CallMethod(values.GetGlobal("L_GameTpl"),"getStaminaChestDropTpl").at(0);
+        auto* row=values.CallMethod(chestTpl,"getTplById",{values.Box(chest)}).at(0);
+        auto* need=values.CallMethod(chestTpl,"getNeed",{row}).at(0);
+        auto* costs=values.Call(values.Get(values.GetGlobal("L_DataUtil"),"parseRewardConfig"),{need}).at(0);
+        auto* inventory=values.GetGlobal("L_ItemTplManager");
+        auto affordable=static_cast<std::uint64_t>(options.dungeonRewardMultiplier);
+        const auto weekly=values.CallMethod(store,"needWeeklyCount",{costs}).at(0);
+        if(values.Boolean(weekly)){
+            auto* constants=values.GetGlobal("L_Const");
+            const auto left=values.CallMethod(inventory,"getItemNum",{values.Path(constants,{"resType","currency"}),
+                values.Path(constants,{"currencyType","weeklyDungeonCount"})}).at(0);
+            if(values.Integer(left)==0)affordable=0;
+        }
+        // First-clear rewards waive the primary cost, as in the game's own
+        // checkDungeonGetReward. Other rewards use this chest's actual currency.
+        if(!first){
+            Require(values.Length(costs)>0,"Dungeon reward cost list is empty");
+            auto* cost=values.Get(costs,values.Box<std::int32_t>(1));
+            const auto price=values.Integer(values.Get(cost,"itemNum"));
+            const auto balance=values.CallMethod(inventory,"getItemNum",{values.Get(cost,"itemType"),values.Get(cost,"itemId")}).at(0);
+            if(price)affordable=std::min(affordable,values.Integer(balance)/price);
+        }
+        int multiplier{},index{};
+        for(std::size_t i{};i<allowed.size();++i)if(allowed[i]<=options.dungeonRewardMultiplier&&allowed[i]>=multiplier){
+            if(static_cast<std::uint64_t>(allowed[i])<=affordable){multiplier=allowed[i];index=static_cast<int>(i+1);}
+        }
+        if(!multiplier){
+            nativeTried_[dungeonReward_->sid]=std::numeric_limits<double>::infinity();
+            if(std::isfinite(dungeonReward_->deadline))
+                Log("Dungeon reward paused: insufficient currency or weekly allowance, chest="+std::to_string(chest));
+            // Keep the existing page available for a manual refill. No request
+            // or page reopen is sent while its resource checks still fail.
+            dungeonReward_->deadline=std::numeric_limits<double>::infinity();
+            return;
+        }
+        // Use the actual page's current restriction and original confirmation
+        // context, including the first-clear flag. The game owns cost checks,
+        // stamina deduction, reward limits and the resulting transaction.
+        if(multiple&&!first)values.CallMethod(rewardPage,"changeSetting",{values.Box<std::int32_t>(index)});
+        auto* pause=values.Get(rewardPage,"pauseTimeStart");
+        Require(pause!=nullptr,"Dungeon reward timing context is unavailable");
         dungeonReward_->sent=true;dungeonReward_->chest=chest;dungeonReward_->deadline=now+15;
         nativeTried_[dungeonReward_->sid]=std::numeric_limits<double>::infinity();
-        values.CallMethod(store,"checkDungeonGetReward",{values.Box(chest),values.Box<std::int32_t>(1),values.Box<std::int32_t>(0),nullptr,values.Box(true)});
-        Log("Dungeon reward requested through the game stamina flow: chest="+std::to_string(chest));
+        values.CallMethod(store,"checkDungeonGetReward",{values.Box(chest),values.Box<std::int32_t>(multiplier),pause,page,values.Box(false),values.Box(first)});
+        Log("Dungeon reward requested through the game stamina flow: chest="+std::to_string(chest)+" multiplier="+std::to_string(multiplier)+" requested="+std::to_string(options.dungeonRewardMultiplier)+" first="+(first?"true":"false"));
     }
     void Log(const std::string& line)const {
         if(core_)core_->log(core_->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,cabbird::sdk::StringView(line));
@@ -581,28 +649,24 @@ private:
             const auto action=Property<std::int32_t>(r,data,"InteractType",interactType);
             const bool astra=astraType_&&action==*astraType_;
             const bool reward=nativeChestTypes_.contains(action);
-            if((astra&&!options.pickOculus)||(!astra&&!options.pickChests&&!(dungeon_&&options.pickDungeonRewards)))continue;
-            if(!astra&&!reward&&!nativeWorldTypes_.contains(action))continue;
+            if(astra){if(!options.pickOculus)continue;}
+            else if(reward){if(!dungeon_||!options.pickDungeonRewards)continue;}
+            else continue; // Ordinary and puzzle world chests stay on the upstream pickup path.
             auto* host=Get(r,object,"Host",hostType);
             if(!host)continue;
             if(!r.Value<bool>(r.Invoke(r.Method(hostType,"IsHostValid","System.Boolean"),host)))continue;
-            bool sceneHost{},chest{};
-            const auto id=NativeObjectId(r,host,sceneHost,chest);
-            if(!astra&&!reward){
-                if(!sceneHost)continue; // Ordinary world chests retain the upstream range-pickup path.
-                if(!chest)continue;
-            }
+            const auto id=NativeObjectId(r,host);
             // Even a temporarily unavailable native action must not fall back to an
             // untyped request that loses its pickup animation or reward context.
-            if(id>0)owned.insert(id);
+            if(reward&&id>0)owned.insert(id);
             if((id>0&&excluded_.contains(id))||stats_.pickSent-start>=budget)continue;
             auto sid=Property<std::int32_t>(r,data,"sId","System.Int32");
             if(const auto tried=nativeTried_.find(sid);tried!=nativeTried_.end()&&now<tried->second)continue;
             const auto point=Position(r,r.Invoke(r.Method(hostType,"GetWorldPosition","UnityEngine.Vector3"),host));
             if(Squared(point,position)>range2||!Property<bool>(r,object,"IsEnabled","System.Boolean"))continue;
+            if(!r.Value<bool>(r.Invoke(r.Method(objectType,"get_CanTrigger","System.Boolean"),object))){nativeTried_[sid]=now+0.5;continue;}
             Object* rewardAction{};
             if(reward){
-                if(!dungeon_||!options.pickDungeonRewards)continue;
                 rewardAction=r.Invoke(r.Method(objectType,"GetAction","Azur.Gameplay.World.WorldInteract.WorldInteractActionBase"),object);
                 if(!r.Is(rewardAction,r.Class("Azur.Gameplay.World.WorldInteract.DungeonChestAction")))continue;
                 cabbird::plugins::xlua::Values values(r);
@@ -661,8 +725,9 @@ private:
     std::int32_t city_{},normal_{},collect_{},attacked_{};
     double cacheAt_{},liveAt_{},lastTime_{},nextPick_{},nextPrune_{},nextAura_{},lastAura_{};
     WorkerStats stats_;
+    std::vector<int> rewardMultipliers_;
     std::map<std::string,std::int32_t,std::less<>> objectTypes_;
-    std::set<std::int32_t> chestTypes_,excluded_,ownedErrors_,nativeChestTypes_,nativeWorldTypes_;
+    std::set<std::int32_t> chestTypes_,excluded_,ownedErrors_,nativeChestTypes_;
     std::optional<std::int32_t> astraType_;
     std::map<std::int32_t,std::optional<BreakMeta>> metadata_;
     std::map<std::int32_t,double> tried_,nativeTried_;

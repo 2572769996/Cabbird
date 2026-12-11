@@ -4,7 +4,7 @@
   "name": "WorkKibo",
   "author": "Sakuya, Lienchu / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Catches the kibo with the best home work scores: tick them by job, the stops are planned from the spawn catalog, and the work score of every capture is checked.",
   "entry": "plugin.dll",
   "api": {

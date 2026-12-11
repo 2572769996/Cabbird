@@ -550,6 +550,8 @@ std::string ReasonText(const sdk::Localizer& text, const std::string& key,
         return text.Text("release.reason.whitelist", "of a species that is kept");
     if (key == "release.reason.game_says_no")
         return text.Text("release.reason.game_says_no", "the game says it cannot be given away");
+    if (key == "release.reason.uncertain")
+        return text.Text("release.reason.uncertain", "protection data is incomplete");
     if (key == "release.reason.protected_name")
         return text.Text("release.reason.protected_name", "the player keeps it");
     if (key == "release.reason.ss")
@@ -592,6 +594,11 @@ std::string ReasonText(const sdk::Localizer& text, const std::string& key,
         const std::array<std::string_view, 2> values{arguments[0], arguments[1]};
         return text.Format("release.reason.talent_weak",
             "a talent of the third level, not of the best {0}: {1}", values);
+    }
+    if (key == "release.reason.talent_unprotected" && arguments.size() >= 2) {
+        const std::array<std::string_view, 2> values{arguments[0], arguments[1]};
+        return text.Format("release.reason.talent_unprotected",
+            "a level 3 talent among the best {0}, protection disabled: {1}", values);
     }
     if (key == "release.reason.mount_speed" && arguments.size() >= 1) {
         const std::array<std::string_view, 1> values{arguments[0]};
@@ -731,6 +738,21 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                             "Keep the first pets of the game and their lines")), &starters)) {
             rules.protectStarters = starters != 0;
         }
+        auto ss = rules.protectSSDim ? 1 : 0;
+        if (ui->checkbox(ui->user, StringView(c.text.Text("release.protect_ss_dim",
+                            "Keep SS or SSS aptitude")), &ss)) {
+            rules.protectSSDim = ss != 0;
+        }
+        auto doubleS = rules.protectDoubleS ? 1 : 0;
+        if (ui->checkbox(ui->user, StringView(c.text.Text("release.protect_double_s",
+                            "Keep two S or higher aptitudes")), &doubleS)) {
+            rules.protectDoubleS = doubleS != 0;
+        }
+        auto matched = rules.protectMatchedLv3Talent ? 1 : 0;
+        if (ui->checkbox(ui->user, StringView(c.text.Text("release.protect_matched_talent",
+                            "Keep matching level 3 work talents")), &matched)) {
+            rules.protectMatchedLv3Talent = matched != 0;
+        }
         auto one = rules.keepOnePerSpecies ? 1 : 0;
         if (ui->checkbox(ui->user, StringView(c.text.Text("release.keep_one",
                             "Keep one pet of every species")), &one)) {
@@ -757,7 +779,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         std::size_t marked = 0;
         {
             for (const auto& row : c.releaseRows)
-                if (row.index < c.releaseChosen.size() && c.releaseChosen[row.index]) ++marked;
+                if (row.tier != 0 && row.index < c.releaseChosen.size() && c.releaseChosen[row.index]) ++marked;
         }
         const auto count = std::to_string(marked);
         const std::array<std::string_view, 1> arguments{count};
@@ -774,12 +796,12 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                     std::vector<std::string> names;
                     {
                         for (const auto& row : c.releaseRows)
-                            if (row.index < c.releaseChosen.size() && c.releaseChosen[row.index])
+                            if (row.tier != 0 && row.index < c.releaseChosen.size() && c.releaseChosen[row.index])
                                 names.push_back(row.name);
                     }
                     c.releasePending.clear();
                     for (const auto& row : c.releaseRows)
-                        if (row.index < c.releaseChosen.size() && c.releaseChosen[row.index])
+                        if (row.tier != 0 && row.index < c.releaseChosen.size() && c.releaseChosen[row.index])
                             c.releasePending.push_back(row.guid);
                     c.releasePendingNames = names;
                     c.releaseArmed = true;
@@ -818,6 +840,11 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                 list += name;
             }
             ui->text(ui->user, StringView(list));
+            if (ui->button && ui->button(ui->user, StringView(c.text.Text("action.release_cancel", "Cancel confirmation")), 0, 0)) {
+                c.releaseArmed = false;
+                c.releasePending.clear();
+                c.releasePendingNames.clear();
+            }
         }
     }
 
@@ -879,6 +906,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
             {
                 std::scoped_lock lock(c.stateMutex);
                 for (const auto& row : c.releaseRows) {
+                    if (row.tier == 0) continue;
                     ++shown;
                     if (row.index < c.releaseChosen.size() && c.releaseChosen[row.index]) ++picked;
                 }
@@ -893,7 +921,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
             if (ui->button(ui->user, StringView(label), 0.0f, 0.0f)) {
                 std::scoped_lock lock(c.stateMutex);
                 for (const auto& row : c.releaseRows)
-                    if (row.index < c.releaseChosen.size())
+                    if (row.tier != 0 && row.index < c.releaseChosen.size())
                         c.releaseChosen[row.index] = every ? 0 : 1;
                 c.releaseArmed = false;
             }
@@ -946,7 +974,9 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                 ui->table_next_row(ui->user);
                 ui->table_next_column(ui->user);
                 auto picked = row.index < chosen.size() ? chosen[row.index] : 0;
-                if (ui->checkbox(ui->user, StringView("##rel" + std::to_string(row.index)), &picked)) {
+                if (row.tier == 0) {
+                    ui->text(ui->user, StringView("-"));
+                } else if (ui->checkbox(ui->user, StringView("##rel" + std::to_string(row.index)), &picked)) {
                     chosen[row.index] = picked;
                     // The choice is kept, for it is the choice of the player
                     // and not of a frame.

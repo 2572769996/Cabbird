@@ -1027,6 +1027,9 @@ void DrawCatchup(Context& c) {
     ui->checkbox(ui->user, StringView(c.text.Text("settings.enabled", "Enable catch-up limit")), &s.enabled);
     ui->slider_float(ui->user, StringView(c.text.Text("settings.maximum_delta_time", "Maximum frame time (seconds)")),
         &s.maximum_delta_time, kMinimumDelta, kMaximumDelta);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.maximum_delta_time",
+        "This limits catch-up steps after a hitch, not average frame rate. A lower limit shortens catch-up bursts, "
+        "but game time can fall behind wall time during a long hitch.")));
     ui->text(ui->user, StringView(Formatted(c, "text.current", "Currently applied: {0} s", {Seconds(c.current.load())})));
     ui->text(ui->user, StringView(Formatted(c, "text.original", "Original value: {0} s", {Seconds(c.original.load())})));
     ui->text(ui->user, StringView(Formatted(c, "text.steps", "Maximum catch-up steps: {0}",
@@ -1037,14 +1040,24 @@ void DrawShadows(Context& c) {
     const auto* ui = c.ui;
     auto& s = c.settings;
     ui->checkbox(ui->user, StringView(c.text.Text("settings.tune_shadows", "Enable shadow / LOD tuning")), &s.tune_shadows);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.tune_shadows",
+        "Turning this off restores the engine values captured before tuning.")));
     ui->slider_float(ui->user, StringView(c.text.Text("settings.shadow_distance", "Shadow distance (m)")),
         &s.shadow_distance, kMinimumShadowDistance, kMaximumShadowDistance);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.shadow_distance",
+        "Shorter distances remove far shadows and reduce shadow work; nearby shadows can pop out sooner.")));
     ui->slider_float(ui->user, StringView(c.text.Text("settings.shadow_cascades", "Shadow cascades (1/2/4)")),
         &s.shadow_cascades, 1.0f, 4.0f);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.shadow_cascades",
+        "Fewer cascades reduce shadow detail near the player. A custom render pipeline may ignore this value.")));
     ui->slider_float(ui->user, StringView(c.text.Text("settings.shadow_resolution", "Shadow resolution (0-3)")),
         &s.shadow_resolution, 0.0f, 3.0f);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.shadow_resolution",
+        "Lower settings soften shadow edges and reduce shadow texture cost.")));
     ui->slider_float(ui->user, StringView(c.text.Text("settings.lod_bias", "LOD bias")),
         &s.lod_bias, kMinimumLodBias, kMaximumLodBias);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.lod_bias",
+        "Below 1 selects lower-detail meshes sooner; above 1 keeps detail longer and costs more.")));
     ui->checkbox(ui->user, StringView(c.text.Text("settings.disable_shadows", "Disable shadows entirely")), &s.disable_shadows);
     ui->separator(ui->user);
     ui->text(ui->user, StringView(Formatted(c, "text.shadow_now", "Engine now: {0} m, LOD {1}",
@@ -1057,7 +1070,11 @@ void DrawLogs(Context& c) {
     auto& s = c.settings;
     ui->checkbox(ui->user, StringView(c.text.Text("settings.tune_logs", "Enable log tuning")), &s.tune_logs);
     ui->checkbox(ui->user, StringView(c.text.Text("settings.strip_stack", "Strip log stack traces")), &s.strip_stack);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.strip_stack",
+        "Shorter game log lines contain less stack information for later crash diagnosis.")));
     ui->checkbox(ui->user, StringView(c.text.Text("settings.mute_logs", "Mute all logs")), &s.mute_logs);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.mute_logs",
+        "This suppresses the game's own logger output. Turn it off before collecting game logs for a diagnosis.")));
     ui->separator(ui->user);
     ui->text(ui->user, StringView(Formatted(c, "text.logs_now", "Engine logger: {0}",
         {c.shown_logs_muted.load() ? c.text.Text("text.muted", "muted") : c.text.Text("text.active", "active")})));
@@ -1067,6 +1084,8 @@ void DrawMemory(Context& c) {
     const auto* ui = c.ui;
     auto& s = c.settings;
     ui->checkbox(ui->user, StringView(c.text.Text("settings.clean_heap", "Enable periodic cleanup")), &s.clean_heap);
+    ui->text_wrapped(ui->user, StringView(c.text.Text("note.clean_heap",
+        "Cleanup can cause a visible hitch. It releases unreferenced assets, but does not guarantee lower process memory.")));
     float interval = static_cast<float>(s.heap_interval_minutes);
     if (ui->slider_float(ui->user, StringView(c.text.Text("settings.heap_interval", "Cleanup interval (minutes)")),
             &interval, 1.0f, 120.0f)) {

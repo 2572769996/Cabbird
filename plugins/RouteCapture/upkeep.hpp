@@ -45,10 +45,11 @@ public:
         bool release{};  // release the judged ones below the mark
         int minimum{};
         const std::vector<int>* picks{};
+        bool preview{};
     };
     void Bind(const cabbird::sdk::Localizer& text) noexcept { text_ = &text; }
     // A new run: the kibo already in storage are never released.
-    void Restart() noexcept { base_.reset(); seen_.clear(); kept_.clear(); tries_.clear(); judged_.clear(); counted_ = caught_ = 0; group_ = kGroup; }
+    void Restart() noexcept { base_.reset(); seen_.clear(); kept_.clear(); tries_.clear(); judged_.clear(); preview_.clear(); counted_ = caught_ = 0; group_ = kGroup; }
     // Also busy while a capture has not reached the storage yet (at most kUnread after the last one).
     [[nodiscard]] bool Busy(Clock::time_point now) const noexcept {
         return inbox_.Active() || pending_ || (base_ && seen_.size() < caught_ - counted_ && now - caught_at_ < kUnread);
@@ -146,6 +147,12 @@ public:
             note(F("release.kept", "Kept {0}: {1}", {Name(r, pet), *reason}));
         }
         if (group.empty()) return;
+        if (rules.preview) {
+            if (preview_ != group) note(F("upkeep.preview.release", "Would release {0} kibo; preview only", {std::to_string(group.size())}));
+            preview_ = std::move(group);
+            return;
+        }
+        preview_.clear();
         for (const auto guid : group) ++tries_[guid];
         cabbird::plugins::xlua::Values values(r);
         auto* table = values.NewTable();
@@ -162,7 +169,7 @@ public:
     }
 
     // Quick production of `card` up to `goal` in the bag (`have` now).
-    void Craft(Runtime& r, std::uint32_t card, int have, int goal, Clock::time_point now, const Note& note, const Note& problem) {
+    void Craft(Runtime& r, std::uint32_t card, int have, int goal, Clock::time_point now, const Note& note, const Note& problem, bool preview = false) {
         if (now < next_craft_ || !card || card > INT32_MAX || goal <= 0) return;
         next_craft_ = now + kCraftGap;
         if (have >= goal) { warned_ = false; return; }
@@ -197,6 +204,10 @@ public:
         if (most <= 0) return warn(T("craft.materials", "Not enough materials for cards; card crafting paused"));
         warned_ = false;
         const auto amount = std::min(need, most);
+        if (preview) {
+            note(F("upkeep.preview.craft", "Would make {0} cards; preview only", {std::to_string(amount)}));
+            return;
+        }
         v.CallMethod(store, "req_CSProtoSimpleProductStart", {v.Box(product_->id), v.Box(static_cast<std::int32_t>(amount)), nullptr, nullptr});
         note(F("craft.started", "{0} cards left, below {1}; making {2}",
                {std::to_string(have), std::to_string(goal), std::to_string(amount)}));
@@ -309,6 +320,7 @@ private:
     std::vector<Entry> entries_;
     std::uint64_t passed_{}, missed_{}, work_released_{};
     std::vector<std::uint64_t> flight_;
+    std::vector<std::uint64_t> preview_;
     std::size_t group_{kGroup};
     std::uint64_t released_{}, counted_{}, caught_{};  // counted_: captures before the base or the last resync
     bool pending_{}, warned_{};

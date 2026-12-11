@@ -408,6 +408,10 @@
     "boss.live": "本圖在場首領：計畫點 {0} 個（{1} 個還在等刷新），當日首領 {2} 個，目錄外首領 {3} 個",
     "boss.god": "巡迴時無敵（不受傷害）",
     "map.halo": "夏露露村",
-    "map.number": "地圖 {0}"
+    "map.number": "地圖 {0}",
+    "set.upkeep_preview": "僅預覽原生放生與製卡",
+    "set.craft_card.auto": "插件目前使用的卡",
+    "upkeep.preview.release": "預計放生 {0} 隻（預覽，未執行）",
+    "upkeep.preview.craft": "預計製作 {0} 張（預覽，未執行）"
   }
 }

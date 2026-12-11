@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-TW",
   "messages": {
-    "farm.pick-dungeon": "領取副本獎勵（消耗體力，每個寶箱領取1份）",
+    "farm.pick-dungeon": "領取副本獎勵（消耗體力）",
     "tab.explore": "自動探索",
     "tab.progress": "探索進度",
     "tab.pickup": "範圍拾取",
@@ -98,6 +98,7 @@
     "metric.gatherables": "採集物",
     "metric.kibo-eggs": "奇波蛋",
     "target.id": "地圖對象 {0}",
+    "target.with-category": "{0}（{1}）",
     "guide.target": "{0} · {1} 公尺",
     "settings.waypoints": "傳送點",
     "settings.oculi": "星瞳與奇波蛋",
@@ -193,6 +194,8 @@
     "farm.error": "自動採集失敗，請查看記錄檔",
     "runtime.element-puzzle": "{0}元素{1}",
     "runtime.playable-type": "玩法 #{0}",
-    "farm.worker-counts": "拾取 {0} · 命中 {1} · 擊敗 {2}"
+    "farm.worker-counts": "拾取 {0} · 命中 {1} · 擊敗 {2}",
+    "farm.reward-multiplier": "優先領獎倍率",
+    "farm.reward-choice": "{0} 倍"
   }
 }

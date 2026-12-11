@@ -449,6 +449,10 @@
     "work.on_map": "这张图抓得到（{0} 种）",
     "work.on_both": "这两张图抓得到（{0} 种）",
     "work.off_map": "要去别的图（{0} 种）",
-    "set.work_land": "落地后开始捕捉的等待（秒）"
+    "set.work_land": "落地后开始捕捉的等待（秒）",
+    "set.upkeep_preview": "仅预览原生放生与制卡",
+    "set.craft_card.auto": "插件当前使用的卡",
+    "upkeep.preview.release": "预计放生 {0} 只（预览，未执行）",
+    "upkeep.preview.craft": "预计制作 {0} 张（预览，未执行）"
   }
 }
