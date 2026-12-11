@@ -55,6 +55,22 @@ target_sources(WorkKibo PRIVATE "${work_header}")
 # One target generates the shared header; the other waits for it.
 add_dependencies(WorkKibo RouteCapture)
 
+# The RouteCapture sources with a patrol of the boss spawn points instead of the route planner.
+cabbird_add_plugin(BossKibo
+    SOURCES plugins/BossKibo/plugin.cpp
+        plugins/RouteCapture/common/src/kibo_points.cpp
+        plugins/RouteCapture/common/src/managed.cpp
+        plugins/RouteCapture/common/src/teleport.cpp
+    MANIFEST plugins/BossKibo/manifest.json
+    PACKAGE_NAME BossKibo)
+target_include_directories(BossKibo PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/RouteCapture")
+target_link_libraries(BossKibo PRIVATE nlohmann_json::nlohmann_json advapi32)
+target_compile_options(BossKibo PRIVATE /utf-8)
+add_dependencies(BossKibo RouteCapture)
+
 cabbird_add_plugin(HomeInventory
     SOURCES plugins/HomeInventory/plugin.cpp plugins/HomeInventory/release_assist.cpp
         plugins/HomeInventory/release_scan.cpp

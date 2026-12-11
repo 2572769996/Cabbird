@@ -15,6 +15,12 @@ inline constexpr bool kWorkKibo = true;
 #else
 inline constexpr bool kWorkKibo = false;
 #endif
+// The BossKibo plugin is built from these sources too: it visits the boss spawn points of the catalog.
+#if defined(AZUR_BOSS_KIBO)
+inline constexpr bool kBossKibo = true;
+#else
+inline constexpr bool kBossKibo = false;
+#endif
 struct Spot {
     std::int32_t scene{};
     double x{}, y{}, z{};
@@ -45,7 +51,7 @@ struct Settings {
     float radius{35.f};
     int waitSeconds{12};
     float mapRadius{35.f}, dexRadius{35.f}, spotKillRadius{25.f};
-    int mapWait{12}, dexWait{12}, spotKillHits{3};
+    int mapWait{12}, dexWait{12}, spotKillHits{kBossKibo ? 10 : 3};
     std::string ballList;
     std::uint32_t catalogPetId{};
     int weakenBoss{1};
@@ -61,7 +67,7 @@ struct Settings {
     int smallWindow{0};        // windowed 800 x 600 while capturing, the previous mode back afterwards
     float capDelay{3.f};
     int skipAir{0};
-    int skipBoss{1};
+    int skipBoss{kBossKibo ? 0 : 1};
     int pointOnce{1};
     int livePoints{1};
     int killNonSpecial{0};
@@ -72,14 +78,14 @@ struct Settings {
     int killOthers{0};
     int killSkipUnfilled{1};
     int skipSpecial{0};
-    int skipSpecialTypes{};
-    std::uint32_t specialMask{31};
+    int skipSpecialTypes{kBossKibo ? 1 : 0};
+    std::uint32_t specialMask{kBossKibo ? 0u : 31u};
     int killHits{3};
     float killRadius{20.f};
     int killOnFull{0};
     int respawnSeconds{600};
     int spotSettleSeconds{10};
-    int spotRadius{30};
+    int spotRadius{kBossKibo ? 40 : 30};
     int resumeTimer{1};
     int autoEnter{}, autoRelease{}, autoCraft{}, idleMine{}, idleMineReturn{10};
     int releaseThreshold{550}, craftThreshold{200};
@@ -94,7 +100,7 @@ struct Settings {
     int releaseCaught{0};       // release this run's ordinary captures with the game's own request
     int craftQuick{1};          // card crafting uses the game's quick production
     std::uint32_t craftItem{0}; // card to craft, 0 = the card in use
-    int dualMap{0};             // stops: rounds alternate between the two large maps
+    int dualMap{kBossKibo ? 1 : 0};  // stops: rounds alternate between the two large maps
     int mineMap{0};             // mining while waiting: 0 = the current map, else the map to go to
     std::uint32_t mineOres{kAllOres};  // bit i = kOres[i]
     int minePause{2};           // after a deposit breaks, stay this long (s): the drops fly to the player
@@ -109,6 +115,18 @@ struct Settings {
     int workMinScore{65};       // a capture below this work score misses the mark
     int workRelease{0};         // release the captures that miss it (off: they are only listed)
     int mapTimeout{90};         // a change of map not finished after this many seconds stops capturing
+    // The BossKibo plugin only.
+    int bossRounds{5};          // passes over every planned boss before stopping
+    int bossKill{1};            // kill the bosses that are not special
+    int bossStall{20};          // seconds a boss's HP may stay unchanged before its kill or weakening is given up
+    int bossLinger{8};          // seconds to stay at a stop after a boss kill, for the next HP bar of a multi-bar boss
+    int bossSearch{80};         // metres from a stop within which a boss that wandered off is followed
+    int bossDaily{1};           // also visit the bosses of the day (AffixBoss, once-a-day spawns) the game lists
+    int bossGod{1};             // the hero takes no damage while patrolling
+    std::vector<int> bossSkip;  // boss species left out of the plan
+    // The species of the planned boss points, set at every start. Many of them spawn as ordinary
+    // monsters (EEntityType KiBoMonster), so the species is what marks them as the boss of a stop.
+    std::vector<int> bossSpecies;
     std::vector<std::string> targets;      // capture list
     std::vector<std::string> killTargets;  // kill list (specials are never killed)
     std::vector<Spot> spots;
@@ -238,6 +256,17 @@ void VisitSettings(Self& settings, Visitor&& field) {
         field("workWorld", settings.workWorld);
         field("workMinScore", settings.workMinScore);
         field("workRelease", settings.workRelease);
+    }
+    if constexpr (kBossKibo) {
+        field("bossRounds", settings.bossRounds);
+        field("bossKill", settings.bossKill);
+        field("bossLinger", settings.bossLinger);
+        field("bossStall", settings.bossStall);
+        field("bossSearch", settings.bossSearch);
+        field("bossDaily", settings.bossDaily);
+        field("bossGod", settings.bossGod);
+        field("bossSkip", settings.bossSkip);
+        field("bossSpecies", settings.bossSpecies);
     }
 }
 

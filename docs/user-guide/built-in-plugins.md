@@ -43,6 +43,7 @@
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
 | 路线捕捉（Route Capture） | `sakuya.route-capture` | Sakuya | 附近、全图、补图鉴、记录点捕捉与击杀任务 |
 | 抓工作奇波（Work Kibo） | `lienchu.work-kibo` | Sakuya / Lienchu | 按工种勾选奇波并规划路线捕捉，检查工种评分，可选放生未达标的个体 |
+| 首领巡回（Boss Kibo） | `sakuya.boss-kibo` | Sakuya | 两张大地图的首领点轮流传送，捕捉勾选的特殊个体首领，击杀其余首领，按轮数重复 |
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
 | 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
@@ -120,6 +121,7 @@
 | 第一人称视角（First Person） | `config-first-person-settings.json` |
 | 家园奇波排班 | `config-home-kibo-planner-settings.json` |
 | 抓工作奇波 | `config-work-kibo-settings.json` |
+| 首领巡回 | `config-boss-kibo-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -534,6 +536,11 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 抓工作奇波与路线捕捉共用捕捉流程，设置互相独立，两者不要同时运行。在工种页勾选奇波（或用一键配置勾好所有工种）后按开始，按点位资料规划路线；
 捕捉后读取工种评分，达标的保留，未达标的默认只列出，开启放生后才放生。特殊个体、稀有种、S 资质、上锁或工作中的奇波不会被放生。
+
+首领巡回同样共用路线捕捉的流程，设置互相独立，不要和路线捕捉、抓工作奇波同时运行。按开始后依次传送萌芽谷、芙丽斯城的首领点：
+异色、闪光、星彩等勾选的特殊类型先削弱再捕捉，其余首领（含稀有首领）击杀，两张地图都跑完算一轮，跑满设定轮数后停止。
+每张地图开跑前向游戏确认在场的首领，等刷新的点跳过；目录外的首领点（如凶兽首领）和当日刷新的首领也会加入。
+多条血的首领倒下后在原地等下一条血，血量长时间不降才放弃；可选巡回期间开启游戏原生无敌，停止后恢复原状态。
 
 地图标记负责探索点、蛋和每日宝箱的分类与逐个交互；稀有度扫描负责全地图奇波分组巡回、去重和按条件捕捉。
 扫描清单、临时目标与待确认操作不会作为下次启动的任务保存。
