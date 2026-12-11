@@ -1,13 +1,10 @@
 # 安装与部署
 
-> [!NOTE]
-> 本页描述的是**运行包**的形状与启动方式，来源是 [`CMakeLists.txt`](../../CMakeLists.txt)
-> 的 install 规则（`COMPONENT GameRuntime`）与 `apps/launcher/main.cpp`。
-> **仓库内不启动游戏、不向游戏注入**，所以「附加到真实游戏之后会看到什么」属于用户实机验收项。
+本页适用于 CarolBicsi 维护的 Cabbird 日服分支。普通用户从[本仓库正式 Release](https://github.com/CarolBcsi/Cabbird/releases/latest)下载 `Cabbird-<版本>-runtime.zip`，开发者也可通过 `build.cmd` 生成运行包。
 
 ## 1. 运行包里有什么
 
-`build.cmd` 最后一步把安装集写进 `.build\windows-vs2022\game-package`，布局是：
+标准 Visual Studio 2022 本地构建安装到 `.build\windows-vs2022\game-package`；正式运行包具有相同的目录布局，下面列出部分插件作为示例：
 
 ```
 game-package\
@@ -18,13 +15,13 @@ game-package\
   Cabbird\
     Cabbird.Core.dll                  被映射进游戏的宿主映像
     cabbird.ini                       宿主配置
-    plugin-repositories.json          第三方插件源（默认关闭）
+    plugin-repositories.json          第三方插件源配置
     locales\host\{en-US,zh-CN,zh-TW}.json   宿主界面文案
     assets\fonts\NotoSansCJKsc-Regular.ttf
     plugins\
       EntityOverlay\{plugin.dll,manifest.json}
       UnityDump\{plugin.dll,manifest.json}
-      PlayerCoords\{plugin.dll,manifest.json}
+      RouteCapture\{plugin.dll,manifest.json}
       PlayerTeleport\{plugin.dll,manifest.json}
       FakeUID\{plugin.dll,manifest.json}
       DamageReplay\{plugin.dll,manifest.json,profile\compatibility.profile.json}
@@ -39,9 +36,9 @@ game-package\
 - 包内**不含** `cabbird_inject.exe`、`cabbird-cli.exe`、`cabbird-platform-preview.exe`——
   这三个只在构建树里，是开发工具（`cabbird-cli.exe` 属于 `Tools` 发布组件，
   见[从源码构建](../developer-guide/building.md)）。
-- 随包插件共 **12 个**（`Cabbird\plugins\` 下每目录一个 manifest），全部默认不启用；
+- 随包插件共 **44 个**（`Cabbird\plugins\` 下每目录一个 manifest），全部默认不启用；
   安装集由 `CMakeLists.txt` 的 `GameRuntime` 组件决定。
-- Unity Dump 同样随包分发，仅在开发者模式下显示。
+- IL2CPP 导出和 Lua 脚本控制台仅在开发者模式下显示，其余 42 个插件面向普通使用；完整清单见[内建插件](built-in-plugins.md)。
 - 每个内建插件包都带 `locales\zh-CN.json` 与 `locales\zh-TW.json`，跟随宿主的语言选择；需要兼容资料的插件还带 `profile\`。
 - 项目本体以 **AGPL-3.0-only** 发布（包内 `LICENSE`），各插件 manifest 也声明 `AGPL-3.0-only`；
   随包第三方组件的声明与许可文本在 `NOTICE` 与 `third_party/licenses/`。
@@ -90,8 +87,9 @@ game-package\
 
 ## 5. 升级与卸载
 
-- **升级**：重新构建/解压新包，覆盖 `Cabbird\` 目录即可；`Cabbird\config\plugin-enablement.json`
-  记录插件启用状态，覆盖时注意保留（若你想保留原状态）。
+- **本地构建更新常用包**：退出游戏和启动器后重新构建并安装到常用目录，保留已有设置与个人文件
+- **正式包更新**：从[本仓库 Release](https://github.com/CarolBcsi/Cabbird/releases/latest)下载新版运行包，更新启动器、Core、插件和资源；保留 `CabbirdLauncher.json`、`Cabbird\cabbird.ini`、`Cabbird\cabbird-imgui.ini`、`Cabbird\config\`、`Cabbird\state\` 与自定义插件源
+- **纯净测试**：将正式 Release 运行包解压到新的空目录，不复制旧配置、缓存和额外插件
 - **卸载**：删掉 `Cabbird\` 目录与 `CabbirdLauncher.exe`。宿主不写注册表，
   配置文件都在自己的目录里。
 
@@ -100,7 +98,7 @@ game-package\
 | 文件 | 何时出现 | 内容 |
 |---|---|---|
 | `Cabbird\config\plugin-enablement.json` | 宿主首次扫描插件后 | 每个插件的启用状态与 `defaultEnabled` |
-| `Cabbird\cabbird-runtime.log` | 宿主启动即写 | Core 生命周期日志 |
+| `Cabbird\logs\cabbird-runtime.jsonl` | 宿主启动即写 | 宿主与插件结构化日志 |
 | `Cabbird\cabbird-platform.log` | 平台界面/渲染后端写 | 界面与嵌入渲染日志 |
 | `Cabbird\cabbird-pipe-error.log` | 诊断管道出错时 | 管道错误 |
 

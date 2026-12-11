@@ -1,170 +1,131 @@
 <div align="center">
 
-<img src="./logo.png" alt="Cabbird" width="256" height="256" />
+<img src="./logo.png" alt="Cabbird" width="192" height="192" />
 
-# Cabbird 菜鸡
+# Cabbird 菜鸡 · CarolBicsi 日服维护版
 
-**稳定、灵活、开放的《蓝色星原: 旅谣》插件平台**
+**《蓝色星原：旅谣》原生 C++ 插件平台 · 上游同步 · 日服适配 · 功能集成与优化**
 
-<a href="https://discord.gg/tfeh8QQ9Vy"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Cabbird Discord" /></a>
+[![Release](https://img.shields.io/github/v/release/CarolBcsi/Cabbird)](https://github.com/CarolBcsi/Cabbird/releases/latest)
+[![Windows build](https://github.com/CarolBcsi/Cabbird/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/CarolBcsi/Cabbird/actions/workflows/windows.yml)
+![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 
-<p align="center">
-  <a href="docs/user-guide/README.md">用户文档</a> ·
-  <a href="docs/developer-guide/README.md">开发者文档</a> ·
-  <a href="docs/api-reference/README.md">API 参考</a> ·
-  <a href="docs/user-guide/quickstart.md">快速上手</a> ·
-  <a href="https://github.com/CabbirdAP/Kibo">Kibo 奇波</a>
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows" alt="Platform" />
-  <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20" />
-  <img src="https://img.shields.io/badge/plugin%20ABI-v1-success" alt="Plugin ABI v1" />
-  <img src="https://img.shields.io/badge/Unity-2022.3%20IL2CPP-000000?logo=unity" alt="Unity 2022.3 IL2CPP" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-blue" alt="License" /></a>
-</p>
+[下载正式版](https://github.com/CarolBcsi/Cabbird/releases/latest) ·
+[内建插件](docs/user-guide/built-in-plugins.md) ·
+[安装与配置](docs/user-guide/installation.md) ·
+[问题反馈](https://github.com/CarolBcsi/Cabbird/issues) ·
+[上游项目](https://github.com/CabbirdAP/Cabbird)
 
 </div>
 
----
+本仓库由 **CarolBicsi（GitHub：[@CarolBcsi](https://github.com/CarolBcsi)）** 维护，基于 [CabbirdAP/Cabbird](https://github.com/CabbirdAP/Cabbird)，以日服使用为重点，整合上游更新、PR 和本地扩展，继续处理客户端适配、功能逻辑与性能问题。
 
-## ⚠️ 免责声明
+当前维护集中在 Cabbird，运行时使用本项目的启动器、Core 与原生插件，不需要同时启动 Kibo。上游框架、插件作者及其他贡献者的署名予以保留；本分支的修改与日服维护记录在 Git 历史和相应插件中。
 
-> [!WARNING]
-> Cabbird 是**面向研究、诊断与插件开发**的工具，并非游戏官方支持的产品，使用风险自负，并遵守所在地区的法律法规与游戏的用户协议。
->
-> 日志、崩溃转储、Profile 数据与诊断包**可能包含敏感信息**，分享前请审查并脱敏。
+## 下载与更新
 
-## 🧾 开源许可
+普通使用请选择 **[本仓库最新正式 Release](https://github.com/CarolBcsi/Cabbird/releases/latest)** 中的运行包：
 
-本项目以 [**GNU Affero General Public License v3.0（AGPL-3.0-only）**](LICENSE) 分发，第三方组件及其各自的许可证见 [`NOTICE`](NOTICE) 与 `third_party/licenses/`。
-
-## ✨ 功能介绍
-
-- 🚀 **启动与附加**：默认直接启动游戏并自动附加，可关闭此选项以通过官方启动器启动，进程状态自动刷新。
-- 🪟 **游戏内管理界面**：按 `Insert` 管理插件、诊断与设置，按 `Delete` 隐藏或恢复界面，已启用的状态条继续显示；支持中英文、配色与自定义背景，默认使用 Paper。
-- 🔌 **实用内建插件**：坐标、实体透视、传送、移动速度、帧率与全局速度调整、剧情工具、自由飞行、姿态编辑与相机工具等功能按需启用，设置自动保存。
-- 🌐 **第三方插件管理**：添加可信插件源，在游戏内浏览、安装和更新插件，支持停用与热重载。
-- 🧩 **开放插件框架**：提供面向 Unity / IL2CPP 的纯 C ABI v1 SDK，插件无需依赖宿主源码，并可使用网页 API 与 WebSocket 服务。
-- 🔍 **诊断与开发工具**：查看模块、内存与插件性能，使用 `cabbird-cli` 进行命令行诊断，使用 `cabbird-plugin` 校验和打包插件。
-
-### 🔌 内建插件
-
-内建插件默认关闭，在 **插件 > 已安装** 中按需启用。主要插件如下，详细说明见[内建插件](docs/user-guide/built-in-plugins.md)。
-
-| 插件 | 作用 |
+| 附件 | 用途 |
 | --- | --- |
-| **玩家坐标** | 显示当前受控玩家的世界坐标 |
-| **状态条** | 显示帧率、1% Low、时间与 CPU/GPU/内存指标，支持六个屏幕位置与独立显示开关 |
-| **实体透视** | 绘制实体方框与名称，支持分类和距离筛选 |
-| **玩家传送** | 坐标、地图光标、任务追踪与标记点传送，支持保存和导入导出点位 |
-| **实体传送** | 将选中的实体移到玩家身边或指定坐标 |
-| **自定义 UID** | 自定义客户端界面上显示的 UID |
-| **战斗工具** | 能量、隐身、捕捉冷却、怪物行为、杀戮光环（可保留一滴血、保护稀有种）、无限冲刺与奇波擂台（对战 NPC） |
-| **Buff 管理** | 按名称与目标选择原生 Buff，收藏、查看剩余时间并按需停用 |
-| **试用奇波** | 本地奇波试用、属性与因子、皮肤、预设、编队和骑乘 |
-| **外观与角色试用** | 本地衣柜、角色和奇波皮肤、宿舍外观，以及角色试用与等级、突破、星级、品阶 |
-| **奇波家园** | 背包、种子、建筑与奇波资料导出，按规则筛选并确认分批放生结果 |
-| **家园自动化** | 浇水、收获、补种、牧场收取、建筑与中心奖励，石磨按目标或黑白名单加工作物 |
-| **自动购买** | 按勾选、库存与保留余额自动购买家园与尤尼 NPC 商店商品 |
-| **世界工具** | 自动钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
-| **路线捕捉** | 附近、全图、图鉴和记录点模式，捕捉与击杀名单、路线及等待期任务 |
-| **地图标记** | 探索点、奇波蛋与每日宝箱分类，传送和逐个交互 |
-| **探索工具** | 探索进度与十一类明细、自动探索与采集巡回、传送点解锁和小地图目标指引 |
-| **稀有度扫描** | 全地图稀有奇波扫描、分组巡回、去重与符合条件目标捕捉 |
-| **倍攻** | 分别选择自己与两名联机队友的伤害倍攻 |
-| **移动速度** | 调整角色与坐骑的移动速度 |
-| **全局速度** | 缩放全局时间速度 |
-| **角色模型放大** | 放大或缩小当前受控角色的模型，支持滑块、精确输入与方向键步进，可让相机随模型后退以保持屏幕大小 |
-| **帧率解锁** | 解锁帧率上限并关闭垂直同步 |
-| **剧情工具** | 剧情、选项与引导处理、任务脱困和已达标奖励领取 |
-| **自由飞行** | 按镜头方向移动，自由升降与悬停 |
-| **无敌模式** | 启用插件后应用游戏原生无敌效果 |
-| **后台静音** | 游戏窗口不在前台时静音游戏音频，回到前台或停用插件时自动恢复 |
-| **必定暴击** | 调整受控玩家伤害的暴击随机值 |
-| **反虚化** | 镜头贴近或掠过角色时保持模型可见，不再淡出 |
-| **收集物** | 扫描当前大地图目标，逐个传送并执行原生收集交互 |
-| **自动解谜** | 原生解谜、玩法启动与结算、奖励领取和附近修理确认 |
-| **自动拾取** | 按分类拾取物品、砍伐采矿、宝箱、书本与留声 |
-| **更好的动作** | 可视化 3D 骨骼姿态编辑，支持骨骼拖拽、双骨 IK、对称镜像、环绕相机与姿态导入导出 |
-| **相机工具** | 调整额外视距与 FOV、自由相机及场景跟随加载，开发者模式下支持传送到相机位置 |
-| **第一人称视角** | 按角色双眼自动定位，保留鼠标转向，可调整眼高、前后偏移与 FOV，控制自身模型显示 |
-| **性能调整** | 追帧上限、阴影与 LOD、游戏日志、内存清理和卡顿统计 |
-| **IL2CPP 导出** | 导出类型、方法、元数据与资源清单，仅在开发者模式下显示 |
+| `Cabbird-<版本>-runtime.zip` | 启动器、Core、内建插件及所需资源，普通用户下载这一份即可 |
+| `Cabbird-<版本>-sdk.zip` | 编写独立插件所需的公开 SDK |
+| `Cabbird-<版本>-tools.zip` | 命令行诊断、插件校验与打包工具 |
 
-### 🌐 第三方插件
+完整解压运行包，再运行 `CabbirdLauncher.exe`。EXE 和旁边的 `Cabbird\` 目录需要放在一起。
 
-按 `Insert` 打开 **插件**：
+启动器的版本检查和下载入口跟踪 **CarolBcsi/Cabbird** 的 Release。界面中标为“上游”的项目与社区链接仍指向原项目。Actions 中普通分支或手动测试构建提供测试产物，**`v*` 版本标签构建成功后才会自动发布正式 Release**。
 
-| 页面 | 用来做什么 |
+更新常用安装时，退出游戏和启动器，使用新版程序及资源更新原目录，并保留 `CabbirdLauncher.json`、`Cabbird\cabbird.ini`、`Cabbird\cabbird-imgui.ini`、`Cabbird\config\`、`Cabbird\state\` 及自定义插件源。需要纯净测试时，将正式运行包解压到一个新的空目录，不混入旧设置或额外插件。
+
+## 本分支的维护内容
+
+- **上游功能与本地扩展整合**：以对应功能的上游实现为基础，同步仓库、PR 与后续修订，同时保留互补的本地功能
+- **日服适配**：保留 CN / Global / Japan 客户端入口，重点维护日服的启动识别、Profile、运行时方法绑定与游戏数据
+- **独立伤害控制**：分别设置自己与两名联机队友的伤害倍率，支持零伤害；怪物伤害也可调整，并分别选择对自己和队友是否生效
+- **副本领奖**：设置优先领取倍率，依据本次副本允许的倍率和可用体力选择可领取档位，体力扣除交由游戏原生领奖流程处理
+- **Buff 管理**：按名称、目标类别查找原生 Buff，查看效果与数值、收藏常用项，并在切换角色后继续应用已选设置
+- **扫描与捕捉**：保留普通／稀有筛选、路线任务及特殊奇波强制刷新；扫描按帧分摊工作，减少集中扫描造成的停顿
+- **家园与探索**：整合家园排班、放生保护、自动生产和购买，以及分类标记、收集巡回与多类别目标指引
+- **使用与性能优化**：持久化用户设置，保留插件热重载，减少无操作时的输入轮询、隐藏界面开销和重复扫描
+
+上述能力按插件启用，游戏更新后的兼容情况可在插件详情和诊断页查看。宿舍外观外穿仍存在部分模型衣物僵硬、穿模和脚部变形问题，当前保留实现与诊断进展，尚未解决。
+
+## 内建插件
+
+当前正式包包含 **44 个内建插件**，其中 **42 个面向普通使用，2 个仅在开发者模式下显示**。插件默认停用，在 **插件 → 已安装** 中按需启用；部分插件窗口内另有功能开关。
+
+| 分类 | 插件 |
 | --- | --- |
-| **可用** | 浏览并安装插件 |
-| **更新** | 查看和安装插件的新版本 |
-| **已安装** | 启用、停用、重载或卸载插件 |
-| **第三方插件** | 添加、停用或移除插件源 |
+| 捕捉与巡回 | 路线捕捉、抓工作奇波、首领巡回、稀有度扫描、特殊奇波标记 |
+| 探索与收集 | 探索工具、地图标记、收集物、自动解谜、自动拾取 |
+| 家园管理 | 奇波家园、家园奇波排班、家园自动化、自动购买 |
+| 战斗与 Buff | 战斗工具、倍攻、Buff 管理、无敌模式、必定暴击、技能无冷却、保留一滴血 |
+| 移动与传送 | 玩家传送、实体传送、移动速度、自由飞行、全局速度 |
+| 角色与外观 | 外观工具、宿舍外观外穿、试用奇波、角色模型放大、自定义 UID |
+| 镜头与姿态 | 相机工具、第一人称视角、更好的动作、反虚化 |
+| 显示与性能 | 实体透视、状态条、帧率解锁、性能调整、后台静音 |
+| 世界与剧情 | 世界工具、剧情工具 |
+| 开发者工具 | IL2CPP 导出、Lua 脚本控制台 |
 
-新安装默认启用第三方插件目录，并预置 [Cabbird 插件源](https://raw.githubusercontent.com/CabbirdAP/Cabbird/main/pluginmaster.json)，其中包含可安装的插件模板示例。在 **插件 > 第三方插件** 中可以添加、停用或移除 HTTPS 插件源，配置保存在 `Cabbird\plugin-repositories.json`。升级会保留已有配置；旧安装需要手动启用并添加上述直链。详见[配置参考](docs/user-guide/configuration.md#4-plugin-repositoriesjson)。
+插件 ID、具体功能及原作者见 **[内建插件文档](docs/user-guide/built-in-plugins.md)**，包内的 `manifest.json` 是各插件版本与署名的依据。普通功能由原生 C++ 插件实现；开发者模式中的 Lua 控制台是上游保留的诊断工具。
 
-> [!WARNING]
-> 第三方插件是运行在游戏进程中的原生 DLL。插件列表和插件包目前没有发布者签名；包结构与兼容性校验不能证明插件本身安全。只安装你信任的来源和作者提供的插件。
+### 第三方插件
 
-## 🚀 快速上手
+在 **插件 → 第三方插件** 中管理插件源，在 **可用** 中安装，在 **更新** 中升级，再通过 **已安装** 启用或停用。源地址保存在 `Cabbird\plugin-repositories.json`，升级时保留已有配置。
 
-> [!NOTE]
-> 普通用户无需构建源码。完整解压运行包后，运行 `CabbirdLauncher.exe`；启动器需要管理员权限。不要只取出单个 EXE，也不要在压缩包里运行。
+运行包已包含上述内建插件，无需另行下载。第三方插件会在游戏进程中运行，请核对来源与作者。目录格式和配置方法见[配置参考](docs/user-guide/configuration.md#4-plugin-repositoriesjson)。
 
-1. 打开启动器的 **启动** 页，确认 **启动器目录** 指向官方 `launcher.exe` 所在目录，**游戏目录** 直接包含 `AzurPromilia.exe`。路径不对时用右侧按钮重新选择。
-2. 确认游戏已退出，点 **启动并附加**。启动器会启动官方 `launcher.exe`，等待新游戏进程并加载 Core，进程状态自动刷新。
-3. 正常进入游戏，按 `Insert` 打开管理界面。
-4. 在 **插件 > 已安装** 中选中并启用插件；第三方插件从 **可用** 安装，再回到 **已安装** 启用。
-5. 按 `Delete` 可隐藏 Cabbird 窗口和普通叠加层，再按一次恢复，插件功能继续运行，已启用的状态条继续显示。
+## 开始使用
 
-安装布局与更新步骤见[安装与部署](docs/user-guide/installation.md)。
+1. 完整解压 `runtime.zip`，运行 `CabbirdLauncher.exe`，按系统提示授予管理员权限
+2. 在启动页选择客户端；日服选择 **Japan**，游戏目录应包含 `AzurPromiliaJP.exe`
+3. 默认直接启动游戏；需要先通过日服官方启动器更新时，关闭“直接启动游戏”，选择 `AZUPRO_JP_Gamelauncher.exe`
+4. 确认游戏已退出，点击 **启动并附加**；经官方启动器启动时，再在官方启动器中进入游戏
+5. 进入游戏后阅读并确认使用须知，按默认快捷键 **`Insert`** 打开管理界面，在 **插件 → 已安装** 中启用需要的插件
 
-从源码构建（开发者）：
+**`Delete`** 隐藏或恢复界面，不会停用插件。快捷键可在启动器设置中调整。完整步骤见[快速上手](docs/user-guide/quickstart.md)。
+
+## 从源码构建
+
+需要 Windows x64、Visual Studio 2022 C++ 工具链、Windows SDK 和 CMake 3.22+。首次配置会下载构建依赖。
 
 ```powershell
+git clone https://github.com/CarolBcsi/Cabbird.git
+cd Cabbird
 .\build.cmd
 ```
 
-需要 Windows x64、Visual Studio 2022 C++ 工具链和 CMake 3.22+。`build.cmd` 使用 `windows-vs2022` 与 `windows-relwithdebinfo` 预设，产出运行包 `.build\windows-vs2022\game-package\`；`build.cmd package` 另外暂存 Tools 和 SDK，`build.cmd fixtures` 显式构建平台预览。详见[从源码构建](docs/developer-guide/building.md)。
+Visual Studio 2022 下的运行包位于 `.build\windows-vs2022\game-package\`，启动器为其中的 `CabbirdLauncher.exe`。内建插件由同一次构建生成并安装，不需要逐个手动编译。
 
-## 📚 文档
+也可显式使用仓库标准预设：
 
-| 文档集 | 面向 | 内容 |
-| --- | --- | --- |
-| [📘 用户文档](docs/user-guide/README.md) | 使用者 | 安装、内建与第三方插件、配置和故障排查 |
-| [🛠️ 开发者文档](docs/developer-guide/README.md) | 插件作者与框架贡献者 | 从源码构建、插件开发、架构和贡献流程 |
-| [📑 API 参考](docs/api-reference/README.md) | 插件作者 | 纯 C ABI v1：生命周期、服务表、Manifest 与 capability |
+```powershell
+cmake --preset windows-vs2022
+cmake --build --preset windows-relwithdebinfo
+cmake --install .build/windows-vs2022 --config RelWithDebInfo --prefix .build/windows-vs2022/game-package --component GameRuntime
+```
 
-项目级参考：[架构概览](docs/developer-guide/architecture.md)与 [`AGENTS.md`](AGENTS.md)。
+本地常用包直接从本地构建安装，保留已有配置；正式发布包由 GitHub Actions 从版本标签编译、打包并发布。构建选项、SDK 和工具包暂存方法见[构建与验证](docs/developer-guide/building.md)。
 
-## ❓ 常见问题
+## 文档与反馈
 
-> [!TIP]
-> 更多问题见[故障排查与 FAQ](docs/user-guide/troubleshooting.md)。
+| 入口 | 内容 |
+| --- | --- |
+| [用户文档](docs/user-guide/README.md) | 安装、配置、插件使用与故障排查 |
+| [开发者文档](docs/developer-guide/README.md) | 构建、架构、插件开发与贡献流程 |
+| [API 参考](docs/api-reference/README.md) | 纯 C ABI v1、宿主服务与插件合同 |
+| [本分支 Issues](https://github.com/CarolBcsi/Cabbird/issues) | 反馈本分支的功能、兼容性与使用问题 |
 
-- **按 `Insert` 没反应？** 在启动器 **设置 > 启动设置** 修改主窗口快捷键；若用 `Delete` 隐藏过全部界面，再按一次恢复。
-- **找不到 IL2CPP 导出？** 在游戏内 **设置 > 高级** 开启开发者模式。
-- **“可用”里没有插件？** 到 **插件 > 第三方插件** 检查总开关和源地址，再刷新目录；源尚未收录插件时列表也会为空。
-- **插件加载失败？** 确认插件目录包含 `manifest.json` 和 `plugin.dll`；游戏更新后，依赖的 Profile 或服务可能需要重新适配，可在 **诊断** 中查看原因。
-- **日志在哪？** 运行包的 `Cabbird\logs\cabbird-runtime.jsonl` 记录宿主与插件日志，`Cabbird\cabbird-platform.log` 记录界面与渲染问题。
+反馈时请注明 **Cabbird 版本、客户端、插件名称、具体操作和完整报错**。宿主与插件日志位于 `Cabbird\logs\cabbird-runtime.jsonl`，界面与渲染日志位于 `Cabbird\cabbird-platform.log`；分享前移除个人路径、账号及其他敏感信息。
 
-## 💻 开发指南
+## 作者、来源与许可
 
-- [从源码构建](docs/developer-guide/building.md) — 环境、构建预设、产物与发布打包
-- [架构概览](docs/developer-guide/architecture.md) — 模块边界、线程域与生命周期
-- [插件开发](docs/developer-guide/plugin-development.md) — SDK、Manifest、配置持久化与热重载
-- [贡献指南](docs/developer-guide/contributing.md) — 工作流、ABI 约定与验证要求
+- **本分支维护与日服适配**：CarolBicsi（[@CarolBcsi](https://github.com/CarolBcsi)）
+- **上游框架与社区**：[CabbirdAP/Cabbird](https://github.com/CabbirdAP/Cabbird) · [上游 Discord](https://discord.gg/tfeh8QQ9Vy)
+- **插件与功能贡献**：各插件保留原作者；本分支修改的插件在原署名后注明 CarolBicsi，详细来源见[插件作者与移植记录](docs/user-guide/built-in-plugins.md#作者与移植来源)和 Git 提交历史
+- **第三方组件**：Dear ImGui、MinHook、nlohmann/json、JSON schema validator、miniz、Noto Sans CJK，许可与声明见 [`NOTICE`](NOTICE) 和 `third_party/licenses/`
 
-仓库 [`examples/`](examples/README.md) 提供四个独立 SDK 示例：C 界面插件、Tick 计数、配置持久化和 Unity 实体检查。插件还可使用[本机网页 API](docs/api-reference/web.md)与 [WebSocket](docs/api-reference/websocket.md)连接外部界面。
-
-新插件可以从 [CabbirdPluginTemplate](https://github.com/CabbirdAP/CabbirdPluginTemplate) 的 **Use this template** 创建独立仓库，模板包含 SDK 构建、本地化与发布流程。
-
-## ❤️ 鸣谢
-
-- [Dear ImGui](https://github.com/ocornut/imgui) — 内嵌图形界面
-- [MinHook](https://github.com/TsudaKageyu/minhook)（含 Hacker Disassembler Engine 32/64）— 函数 hook 与指令长度解码
-- [nlohmann/json](https://github.com/nlohmann/json) 与 [JSON schema validator](https://github.com/pboettch/json-schema-validator) — JSON 解析与 Profile / Manifest Schema 校验
-- [Noto Sans CJK](https://github.com/notofonts/noto-cjk) — 中英文 UI 字体
-- [miniz](https://github.com/richgel999/miniz) — 插件包 ZIP 解析
+本项目以 [GNU Affero General Public License v3.0（AGPL-3.0-only）](LICENSE) 分发，与游戏官方无隶属关系。使用时请遵守适用法律和游戏用户协议。
