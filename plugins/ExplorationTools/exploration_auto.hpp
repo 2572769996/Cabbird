@@ -26,6 +26,8 @@ public:
             "Exploration movement services are unavailable");
     }
     bool Running() const noexcept { return running_; }
+    // The host skips Tick while the scene is unreadable: freeze the timers so the target is not timed out meanwhile
+    void Suspend() noexcept { if (running_) Pause(GetTickCount64()); }
     bool Busy() const noexcept { return running_ || hold_.id || attackPending_; }
     bool Owned() const noexcept {
         return hold_.id || errorSet_.value || !ownedErrors_.empty() || reply_.Active() || aura_.Owned() || !quitOptions_.empty() || !exitPages_.empty();
@@ -53,10 +55,11 @@ public:
         try { UnlockFog(a); } catch (const std::exception& exception) { error_ = exception.what(); }
     }
     void Stop(Access& a, bool releasePages = false) {
-        running_ = pendingMove_ = false; state_ = State::Idle; current_.reset(); units_.clear();
-        pauseAt_ = retryAt_ = 0; popupAt_.fill(0); books_.clear(); skippedGames_.clear(); closedCurrent_ = false;
-        reply_.Reset(a.r); attackPending_ = false;
+        running_ = pendingMove_ = false; state_ = State::Idle; current_.reset();
+        pauseAt_ = retryAt_ = 0; popupAt_.fill(0); resultAt_.fill(0); lootAt_ = 0; rescan_ = false; books_.clear(); skippedGames_.clear(); closedCurrent_ = false;
         std::exception_ptr first;
+        try { Leave(a); } catch (...) {} // the scene may already be gone
+        units_.clear(); reply_.Reset(a.r); attackPending_ = false;
         try { ReleaseHold(); } catch (...) { first = std::current_exception(); }
         try { Filter(a, false); } catch (...) { if (!first) first = std::current_exception(); }
         try { aura_.Stop(a.r.Api()); } catch (...) { if (!first) first = std::current_exception(); }
@@ -99,12 +102,15 @@ private:
     static constexpr auto kUi = "Azur.Gameplay.UI.UIManager";
     static constexpr const char* kPages[]{"pageGetPetEgg","pageCommonReward","pageCommonRewardsTip","pageMiniGameDragonPlate",
         "pageDieDieLe","pageDieDieLePauseTip","pageDieDieLeFinish","pageDieDieLeJoin"};
+    // Result pages some minigames open when they end
+    static constexpr const char* kResults[]{"pagePlayableCommonSettleSuccess","pagePlayableCommonSettleFail","pageChallengeSuccess","pageChallengeResult",
+        "pagePlayableChallengeFailResult","pageKiboLinkGameComplete","pageKiboLinkGameFailed","pageMusicGameResult"};
 
     void Pause(ULONGLONG now) noexcept { if (!pauseAt_) pauseAt_ = now; }
     void Resume(ULONGLONG now) noexcept {
         if (!pauseAt_) return;
         const auto elapsed = now - pauseAt_;
-        for (auto* time : {&startedAt_, &holdAt_, &waitAt_, &deadline_, &nextInteract_, &nextScan_, &quietAt_}) if (*time) *time += elapsed;
+        for (auto* time : {&startedAt_, &holdAt_, &waitAt_, &deadline_, &nextInteract_, &nextScan_, &quietAt_, &moveDeadline_}) if (*time) *time += elapsed;
         pauseAt_ = 0;
     }
     static void ClearHandles(native::Runtime& r, std::vector<Handle>& values) {
@@ -144,19 +150,32 @@ private:
         if (manager) { auto* store = a.Call(manager, "GetMapStore"); if (store) a.Call(store, "setUnlockAllArea"); }
     }
     static bool AllDone(Access& a, Object* unit) {
-        return a.Boolean(a.StaticCall(kUnits, "IsFinish", {unit})) && a.Boolean(a.Get(unit, "stateComplete")) && a.Boolean(a.StaticCall(kUnits, "IsAllRewardClaimed", {unit}));
+        // Replayable minigames reset their finish state once left, but every reward already taken means nothing is left to gain
+        if (!a.Boolean(a.StaticCall(kUnits, "IsAllRewardClaimed", {unit}))) return false;
+        return a.Boolean(a.StaticCall(kUnits, "CanClaimAllReward", {unit})) || (a.Boolean(a.StaticCall(kUnits, "IsFinish", {unit})) && a.Boolean(a.Get(unit, "stateComplete")));
     }
     Object* Unit(Access& a, UnitRef ref) const {
         auto* manager = a.Static(kWorld, "PlayableUnitMgr");
         auto* unit = manager ? a.Call(manager, "GetUnit", {a.Box<std::int32_t>(ref.id)}) : nullptr;
         return unit && a.Int(a.Get(unit,"id")) == ref.id && a.Int(a.Get(unit,"worldmapId")) == ref.worldmap ? unit : nullptr;
     }
+    // The game checks the result of a rider challenge, a taiko song or bowling: a requested finish never lands and the challenge
+    // cannot be left, so these stay for the player
+    static bool Manual(Access& a, Object* unit) {
+        auto* config = a.Get(unit, "Config"); const int type = config ? a.Int(a.Get(config, "type")) : 0;
+        return type == 2 || type == 18 || type == 19;
+    }
+    static bool Manual(Access& a, int worldmap) {
+        for (auto* unit : a.Items(a.Get(a.Static(kWorld, "PlayableUnitMgr"), "PlayableUnits")))
+            if (a.Int(a.Get(unit, "worldmapId")) == worldmap) return Manual(a, unit);
+        return false;
+    }
     std::vector<UnitRef> NearbyUnits(Access& a, const Node& node) const {
         auto* manager = a.Static(kWorld, "PlayableUnitMgr"); std::vector<UnitRef> result;
         for (auto* unit : a.Items(a.Get(manager, "PlayableUnits"))) {
             if (result.size() >= 3) break;
             const int id = a.Int(a.Get(unit, "id")), map = a.Int(a.Get(unit, "worldmapId"));
-            if (id <= 0 || skippedGames_.contains(map)) continue;
+            if (id <= 0 || skippedGames_.contains(map) || Manual(a,unit)) continue;
             bool match = map == node.target.id || a.Boolean(a.Get(unit, "isRunning"));
             if (!match) if (auto* point = a.Get(unit, "Pos")) match = Distance(a.Position(point), node.target.position) <= 26 * 26;
             if (match && !AllDone(a, unit)) result.push_back({id,map});
@@ -173,6 +192,11 @@ private:
             return true;
         }
         if (Complete(a, node.target.id)) return true;
+        if (node.spec->playable) {
+            auto* manager = a.Static(kWorld, "PlayableUnitMgr");
+            for (auto* unit : a.Items(a.Get(manager, "PlayableUnits")))
+                if (a.Int(a.Get(unit, "worldmapId")) == node.target.id && AllDone(a, unit)) return true;
+        }
         auto* server = a.Call(a.Map(), "GetServerData", {a.Box<std::int32_t>(node.target.id)});
         return server && a.Boolean(a.Get(server, "complete"));
     }
@@ -204,7 +228,14 @@ private:
         }
         return {count, ready};
     }
+    // A timed challenge whose finish did not land keeps running after the run moves on: quit it the way the game's exit does
+    void Leave(Access& a) {
+        auto* manager = a.Static(kWorld, "PlayableUnitMgr");
+        for (const auto ref : units_) if (auto* unit = Unit(a, ref); unit && a.Boolean(a.Get(unit, "isRunning"))) a.Call(manager, "TryStopPlayable", {unit});
+    }
     void Finish(Access& a, bool success, ULONGLONG now, std::string_view reason = {}) {
+        // Quit first: if that throws, the retry finishes this target again instead of from a half-updated state
+        if (!success) Leave(a);
         if (success) { ++done_; error_.clear(); } else { ++skipped_; error_ = reason; }
         finished_ = true; reply_.Reset(a.r); attackPending_ = false;
         state_ = State::Cool; waitAt_ = now + static_cast<ULONGLONG>(options_.delay * 1000);
@@ -216,14 +247,17 @@ private:
             "Exploration movement hold could not be released");
         hold_ = {};
     }
+    // Kibo transformation and riding minigames swap the controlled entity, so the hold follows whichever one the player controls
+    void Hold(const CabbirdUnityPlayerSnapshotV1& player) {
+        if (hold_.id && player.entity_id == entity_ && player.generation == generation_) return;
+        ReleaseHold();
+        CabbirdUnityPlayerMotionRequestV1 request{sizeof(request)}; request.entity_id = player.entity_id; request.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_HOLD_POSITION;
+        Require(cabbird::sdk::Succeeded(motion_->acquire(motion_->user, &request, &hold_)), "Exploration movement hold is unavailable");
+        entity_ = player.entity_id; generation_ = player.generation;
+    }
     void Move(const CabbirdUnityPlayerSnapshotV1& player, Vec3 destination) {
         Require(cabbird::plugins::PlayerValid(player), "Controlling hero is unavailable for exploration travel");
-        if (!hold_.id) {
-            CabbirdUnityPlayerMotionRequestV1 request{sizeof(request)}; request.entity_id = player.entity_id; request.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_HOLD_POSITION;
-            Require(cabbird::sdk::Succeeded(motion_->acquire(motion_->user, &request, &hold_)), "Exploration movement hold is unavailable");
-            entity_ = player.entity_id; generation_ = player.generation;
-        }
-        Require(player.entity_id == entity_ && player.generation == generation_, "Controlling hero changed during exploration travel");
+        Hold(player);
         CabbirdUnityPlayerWriteResultV1 before{sizeof(before)};
         baseline_ = cabbird::sdk::Succeeded(teleport_->state(teleport_->user, &before)) ? before.request_sequence : 0;
         CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)}; request.entity_id = entity_;
@@ -275,6 +309,13 @@ private:
         ++attempts_; nextInteract_ = now + 1000; state_ = State::Await;
         if (node.spec->attack) AttackState(a,node); else Interact(a,node.target.id,false);
     }
+    // The claim ignores a null or empty list: it takes the reward slot indices, one per entry of the playable's statusReward
+    static Object* RewardSlots(Access& a, Object* unit) {
+        auto* list = a.r.NewGeneric("System.Collections.Generic.List`1, mscorlib",{"System.Int32"});
+        const auto slots = a.Ints(a.Get(a.Get(unit,"Config"),"statusReward")).size();
+        for (std::size_t index{}; index < std::max<std::size_t>(slots,1); ++index) a.Call(list,"Add",{a.Box<std::int32_t>(static_cast<std::int32_t>(index))});
+        return list;
+    }
     void Drive(Access& a, Object* unit, bool allowStart, bool& acted) {
         if (!a.Boolean(a.Get(unit,"initialized"))) return;
         if (!a.Boolean(a.StaticCall(kUnits,"IsFinish",{unit}))) {
@@ -282,7 +323,7 @@ private:
             else a.StaticCall(kUnits,"SetPlayableUnitFinish",{unit,a.Box<std::int32_t>(0),nullptr,a.Box<std::uint32_t>(9999)});
         } else if (!a.Boolean(a.Get(unit,"stateComplete"))) a.StaticCall(kUnits,"SetPlayableUnitComplete",{unit,a.Box<std::int32_t>(0),nullptr});
         else if (a.Boolean(a.StaticCall(kUnits,"CanClaimAllReward",{unit})) && !a.Boolean(a.StaticCall(kUnits,"IsAllRewardClaimed",{unit})))
-            a.StaticCall(kUnits,"ClaimPlayableFinishRewards",{unit,nullptr,a.Box<std::int32_t>(-1),nullptr});
+            a.StaticCall(kUnits,"ClaimPlayableFinishRewards",{unit,RewardSlots(a,unit),a.Box<std::int32_t>(-1),nullptr});
         else return;
         acted = true;
     }
@@ -296,6 +337,10 @@ private:
             bool acted{}; Drive(a,unit,false,acted); return acted;
         }
         return false;
+    }
+    // UIManager also has a generic GetPage<T>(string), so a lookup by name alone is ambiguous: take the one returning a Page.
+    static Object* Page(Access& a, const char* name) {
+        return a.r.Invoke(a.r.Method(kUi,"GetPage","Azur.Gameplay.UI.Page",{"System.String"},true),nullptr,{a.String(name)});
     }
     bool Popups(Access& a, ULONGLONG now) {
         auto* ui = a.Global("L_UI"); bool blocked{};
@@ -312,6 +357,25 @@ private:
                 Require(!a.False(a.Call(ui,"close",{a.String(kPages[i])})),"Reward page could not close");
             } catch (const std::exception& exception) { error_ = exception.what(); }
         }
+        for (std::size_t i{}; i < std::size(kResults); ++i) {
+            if (!ui || !a.Get(ui,"checkPageOpen")) break;
+            if (!a.Boolean(a.Call(ui,"checkPageOpen",{a.String(kResults[i])}))) { resultAt_[i] = 0; continue; }
+            blocked = true; if (now < resultAt_[i]) continue; resultAt_[i] = now + 500;
+            try { Require(!a.False(a.Call(ui,"close",{a.String(kResults[i])})),"Result page could not close"); }
+            catch (const std::exception& exception) { error_ = exception.what(); }
+        }
+        // The 獲得 loot page some challenges and chests open: tap it closed so its own callback still runs
+        bool loot{};
+        try { loot = a.Boolean(a.StaticCall(kUi,"IsPageOpeningOrOpened",{a.String("pageReward")})); }
+        catch (const std::exception& exception) { error_ = exception.what(); }
+        if (loot) {
+            blocked = true;
+            if (now >= lootAt_) {
+                lootAt_ = now + 500;
+                try { if (auto* page = Page(a,"pageReward")) a.Call(page,"OnClickClose"); }
+                catch (const std::exception& exception) { error_ = exception.what(); }
+            }
+        } else lootAt_ = 0;
         std::array<bool,4> opened{}; bool family{}, allKnown = true;
         for (std::size_t i{}; i < 4; ++i) {
             bool known{};
@@ -339,12 +403,12 @@ private:
             const int index = opened[1] ? 1 : opened[2] ? 2 : opened[3] ? 3 : opened[0] ? 0 : -1;
             if (index < 0 || now < popupAt_[index+4]) return true;
             popupAt_[index+4] = now + 500;
-            auto* page = a.StaticCall(kUi,"GetPage",{a.String(kPages[index+4])}); Require(page,"Minigame page is unavailable");
+            auto* page = Page(a,kPages[index+4]); Require(page,"Minigame page is unavailable");
             if (index == 1) {
                 auto* options = a.Get(page,"options"); Require(options,"Minigame exit options are unavailable");
                 if (!Seen(a.r,quitOptions_,options)) {
                     auto* callback = a.Get(options,"quitCallback"); Require(callback,"Minigame exit callback is unavailable");
-                    auto* main = present_[0] ? a.StaticCall(kUi,"GetPage",{a.String(kPages[4])}) : nullptr;
+                    auto* main = present_[0] ? Page(a,kPages[4]) : nullptr;
                     Require(!present_[0] || main,"Minigame main page is unavailable");
                     Mark(a.r,quitOptions_,options);
                     if (!main || !Seen(a.r,exitPages_,main)) {
@@ -443,9 +507,12 @@ private:
         Resume(now);
         const Vec3 origin{static_cast<float>(player.position[0]),static_cast<float>(player.position[1]),static_cast<float>(player.position[2])};
         if (hold_.id) {
-            Require(player.entity_id == entity_ && player.generation == generation_,"Controlling hero changed during exploration");
+            const bool swapped = player.entity_id != entity_ || player.generation != generation_;
+            Hold(player);
             CabbirdUnityPlayerMotionRequestV1 hold{sizeof(hold)}; hold.entity_id = entity_; hold.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_HOLD_POSITION;
             Require(cabbird::sdk::Succeeded(motion_->update(motion_->user,hold_,&hold)),"Exploration movement hold was revoked");
+            // A teleport sent for the previous entity is never confirmed for the new one: send it again
+            if (swapped && state_ == State::Moving) { Move(player,destination_); return; }
         }
         if (state_ == State::Moving) {
             if (!Arrived()) return;
@@ -456,6 +523,15 @@ private:
             if (options_.books && !booksChecked_) { Book(a,origin); booksChecked_ = true; }
             if (now < waitAt_) return;
             state_ = State::Pick; current_.reset(); units_.clear(); ReleaseHold();
+        }
+        if (state_ == State::Pick && rescan_ && index_ < route_.size()) {
+            // A finished puzzle can drop a chest or open new targets nearby: scan again and visit what appeared first
+            if (!requestedRevision_) { requestedRevision_ = targets.Revision() + 1; targets.Refresh(); return; }
+            if (targets.Scanning() || !targets.Ready() || targets.Scene() != scene_ || targets.Revision() < requestedRevision_) return;
+            requestedRevision_ = 0;
+            const auto tail = route_.size(); Append(a,targets,origin);
+            std::rotate(route_.begin() + index_, route_.begin() + tail, route_.end());
+            rescan_ = false;
         }
         if (state_ == State::Pick) {
             while (index_ >= route_.size()) {
@@ -477,6 +553,7 @@ private:
                 auto node = route_[index_]; const auto completed = Completed(a,node);
                 if (!completed) { ++index_; ++skipped_; continue; }
                 if (*completed) { ++index_; ++done_; continue; }
+                if (node.spec->playable && Manual(a,node.target.id)) { ++index_; ++skipped_; continue; }
                 current_ = std::move(node); ++index_; units_.clear(); finished_ = closedCurrent_ = booksChecked_ = false;
                 phase_ = current_->spec->phase; attempts_ = 0; nextInteract_ = now;
                 auto destination = current_->target.position;
@@ -489,7 +566,7 @@ private:
         const auto completed = Completed(a,*current_);
         if (!completed) { Finish(a,false,now,text_->Text("runtime.42","Waypoint unlock state is unknown")); return; }
         if (*completed) {
-            if (phase_ == 3) { Guard(a,now); Sweep(a,targets,current_->target.position); }
+            if (phase_ == 3) { Guard(a,now); Sweep(a,targets,current_->target.position); rescan_ = true; }
             Finish(a,true,now); return;
         }
         if (closedCurrent_) { skippedGames_.insert(current_->target.id); Finish(a,false,now,text_->Text("runtime.43","Left unfinished minigame")); return; }
@@ -520,7 +597,7 @@ private:
             if (acted) ++attempts_; nextInteract_ = now + 750;
         }
         if (Completed(a,*current_).value_or(false)) {
-            if (phase_ == 3) { Guard(a,now); Sweep(a,targets,current_->target.position); }
+            if (phase_ == 3) { Guard(a,now); Sweep(a,targets,current_->target.position); rescan_ = true; }
             Finish(a,true,now);
         }
     }
@@ -534,6 +611,8 @@ private:
     std::vector<Handle> quitOptions_, exitPages_;
     std::array<bool,4> present_{};
     std::array<ULONGLONG,8> popupAt_{};
+    std::array<ULONGLONG,std::size(kResults)> resultAt_{};
+    ULONGLONG lootAt_{};
     std::vector<int> tips_;
     std::vector<UnitRef> units_;
     std::set<int> ownedErrors_, seen_, books_, skippedGames_;
@@ -548,7 +627,7 @@ private:
     std::size_t index_{};
     int scene_{},otherWorld_{},phase_{},done_{},skipped_{},attempts_{},retries_{},emptyScans_{};
     State state_{},stateBeforeMove_{};
-    bool running_{},pendingMove_{},moveObserved_{},attackPending_{},finished_{},closedCurrent_{},booksChecked_{},correction_{};
+    bool rescan_{},running_{},pendingMove_{},moveObserved_{},attackPending_{},finished_{},closedCurrent_{},booksChecked_{},correction_{};
     std::string error_;
 };
 } // namespace exploration

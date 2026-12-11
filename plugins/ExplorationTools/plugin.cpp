@@ -269,15 +269,19 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
             if (stop) c.sceneUnavailable.store(false);
             else if (intent != nullptr || c.farm.StartRequested() || automaticWork) c.sceneUnavailable.store(true);
             if (intent && (intent->command == Command::Start || intent->command == Command::Waypoints)) c.automaticFailed.store(true);
-            if (c.explorer.Running() || c.explorer.Owned()) c.explorer.Stop(access, true);
+            // A kibo transformation or a short load leaves the player or map unreadable for a moment: the run
+            // pauses itself and goes on once the scene is back, and still stops if the world changed meanwhile.
+            const bool holdRun = c.explorer.Running() && !stop;
+            if (holdRun) c.explorer.Suspend();
+            else if (c.explorer.Running() || c.explorer.Owned()) c.explorer.Stop(access, true);
             // A long teleport can leave the map briefly unprepared (or the player briefly unreadable):
             // pause automatic collection and resume when the scene is back instead of silently ending the run.
             if (c.farm.Running() && !stop) Require(c.farm.Suspend(access), "Collection could not be paused while the scene was unavailable");
             else if (c.farm.Owned()) Require(c.farm.Cleanup(access), "Collection cleanup failed while leaving the scene");
             else c.farm.Halt(access);
             if (c.radar.Owned()) c.radar.Stop(runtime);
-            if (c.targets.Owned()) c.targets.Reset(runtime);
-            c.automatic = false; c.model.store(nullptr);
+            if (c.targets.Owned() && !holdRun) c.targets.Reset(runtime);
+            c.automatic = holdRun; c.model.store(nullptr);
             if (stop) c.automaticFailed.store(false);
             c.busy.Set(c.explorer.Busy() || c.farm.Busy());
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
@@ -768,6 +772,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         sdk::StringView(kId), sdk::StringView("Exploration Tools"), sdk::StringView("Cabbird / sunxiaoshou / Sakuya / CarolBicsi"),
-        sdk::StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
+        sdk::StringView("1.1.0"), Load, Start, Stop, Unload, Update, Draw};
     return sdk::Ok();
 }
