@@ -150,6 +150,8 @@ struct EmbeddedInputMailbox {
     cabbird::PlatformMenuHotkey menu_hotkey;
     cabbird::PlatformMenuHotkey hide_all_hotkey;
     cabbird::InputFrameState frame;
+    std::array<bool, cabbird::kInputKeyCount> pressed_since_drain{};
+    std::array<bool, 5> mouse_pressed_since_drain{};
     float last_published_mouse_x{};
     float last_published_mouse_y{};
     std::int64_t pending_wheel_delta{};
@@ -268,6 +270,7 @@ struct EmbeddedState {
     // The existing ImGui draw data may be submitted again while the plugin
     // gate is busy, until Render starts preparing another frame or target.
     bool completed_ui_frame{};
+    std::atomic_bool imgui_frame_skipped{false};
     bool lifecycle_invoker_bound{};
     bool plugins_loaded{};
     std::atomic<RendererLifecycle> renderer{RendererLifecycle::Cold};

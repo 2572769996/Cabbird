@@ -108,6 +108,8 @@ void ClearInputMailbox(
     mailbox.menu_hotkey.Reset();
     mailbox.hide_all_hotkey.Reset();
     mailbox.frame = {};
+    mailbox.pressed_since_drain.fill(false);
+    mailbox.mouse_pressed_since_drain.fill(false);
     mailbox.last_published_mouse_x = 0.0F;
     mailbox.last_published_mouse_y = 0.0F;
     mailbox.pending_wheel_delta = 0;
@@ -159,6 +161,7 @@ void RecordKeyboardMessage(
     const bool down = !IsKeyboardReleaseMessage(message);
     const UINT virtual_key = static_cast<UINT>(wparam);
     mailbox.frame.keys[virtual_key] = down;
+    if (down) mailbox.pressed_since_drain[virtual_key] = true;
     const UINT normalized = NormalizeModifierVirtualKey(virtual_key, lparam);
     if (down) {
         mailbox.menu_hotkey.RecordKeyDown(normalized, (lparam & 0x40000000L) != 0);
@@ -167,7 +170,10 @@ void RecordKeyboardMessage(
         mailbox.menu_hotkey.RecordKeyUp(normalized);
         mailbox.hide_all_hotkey.RecordKeyUp(normalized);
     }
-    if (normalized < cabbird::kInputKeyCount) mailbox.frame.keys[normalized] = down;
+    if (normalized < cabbird::kInputKeyCount) {
+        mailbox.frame.keys[normalized] = down;
+        if (down) mailbox.pressed_since_drain[normalized] = true;
+    }
     UpdateModifiers(mailbox.frame);
 }
 
@@ -207,8 +213,10 @@ void RecordMouseMessage(
         mailbox.frame.mouse_y = static_cast<float>(static_cast<short>(HIWORD(lparam)));
     }
     if (button >= 0 && static_cast<std::size_t>(button) < mailbox.frame.mouse_buttons.size()) {
-        mailbox.frame.mouse_buttons[static_cast<std::size_t>(button)] =
-            !IsMouseButtonRelease(message);
+        const auto index = static_cast<std::size_t>(button);
+        const bool down = !IsMouseButtonRelease(message);
+        mailbox.frame.mouse_buttons[index] = down;
+        if (down) mailbox.mouse_pressed_since_drain[index] = true;
     }
     if (message == WM_MOUSEWHEEL) {
         const std::int64_t delta = static_cast<std::int64_t>(GET_WHEEL_DELTA_WPARAM(wparam));
@@ -226,20 +234,22 @@ struct PolledAsyncInput final {
     float mouse_x{};
     float mouse_y{};
     cabbird::InputPollingInterest interest;
+    std::array<bool, cabbird::kInputKeyCount> sampled_keys{};
+    std::array<bool, 5> sampled_mouse_buttons{};
     std::array<bool, cabbird::kInputKeyCount> keys{};
     std::array<bool, 5> mouse_buttons{};
 };
 
 PolledAsyncInput SampleAsyncInputOutsideLock(
     const EmbeddedState& state,
-    const EmbeddedInputMailbox& mailbox) noexcept {
+    const bool was_foreground,
+    const std::array<bool, cabbird::kInputKeyCount>& held_keys,
+    const std::array<bool, 5>& held_mouse_buttons) noexcept {
     PolledAsyncInput polled;
     polled.foreground =
         state.window != nullptr && GetForegroundWindow() == state.window;
     if (!polled.foreground) return polled;
 
-    const bool was_foreground =
-        mailbox.last_foreground_focused.load(std::memory_order_acquire);
     if (state.plugins != nullptr) {
         polled.interest = state.plugins->InputPollingInterest();
     }
@@ -258,12 +268,16 @@ PolledAsyncInput SampleAsyncInputOutsideLock(
         }
     } else {
         for (std::size_t key = 1; key < polled.keys.size(); ++key) {
-            if (!polled.interest.watched_keys[key]) continue;
+            if (!polled.interest.watched_keys[key] && !held_keys[key]) continue;
+            polled.sampled_keys[key] = true;
             polled.keys[key] =
                 (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
         }
         for (std::size_t index{}; index < std::size(mouse_virtual_keys); ++index) {
-            if (!polled.interest.watched_mouse_buttons[index]) continue;
+            if (!polled.interest.watched_mouse_buttons[index] && !held_mouse_buttons[index]) {
+                continue;
+            }
+            polled.sampled_mouse_buttons[index] = true;
             polled.mouse_buttons[index] =
                 (GetAsyncKeyState(static_cast<int>(mouse_virtual_keys[index])) & 0x8000) != 0;
         }
@@ -286,26 +300,25 @@ void ApplyPolledAsyncInputLocked(
     if (!polled.foreground) {
         mailbox.frame.keys.fill(false);
         mailbox.frame.mouse_buttons.fill(false);
+        mailbox.pressed_since_drain.fill(false);
+        mailbox.mouse_pressed_since_drain.fill(false);
         UpdateModifiers(mailbox.frame);
         return;
     }
-    if (polled.full_poll) {
-        mailbox.frame.keys = polled.keys;
-        for (std::size_t index{}; index < polled.mouse_buttons.size(); ++index) {
-            mailbox.frame.mouse_buttons[index] = polled.mouse_buttons[index];
-        }
-    } else {
-        for (std::size_t key = 1; key < mailbox.frame.keys.size(); ++key) {
-            if (polled.interest.watched_keys[key]) {
-                mailbox.frame.keys[key] = polled.keys[key];
-            }
-        }
-        for (std::size_t index{}; index < polled.mouse_buttons.size(); ++index) {
-            if (polled.interest.watched_mouse_buttons[index]) {
-                mailbox.frame.mouse_buttons[index] = polled.mouse_buttons[index];
-            }
+    for (std::size_t key = 1; key < mailbox.frame.keys.size(); ++key) {
+        if ((polled.full_poll || polled.sampled_keys[key]) &&
+            !mailbox.pressed_since_drain[key]) {
+            mailbox.frame.keys[key] = polled.keys[key];
         }
     }
+    for (std::size_t index{}; index < polled.mouse_buttons.size(); ++index) {
+        if ((polled.full_poll || polled.sampled_mouse_buttons[index]) &&
+            !mailbox.mouse_pressed_since_drain[index]) {
+            mailbox.frame.mouse_buttons[index] = polled.mouse_buttons[index];
+        }
+    }
+    mailbox.pressed_since_drain.fill(false);
+    mailbox.mouse_pressed_since_drain.fill(false);
     if (polled.has_cursor) {
         mailbox.frame.mouse_x = polled.mouse_x;
         mailbox.frame.mouse_y = polled.mouse_y;
@@ -320,7 +333,25 @@ struct DrainedInputFrame final {
 
 DrainedInputFrame DrainInputFrame(EmbeddedState& state) noexcept {
     EmbeddedInputMailbox& mailbox = state.input_mailbox;
-    const PolledAsyncInput polled = SampleAsyncInputOutsideLock(state, mailbox);
+    bool was_foreground{};
+    std::array<bool, cabbird::kInputKeyCount> held_keys{};
+    std::array<bool, 5> held_mouse_buttons{};
+    {
+        std::scoped_lock lock(mailbox.mutex);
+        if (mailbox.reset_pending) {
+            const cabbird::InputResetReason reason = mailbox.reset_reason;
+            mailbox.reset_pending = false;
+            mailbox.reset_reason = cabbird::InputResetReason::None;
+            return {{}, reason};
+        }
+        was_foreground = mailbox.last_foreground_focused.load(std::memory_order_acquire);
+        held_keys = mailbox.frame.keys;
+        for (std::size_t index{}; index < held_mouse_buttons.size(); ++index) {
+            held_mouse_buttons[index] = mailbox.frame.mouse_buttons[index];
+        }
+    }
+    const PolledAsyncInput polled =
+        SampleAsyncInputOutsideLock(state, was_foreground, held_keys, held_mouse_buttons);
     std::scoped_lock lock(mailbox.mutex);
     if (mailbox.reset_pending) {
         const cabbird::InputResetReason reason = mailbox.reset_reason;
@@ -457,6 +488,7 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
         RecordEmbeddedInputMessage(*state, message, wparam, lparam);
     }
     if (state != nullptr && state->renderer.load() == RendererLifecycle::Ready &&
+        !state->imgui_frame_skipped.load(std::memory_order_acquire) &&
         ImGui::GetCurrentContext() != nullptr) {
         // A locked window remains visible while menus are collapsed, but it
         // never owns input. The menu gate therefore precedes all ImGui flags.

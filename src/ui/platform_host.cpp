@@ -2068,6 +2068,9 @@ private:
         const bool shell_collapsed = false,
         const bool force_refresh = false) {
         if (shell_collapsed && !force_refresh && model_.PendingOperations().empty()) {
+            if (settings_save_pending_ || repo_editor_save_pending_) {
+                RefreshSettingsState();
+            }
             return;
         }
         const auto now = std::chrono::steady_clock::now();

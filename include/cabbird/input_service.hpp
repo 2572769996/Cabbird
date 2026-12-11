@@ -309,6 +309,9 @@ public:
     // has published its first frame.
     [[nodiscard]] std::optional<InputUiCaptureSnapshot> RecordUiCapture(
         InputUiCaptureState capture);
+    // Snapshot/transition/edge queries renew the 2000 ms full-key polling window
+    // on demand without blocking; after an idle period, the first call returns
+    // the latest published snapshot and subsequent frames are full-polled.
     [[nodiscard]] InputSnapshot Snapshot() const;
     [[nodiscard]] std::vector<InputTransition> Transitions() const;
     [[nodiscard]] std::optional<InputUiCaptureSnapshot> UiCapture() const;

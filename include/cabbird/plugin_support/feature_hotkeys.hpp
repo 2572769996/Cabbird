@@ -151,6 +151,9 @@ public:
                 std::scoped_lock lock(mutex_);
                 if (sample.capture_flags & (CABBIRD_INPUT_CAPTURE_V1_KEYBOARD | CABBIRD_INPUT_CAPTURE_V1_TEXT)) recording_capture_seen_ = true;
                 else if (recording_capture_seen_) CancelCaptureLocked();
+            } else if (suppressed && sample.sequence > *suppressed) {
+                std::scoped_lock lock(mutex_);
+                if (suppress_sequence_ && sample.sequence > *suppress_sequence_) suppress_sequence_.reset();
             }
             const bool blocked = recording || (suppressed && need_snapshot && *suppressed == sample.sequence);
             bool success = true;
