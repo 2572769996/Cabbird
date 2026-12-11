@@ -6,6 +6,23 @@
 #include <array>
 
 namespace exploration {
+// The ordinal values match the legacy single-category setting.
+enum class ProgressMetric : unsigned {
+    None, Puzzles, Challenges, Umi, StarOculi, Starlinks, Waypoints, Facilities, StrongEnemies, PhotoSpots, Gatherables, KiboEggs
+};
+using MetricMask = unsigned;
+constexpr MetricMask MetricBit(ProgressMetric metric) {
+    if (metric < ProgressMetric::Puzzles || metric > ProgressMetric::KiboEggs) return 0;
+    return 1u << (static_cast<unsigned>(metric) - 1);
+}
+constexpr MetricMask kAllProgressMetrics = (MetricBit(ProgressMetric::KiboEggs) << 1) - 1;
+constexpr const char* MetricKey(ProgressMetric metric) {
+    constexpr const char* keys[]{"", "puzzles", "challenges", "umi", "star_oculi", "starlinks", "waypoints", "facilities",
+        "strong_enemies", "photo_spots", "gatherables", "kibo_eggs"};
+    const auto index = static_cast<unsigned>(metric);
+    return index < std::size(keys) ? keys[index] : "";
+}
+
 // C++ equivalent of Kibo's official exploration configuration and progress join
 class Report final {
 public:
@@ -13,7 +30,7 @@ public:
     static int PrimaryArea(Access& a, int scene, int area) {
         auto* game = a.Global("L_GameTpl"); return game ? CatalogArea(a, a.Call(game,"getWorldAreaTpl"), scene, area) : 0;
     }
-    Json Snapshot(Access& a, Targets& targets, int selectedScene, int metric, int collectionGroup, unsigned revision) {
+    Json Snapshot(Access& a, Targets& targets, int selectedScene, MetricMask selectedMetrics, int collectionGroup, unsigned revision) {
         const int current = a.Scene(); if (!selectedScene) selectedScene = current == 201 ? 200 : current;
         auto* store = a.StaticCall(kStore, "GetStore");
         auto* info = a.Call(store, "GetExploreInfo", {a.Box<std::int32_t>(current)});
@@ -74,21 +91,32 @@ public:
                     merged[existing->second] = std::move(row);
                 }
             }
-            if (collectionGroup >= 0) {
-                Json rows = Json::array(); for (const auto& row : merged) if (row.world == current && row.group > 0) rows.push_back(TargetJson(row));
-                result["details"] = {{"metric", "collection"}, {"items", std::move(rows)}};
-            } else if (metric >= 1 && metric <= 9) result["details"] = Details(a, store, config, missions, current, metric);
-            else if (metric == 10 || metric == 11) {
-                const auto key = metric == 10 ? "gatherables" : "kibo_eggs"; Json rows = Json::array();
-                for (const auto& row : merged) if (row.world == current && row.group == (metric == 10 ? 3 : 4)) {
-                    auto item = TargetJson(row); item["completed"] = row.complete || !row.active; rows.push_back(std::move(item));
+            const bool collection = collectionGroup >= 0;
+            Json rows = collection || !selectedMetrics ? Json::array() : Details(a, config, missions, current, selectedMetrics);
+            const bool ready = targets.Ready();
+            struct Count { int done{}, total{}; };
+            constexpr ProgressMetric routeMetrics[]{ProgressMetric::Gatherables, ProgressMetric::KiboEggs};
+            std::array<Count, std::size(routeMetrics)> counts{};
+            for (const auto& row : merged) {
+                if (row.world != current) continue;
+                if (collection && row.group > 0) rows.push_back(TargetJson(row));
+                if (row.group != 3 && row.group != 4) continue;
+                const auto index = row.group - 3;
+                const auto metric = routeMetrics[index];
+                const bool completed = row.complete || !row.active;
+                if (ready) {
+                    ++counts[index].total;
+                    if (completed) ++counts[index].done;
                 }
-                result["details"] = {{"metric", key}, {"items", std::move(rows)}};
+                if (collection || !(selectedMetrics & MetricBit(metric))) continue;
+                auto item = TargetJson(row);
+                item["completed"] = completed;
+                item["progress_metric"] = static_cast<unsigned>(metric);
+                rows.push_back(std::move(item));
             }
-            if (targets.Ready()) for (const auto key : {"gatherables", "kibo_eggs"}) {
-                int count{}, all{};
-                for (const auto& row : merged) if (row.world == current && row.group == (std::string_view(key) == "gatherables" ? 3 : 4)) { ++all; if (row.complete || !row.active) ++count; }
-                result["area_overview"]["metrics"][key] = {{"count", count}, {"total", all}};
+            if (collection || selectedMetrics) result["details"] = {{"items", std::move(rows)}};
+            if (ready) for (std::size_t i{}; i < counts.size(); ++i) {
+                result["area_overview"]["metrics"][MetricKey(routeMetrics[i])] = {{"count", counts[i].done}, {"total", counts[i].total}};
             }
         }
         return result;
@@ -100,9 +128,8 @@ public:
     }
 private:
     static constexpr auto kStore = "Lens.Gameplay.UI.worldExplore.WorldExploreStore";
-    static constexpr const char* kMetrics[]{"puzzles", "challenges", "umi", "star_oculi", "starlinks", "waypoints", "facilities", "strong_enemies", "photo_spots"};
-    struct Entry { int id{}, area{}, category{}; std::string name, metric; std::optional<int> total, areaTotal; };
-    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind, metric; };
+    struct Entry { int id{}, area{}, category{}; std::string name; ProgressMetric metric{}; std::optional<int> total, areaTotal; };
+    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; };
     struct Config { int scene{}, map{}; unsigned revision{}; std::vector<Entry> entries; std::vector<Detail> details; Json areas = Json::array(), groups = Json::array(); };
     struct Progress { std::optional<int> count; std::optional<bool> complete; };
     struct Stat { std::optional<int> count{0}, total{0}; };
@@ -129,23 +156,25 @@ private:
     static int By(Access& a, Object* module, std::string_view method, Object* row, std::string_view field) {
         return a.Get(module, method) ? a.Int(a.Call(module, method, {row})) : a.Int(a.Get(row, field));
     }
-    static std::string Metric(int type) {
-        switch (type) { case 1: case 6: return "waypoints"; case 2: return "facilities"; case 3: case 8: return "strong_enemies";
-            case 4: return "photo_spots"; case 5: case 9: return "starlinks"; default: return {}; }
+    static ProgressMetric Metric(int type) {
+        switch (type) { case 1: case 6: return ProgressMetric::Waypoints; case 2: return ProgressMetric::Facilities;
+            case 3: case 8: return ProgressMetric::StrongEnemies; case 4: return ProgressMetric::PhotoSpots;
+            case 5: case 9: return ProgressMetric::Starlinks; default: return ProgressMetric::None; }
     }
-    static std::string ObjectMetric(int type) {
-        switch (type) { case 18: case 161: case 162: return "puzzles"; case 101: return "challenges"; case 163: return "umi"; case 37: return "star_oculi"; default: return {}; }
+    static ProgressMetric ObjectMetric(int type) {
+        switch (type) { case 18: case 161: case 162: return ProgressMetric::Puzzles; case 101: return ProgressMetric::Challenges;
+            case 163: return ProgressMetric::Umi; case 37: return ProgressMetric::StarOculi; default: return ProgressMetric::None; }
     }
-    std::string EntryName(Access& a, Object* game, Object* row, std::string metric, std::string fallback) {
-        if (metric != "starlinks" && metric != "strong_enemies") return fallback;
+    std::string EntryName(Access& a, Object* game, Object* row, ProgressMetric metric, std::string fallback) {
+        if (metric != ProgressMetric::Starlinks && metric != ProgressMetric::StrongEnemies) return fallback;
         const auto raw = a.Get(row, "kibo"); const auto ids = a.Ints(raw); int id = ids.empty() ? 0 : ids.front();
         const auto parts = a.Ints(a.Get(row, "condition"));
-        if (!id && metric == "strong_enemies" && parts.size() >= 5 && parts[0] == 12002) id = parts[4];
-        if (!id && metric == "starlinks" && parts.size() >= 3 && parts[0] == 12040) id = parts[2];
+        if (!id && metric == ProgressMetric::StrongEnemies && parts.size() >= 5 && parts[0] == 12002) id = parts[4];
+        if (!id && metric == ProgressMetric::Starlinks && parts.size() >= 3 && parts[0] == 12040) id = parts[2];
         if (id <= 0) return fallback;
-        auto* nativeRow = a.Table(metric == "starlinks" ? "TDPetTable" : "TDEnemyTable", id);
+        auto* nativeRow = a.Table(metric == ProgressMetric::Starlinks ? "TDPetTable" : "TDEnemyTable", id);
         const auto name = a.Name(nativeRow); if (!name.empty()) return name;
-        if (metric == "starlinks") {
+        if (metric == ProgressMetric::Starlinks) {
             auto* pets = a.Call(game, "getPetTpl"); auto* pet = a.Call(pets, "getTplById", {a.Box<std::int32_t>(id)});
             if (pet) return a.Text(a.Call(pets, "getName", {pet}), fallback);
         }
@@ -160,7 +189,7 @@ private:
         Require(filters, "Exploration filter catalogue is unavailable");
         const int spawnerFilter = a.Int(a.Get(filters, "spawner")), buildingFilter = a.Int(a.Get(filters, "collectionBuilding")), singleFilter = a.Int(a.Get(filters, "singleCount"));
         const auto rows = a.Items(a.Call(explore, "getExploreTplByMapId", {a.Box<std::int32_t>(map)}));
-        std::set<int> photos, areaIds; std::set<std::tuple<std::string, std::string, int>> detailKeys;
+        std::set<int> photos, areaIds; std::set<std::tuple<ProgressMetric, std::string, int>> detailKeys;
         for (auto* row : rows) if (a.Int(a.Get(row, "exploreType")) == 4) {
             const auto parts = a.Ints(a.Get(row, "condition")); if (parts.size() >= 3 && parts[0] == 13059 && parts[1] == scene && parts[2] > 0) photos.insert(parts[2]);
         }
@@ -171,7 +200,7 @@ private:
             const int id = a.Int(a.Get(row, "worldmapId")); const auto name = a.Name(row);
             if (id > 0 && !name.empty()) { bossExact[{type, name}] = id; bosses.emplace_back(type, name, id); }
         }
-        const auto add = [&](Detail detail) { if (detail.id > 0 && detail.area > 0 && !detail.metric.empty() && detailKeys.emplace(detail.metric, detail.kind, detail.id).second) result.details.push_back(std::move(detail)); };
+        const auto add = [&](Detail detail) { if (detail.id > 0 && detail.area > 0 && detail.metric != ProgressMetric::None && detailKeys.emplace(detail.metric, detail.kind, detail.id).second) result.details.push_back(std::move(detail)); };
         std::set<int> groupIds;
         for (auto* row : rows) {
             Entry entry; entry.id = a.Int(a.Call(explore, "getId", {row})); entry.category = a.Int(a.Call(explore, "getCategory", {row}));
@@ -182,10 +211,12 @@ private:
             entry.metric = Metric(type);
             const auto objectTypes = filter == spawnerFilter ? a.Ints(a.Call(explore, "getFillerSpawner", {row})) : std::vector<int>{};
             if (type == 7) for (const int object : objectTypes) {
-                const auto key = ObjectMetric(object); if (key.empty() || (!entry.metric.empty() && entry.metric != key)) { entry.metric.clear(); break; } entry.metric = key;
+                const auto key = ObjectMetric(object);
+                if (key == ProgressMetric::None || (entry.metric != ProgressMetric::None && entry.metric != key)) { entry.metric = ProgressMetric::None; break; }
+                entry.metric = key;
             }
-            if (!entry.metric.empty() && entry.metric != "facilities" && type != 7) entry.areaTotal = 1;
-            if (entry.area > 0 && type == 7 && !entry.metric.empty()) entry.areaTotal = 0;
+            if (entry.metric != ProgressMetric::None && entry.metric != ProgressMetric::Facilities && type != 7) entry.areaTotal = 1;
+            if (entry.area > 0 && type == 7 && entry.metric != ProgressMetric::None) entry.areaTotal = 0;
             if (entry.category == 4) entry.total = 1;
             else if (filter == spawnerFilter) {
                 entry.total = 0;
@@ -193,20 +224,20 @@ private:
                     const int spawn = a.Int(a.Call(spawners, "getId", {spawner}));
                     for (auto* instance : a.Items(a.Call(world, "getAllTplBySpawnerId", {a.Box<std::int32_t>(scene), a.Box<std::int32_t>(spawn)}))) {
                         const int id = a.Int(a.Call(world, "getId", {instance})); int playable{}, playableType{};
-                        if (entry.metric == "challenges") {
+                        if (entry.metric == ProgressMetric::Challenges) {
                             auto* playables = a.Call(game, "getPlayableTpl"); playable = By(a, world, "getExpandId", instance, "expandId");
                             auto* config = a.Call(playables, "getTplById", {a.Box<std::int32_t>(playable)}); if (config) playableType = a.Int(a.Call(playables, "getType", {config}));
                         }
-                        const bool skip = entry.metric == "challenges" && (photos.contains(id) || playableType == 4 || playableType == 22 || playableType == 28 || playableType == 29 || playableType == 38 || playableType == 39);
+                        const bool skip = entry.metric == ProgressMetric::Challenges && (photos.contains(id) || playableType == 4 || playableType == 22 || playableType == 28 || playableType == 29 || playableType == 38 || playableType == 39);
                         auto* areaValues = a.Get(instance, "worldAreaIds"); auto* story = a.Get(instance, "isstory");
                         const bool matches = story && a.False(story) && InArea(a, areas, scene, areaValues, entry.area);
-                        if (type == 7 && !entry.metric.empty() && entry.area > 0 && !skip && matches) {
-                            Detail detail{id, entry.area, entry.id, id, playable, entry.name, {}, entry.metric == "challenges" ? "challenge" : "object", entry.metric};
-                            if (entry.metric == "puzzles") {
+                        if (type == 7 && entry.metric != ProgressMetric::None && entry.area > 0 && !skip && matches) {
+                            Detail detail{id, entry.area, entry.id, id, playable, entry.name, {}, entry.metric == ProgressMetric::Challenges ? "challenge" : "object", entry.metric};
+                            if (entry.metric == ProgressMetric::Puzzles) {
                                 auto* source = a.Table("TDWorldSpawnerTable", spawn); detail.name = a.Name(source);
                                 if (detail.name.empty()) detail.name = PuzzleName(a, source, spawn);
                                 detail.tag = detail.name;
-                            } else if (entry.metric == "challenges") detail.tag = Challenge(playableType);
+                            } else if (entry.metric == ProgressMetric::Challenges) detail.tag = Challenge(playableType);
                             add(std::move(detail));
                         }
                         ++*entry.total;
@@ -218,7 +249,7 @@ private:
             } else if (filter == buildingFilter) {
                 entry.total = 0; const auto types = a.Ints(a.Call(explore, "getFillerSpawner", {row})); const int buildingType = types.empty() ? 0 : types.front();
                 auto* byType = a.Call(buildings, "getAllTplByType");
-                if (entry.metric == "facilities") {
+                if (entry.metric == ProgressMetric::Facilities) {
                     const auto condition = a.Ints(a.Get(row, "condition")); std::vector<Object*> facilities;
                     if (condition.size() >= 4 && condition[0] == 13039) for (auto* bucket : a.Items(byType)) for (auto* item : a.Items(bucket))
                         if (By(a, buildings, "getAreaId", item, "areaID") == entry.area && By(a, buildings, "getCollectionType", item, "collectionType") == condition[3]) facilities.push_back(item);
@@ -235,17 +266,17 @@ private:
                     if (domain && a.Int(a.Call(domains, "getSceneId", {domain})) == scene) ++*entry.total;
                 }
             } else if (filter == singleFilter) { const int count = a.Int(a.Call(explore, "getFillerCount", {row})); if (count > 0) entry.total = count; }
-            if (entry.metric == "waypoints") {
+            if (entry.metric == ProgressMetric::Waypoints) {
                 const auto parts = a.Ints(a.Get(row, "condition"));
                 if (parts.size() >= 4 && parts[0] == 2500 && parts[2] == scene) add({parts[3], entry.area, entry.id, parts[3], 0, entry.name,
                     parts[1] == 26009 ? T("runtime.69", "Simple node") : T("runtime.70", "Star-vein node"), "waypoint", entry.metric});
-            } else if (entry.metric == "starlinks" || entry.metric == "photo_spots" || entry.metric == "strong_enemies") {
+            } else if (entry.metric == ProgressMetric::Starlinks || entry.metric == ProgressMetric::PhotoSpots || entry.metric == ProgressMetric::StrongEnemies) {
                 const auto name = EntryName(a, game, row, entry.metric, entry.name); std::string tag; int teleport{};
-                if (entry.metric == "strong_enemies") {
+                if (entry.metric == ProgressMetric::StrongEnemies) {
                     const int bossType = type == 8 ? 2 : 1; tag = type == 8 ? T("runtime.71", "Elite") : T("runtime.72", "Boss");
                     if (const auto exact = bossExact.find({bossType, name}); exact != bossExact.end()) teleport = exact->second;
                     else for (const auto& [kind, label, id] : bosses) if (kind == bossType && (label.find(name) != label.npos || name.find(label) != name.npos)) { teleport = id; break; }
-                } else if (entry.metric == "photo_spots") {
+                } else if (entry.metric == ProgressMetric::PhotoSpots) {
                     const auto parts = a.Ints(a.Get(row, "condition")); if (parts.size() >= 3 && parts[0] == 13059 && parts[1] == scene) teleport = parts[2];
                 } else if (type == 9) tag = T("runtime.73", "Special kibo");
                 add({entry.id, entry.area, entry.id, teleport, 0, name, tag, "mission", entry.metric});
@@ -261,8 +292,8 @@ private:
         }
         std::sort(result.details.begin(), result.details.end(), [](const Detail& a, const Detail& b) { return std::pair{a.area, a.id} < std::pair{b.area, b.id}; });
         std::map<int,int> photoCount, photoIndex;
-        for (const auto& detail : result.details) if (detail.metric == "photo_spots") ++photoCount[detail.area];
-        for (auto& detail : result.details) if (detail.metric == "photo_spots" && photoCount[detail.area] > 1) detail.name += " #" + std::to_string(++photoIndex[detail.area]);
+        for (const auto& detail : result.details) if (detail.metric == ProgressMetric::PhotoSpots) ++photoCount[detail.area];
+        for (auto& detail : result.details) if (detail.metric == ProgressMetric::PhotoSpots && photoCount[detail.area] > 1) detail.name += " #" + std::to_string(++photoIndex[detail.area]);
         return result;
     }
     std::string Challenge(int type) const {
@@ -295,41 +326,47 @@ private:
         return result;
     }
     static void Add(std::map<std::string, Stat>& overview, const Entry& entry, const Progress& progress) {
-        if (entry.metric.empty()) return;
-        auto& stat = overview[entry.metric]; auto count = progress.count; auto total = entry.areaTotal;
+        if (entry.metric == ProgressMetric::None) return;
+        auto& stat = overview[MetricKey(entry.metric)]; auto count = progress.count; auto total = entry.areaTotal;
         if (entry.areaTotal == 1) count = progress.complete.value_or(false) || count.value_or(0) > 0 ? 1 : 0;
         if (count && total && *count > *total) total = count;
         if (stat.count && count) *stat.count += *count; else stat.count.reset();
         if (stat.total && total) *stat.total += *total; else stat.total.reset();
     }
-    Json Details(Access& a, Object*, const Config& config, const std::map<int, Progress>& missions, int scene, int metric) {
-        const std::string key = kMetrics[metric - 1]; Json rows = Json::array(); const auto unlocks = metric == 6 ? TransferUnlocks(a, scene) : std::map<int,bool>{};
+    Json Details(Access& a, const Config& config, const std::map<int, Progress>& missions, int scene, MetricMask metrics) {
+        Json rows = Json::array();
+        const bool waypoints = (metrics & MetricBit(ProgressMetric::Waypoints)) != 0;
+        const auto unlocks = waypoints ? TransferUnlocks(a, scene) : std::map<int,bool>{};
         std::map<int,std::string> markNames;
-        if (metric == 6) {
+        if (waypoints) {
             const int transfer = a.r.Enum("Azur.Gameplay.MapManager.mapSievingType", "transfer");
             for (auto* row : WorldFilterMarks(a, scene))
                 if (a.Int(a.Get(row, "worldId")) == scene && a.Int(a.Get(row, "markType")) == transfer)
                     markNames[a.Int(a.Get(row, "worldmapId"))] = a.Name(row);
         }
         Object* playables{};
-        if (metric == 2) {
+        const Method* challengeComplete{};
+        if (metrics & MetricBit(ProgressMetric::Challenges)) {
             auto* manager = a.Static("Lens.Gameplay.UI.StoreManager", "Instance"); auto* dictionary = a.Get(manager, "m_typeDict");
             auto* type = a.r.SystemType("Lens.Gameplay.UI.PlayableStore");
             if (dictionary && a.Boolean(a.Call(dictionary, "ContainsKey", {type}))) playables = a.Call(dictionary, "get_Item", {type});
+            if (playables) {
+                auto* cls = a.r.Api().v1.il2cpp_object_get_class(playables);
+                challengeComplete = a.r.TryMethod(cls,"CheckIsCompleted","System.Boolean",{"System.UInt32"});
+                if (!challengeComplete) challengeComplete = a.r.TryMethod(cls,"CheckIsFinish","System.Boolean",{"System.UInt32"});
+            }
         }
         for (const auto& detail : config.details) {
-            if (detail.metric != key) continue;
+            if (!(metrics & MetricBit(detail.metric))) continue;
             const auto mission = missions.find(detail.entry); const Progress progress = mission == missions.end() ? Progress{} : mission->second;
             std::optional<bool> complete;
             if (detail.kind == "waypoint") {
                 if (const auto found = unlocks.find(detail.id); found != unlocks.end()) complete = found->second;
                 else if (progress.complete.value_or(false)) complete = true;
                 else complete = Complete(a, detail.id);
-            } else if (detail.kind == "challenge" && playables && detail.playable > 0) {
-                auto* cls = a.r.Api().v1.il2cpp_object_get_class(playables);
-                const auto* method = a.r.TryMethod(cls,"CheckIsCompleted","System.Boolean",{"System.UInt32"});
-                if (!method) method = a.r.TryMethod(cls,"CheckIsFinish","System.Boolean",{"System.UInt32"});
-                if (method) { auto id = static_cast<std::uint32_t>(detail.playable); complete = a.r.Value<bool>(a.r.Invoke(method,playables,{&id})); }
+            } else if (detail.kind == "challenge" && challengeComplete && detail.playable > 0) {
+                auto id = static_cast<std::uint32_t>(detail.playable);
+                complete = a.r.Value<bool>(a.r.Invoke(challengeComplete,playables,{&id}));
             }
             if (!complete && (detail.kind == "object" || detail.kind == "challenge")) complete = progress.complete.value_or(false) || Complete(a, detail.id);
             else if (!complete && detail.kind == "facility") {
@@ -337,8 +374,9 @@ private:
                 else if (progress.count == 0) complete = false;
                 else if (detail.teleport > 0) complete = Complete(a, detail.teleport);
             } else if (!complete && detail.kind == "mission") complete = progress.complete;
-            const auto label = markNames.find(detail.id);
-            Json row{{"id", detail.id}, {"area_id", detail.area}, {"name", label != markNames.end() && !label->second.empty() ? label->second : detail.name}, {"tag", detail.tag},
+            const auto label = detail.metric == ProgressMetric::Waypoints ? markNames.find(detail.id) : markNames.end();
+            Json row{{"id", detail.id}, {"progress_metric", static_cast<unsigned>(detail.metric)}, {"area_id", detail.area},
+                {"name", label != markNames.end() && !label->second.empty() ? label->second : detail.name}, {"tag", detail.tag},
                 {"completed", complete ? Json(*complete) : Json(nullptr)}, {"teleport_id", detail.teleport > 0 ? Json(detail.teleport) : Json(nullptr)},
                 {"play_id", detail.playable > 0 ? Json(detail.playable) : Json(nullptr)}};
             Vec3 point{};
@@ -347,7 +385,7 @@ private:
             }
             rows.push_back(std::move(row));
         }
-        return {{"metric", key}, {"items", std::move(rows)}};
+        return rows;
     }
     cabbird::sdk::Localizer* text_{};
     std::map<int, Config> cache_;
