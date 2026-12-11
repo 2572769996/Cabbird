@@ -7,6 +7,7 @@
 #include "cabbird/sdk/services/unity_method_hook.h"
 #include "puzzle_range.hpp"
 
+#include <unordered_map>
 #include <unordered_set>
 
 namespace {
@@ -93,6 +94,8 @@ struct Context {
     std::atomic<std::shared_ptr<const UnitModel>> unitModel;
     std::array<Class*, 4> nodeClasses{};
     Class* graphAssignable{};
+    std::unordered_map<Class*, bool> graphAssignableCache;
+    std::atomic<ULONGLONG> unitUiVisibleUntil{};
     GraphInventory inventory;
     bool inventoryReported{};
     std::uint32_t diagnosticTicks{};
@@ -154,8 +157,10 @@ void UnitsTick(Context& c, cabbird::plugins::native::Runtime& runtime, const Set
         if (action && !c.units.Action(runtime, options, position, action->action, action->id, GetTickCount64()))
             Log(c, "No eligible playable accepted the requested action");
         c.units.Tick(runtime, options, position, GetTickCount64());
-        if (action || refresh || GetTickCount64() >= c.nextUnitSnapshot) {
-            c.nextUnitSnapshot = GetTickCount64() + 1000;
+        const auto now = GetTickCount64();
+        const bool ui_visible = now <= c.unitUiVisibleUntil.load(std::memory_order_relaxed);
+        if (action || refresh || (ui_visible && now >= c.nextUnitSnapshot)) {
+            c.nextUnitSnapshot = now + 1000;
             auto model = std::make_shared<UnitModel>();
             model->state = c.units.Snapshot(runtime, options, position);
             c.unitModel.store(std::move(model));
@@ -334,6 +339,15 @@ bool Graphs(Context& c, const Runtime& r, const Settings& s) {
     auto graphs = m.Enumerate(r, m.Invoke(r, running), kGraph);
     if (!c.graphAssignable)
         c.graphAssignable = m.Find(r, "Lens.Gameplay.Modules.BigWorld.NodeCanvas.Framework.IGraphAssignable");
+    const auto is_graph_assignable = [&](Class* cls) {
+        if (!cls || !c.graphAssignable) return false;
+        if (const auto it = c.graphAssignableCache.find(cls); it != c.graphAssignableCache.end()) {
+            return it->second;
+        }
+        const bool matched = r.Functions().il2cpp_class_is_assignable_from(c.graphAssignable, cls);
+        c.graphAssignableCache.emplace(cls, matched);
+        return matched;
+    };
     bool available = true;
     GraphInventory inventory;
     std::unordered_set<Object*> visited;
@@ -358,14 +372,14 @@ bool Graphs(Context& c, const Runtime& r, const Settings& s) {
                     return true;
                 }
             }
-            return r.Functions().il2cpp_class_is_assignable_from(c.graphAssignable, cls);
+            return is_graph_assignable(cls);
         });
         for (const auto& held : snapshot) {
             // A preceding output may synchronously stop/pause the whole graph.
             if (!m.Value<bool>(r, graph, "get_isRunning", "System.Boolean") ||
                 m.Value<bool>(r, graph, "get_isPaused", "System.Boolean")) break;
             auto* cls = r.Functions().il2cpp_object_get_class(held.get());
-            if (r.Functions().il2cpp_class_is_assignable_from(c.graphAssignable, cls)) {
+            if (is_graph_assignable(cls)) {
                 // Inspect only existing instances. get_subGraph/CheckInstance can
                 // instantiate a dormant asset and must not be used for discovery.
                 const char* getter = "Lens.Gameplay.Modules.BigWorld.NodeCanvas.Framework.IGraphAssignable.get_currentInstance";
@@ -404,12 +418,12 @@ bool Graphs(Context& c, const Runtime& r, const Settings& s) {
         r.Functions().il2cpp_gchandle_free(entry.graph);
         return true;
     });
-    if (!c.inventoryReported || inventory != c.inventory) {
+    if (!c.inventoryReported || inventory.matches != c.inventory.matches) {
         Log(c, "graph inventory graphs=" + std::to_string(inventory.graphs) +
             " nodes=" + std::to_string(inventory.nodes) + " matches=" + Json(inventory.matches).dump());
-        c.inventory = inventory;
         c.inventoryReported = true;
     }
+    c.inventory = inventory;
     return available;
 }
 void ClearJigsaw(Context& c, const Runtime& r) {
@@ -635,13 +649,14 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (!c.hotkeys.Update()) Failure(c, 7, "Puzzle feature hotkeys could not be applied");
         c.gameThread.store(GetCurrentThreadId(), std::memory_order_release);
         if (GetTickCount64() < c.next) return;
-        c.next = GetTickCount64() + 250;
+        c.next = GetTickCount64() + 350;
         const auto status = c.il2cpp->with_runtime_v2(c.il2cpp->user, TickV2, &c);
         if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_UNAVAILABLE)
             Failure(c, 7, "Game runtime callback was refused");
     } catch (...) {}
 }
 void DrawUnits(Context& c, const CabbirdUiServiceV1* ui) {
+    c.unitUiVisibleUntil.store(GetTickCount64() + 1500, std::memory_order_relaxed);
     if (!ui->button || !ui->input_uint32 || !ui->text) return;
     if (ui->separator) ui->separator(ui->user);
     ui->checkbox(ui->user, StringView(c.text.Text("units.auto", "Complete nearby playables")), &c.settings.unitAuto);

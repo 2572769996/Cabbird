@@ -200,6 +200,14 @@ struct InputFrameResult final {
     InputResetReason reset_reason{InputResetReason::None};
 };
 
+// Describes which asynchronous controls active InputService consumers actually
+// inspect, allowing platform adapters to skip polling unused virtual keys.
+struct InputPollingInterest final {
+    bool full_key_snapshot{};
+    std::array<bool, kInputKeyCount> watched_keys{};
+    std::array<bool, kInputMouseButtonCount> watched_mouse_buttons{};
+};
+
 struct HotkeyHandle final {
     std::uint64_t value{};
 
@@ -301,6 +309,9 @@ public:
     // has published its first frame.
     [[nodiscard]] std::optional<InputUiCaptureSnapshot> RecordUiCapture(
         InputUiCaptureState capture);
+    // Snapshot/transition/edge queries renew the 2000 ms full-key polling window
+    // on demand without blocking; after an idle period, the first call returns
+    // the latest published snapshot and subsequent frames are full-polled.
     [[nodiscard]] InputSnapshot Snapshot() const;
     [[nodiscard]] std::vector<InputTransition> Transitions() const;
     [[nodiscard]] std::optional<InputUiCaptureSnapshot> UiCapture() const;
@@ -314,6 +325,7 @@ public:
     [[nodiscard]] bool ReleaseHotkey(
         const std::shared_ptr<PluginScope>& scope, HotkeyHandle handle);
     [[nodiscard]] std::size_t HotkeyCount() const;
+    [[nodiscard]] InputPollingInterest PollingInterest() const;
 
 private:
     class Impl;

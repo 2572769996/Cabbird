@@ -1178,7 +1178,10 @@ public:
             return;
         }
         settings_hotkey_capture_drawn_ = false;
-        RefreshSnapshot(measure);
+        const bool shell_collapsed_now = !notice_pending && ManagementShellCollapsed();
+        const bool expanding_shell =
+            !notice_pending && management_shell_was_collapsed_ && !shell_collapsed_now;
+        RefreshSnapshot(measure, shell_collapsed_now, expanding_shell);
         ApplySettingsPreview();
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
@@ -2060,9 +2063,20 @@ private:
         return catalog_cache_;
     }
 
-    void RefreshSnapshot(const bool measure) {
+    void RefreshSnapshot(
+        const bool measure,
+        const bool shell_collapsed = false,
+        const bool force_refresh = false) {
+        if (shell_collapsed && !force_refresh && model_.PendingOperations().empty()) {
+            if (settings_save_pending_ || repo_editor_save_pending_) {
+                RefreshSettingsState();
+            }
+            return;
+        }
         const auto now = std::chrono::steady_clock::now();
-        if (now < next_snapshot_refresh_ && model_.PendingOperations().empty()) return;
+        if (!force_refresh && now < next_snapshot_refresh_ && model_.PendingOperations().empty()) {
+            return;
+        }
         next_snapshot_refresh_ = now + std::chrono::milliseconds(100);
         const auto refresh_started = measure ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};

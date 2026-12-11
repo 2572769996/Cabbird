@@ -6430,9 +6430,31 @@ void PluginManager::SetUiService(const CabbirdUiServiceV1* service) {
     RetryWaitingPlugins();
 }
 
+bool PluginManager::HasHiddenRenderWork() const noexcept {
+    for (const auto& plugin : plugins_) {
+        if (plugin == nullptr || plugin->faulted || !plugin->started ||
+            plugin->descriptor_v1.on_draw == nullptr || ui_service_ == nullptr) {
+            continue;
+        }
+        if (plugin->service_context.capabilities.HasCapability("ui-overlay-persistent") &&
+            plugin->service_context.capabilities.HasCapability("ui-overlay")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void PluginManager::PublishInputFrame(
     const cabbird::InputFrameState& frame, const cabbird::InputUiCaptureState capture) {
     static_cast<void>(input_service_.AdvanceFrame(frame, capture));
+}
+
+cabbird::InputPollingInterest PluginManager::InputPollingInterest() const noexcept {
+    try {
+        return input_service_.PollingInterest();
+    } catch (...) {
+        return {};
+    }
 }
 
 void PluginManager::PublishUiCapture(const cabbird::InputUiCaptureState capture) {
