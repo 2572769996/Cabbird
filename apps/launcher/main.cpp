@@ -155,8 +155,6 @@ struct LauncherUpdateStatus final {
     cabbird::launcher::ReleaseAsset asset;
     // The release notes the dialog shows before the user decides.
     std::string notes;
-    std::string quark_url;
-    std::string baidu_url;
     LauncherUpdateFailure failure{LauncherUpdateFailure::None};
     // The HTTP status of a failed lookup, and the diagnostic a failed install reported.
     int http_status{};
@@ -1256,8 +1254,6 @@ private:
             state_.update.remote_version = release->version;
             state_.update.page_url = release->page_url;
             state_.update.notes = release->notes;
-            state_.update.quark_url = release->quark_url;
-            state_.update.baidu_url = release->baidu_url;
             const auto* const asset = cabbird::launcher::FindRuntimeAsset(*release);
             state_.update.asset = asset != nullptr
                 ? *asset : cabbird::launcher::ReleaseAsset{};
@@ -1329,8 +1325,7 @@ private:
 
         // The package is fetched from the release's own address, once: the gh-proxy mirrors exist to
         // reach the API when github.com does not answer, not to carry the payload, and a package that
-        // arrived through a third party would be one more thing to trust. A user whose network cannot
-        // reach github.com at all has the netdisk buttons in this dialog for exactly that case.
+        // arrived through a third party would be one more thing to trust.
         cabbird::launcher::PackageVerification verification;
         std::string rejected;
         bool downloaded = LauncherDownloadUrl(asset.download_url, archive, &g_update_download);
@@ -3432,13 +3427,7 @@ void DrawUpdatePrompt(
     const float skip_width = ImGui::CalcTextSize(skip_label).x + Scale(30.0f);
     const float update_width = ImGui::CalcTextSize(Glyph(0xe8b7)).x +
         ImGui::CalcTextSize(update_label.c_str()).x + Scale(46.0f);
-    float pair_width = skip_width + update_width + Scale(16.0f);
-    if (!has_notes) {
-        // A release without notes has nothing to read here, so the page that does have something to
-        // read joins the pair instead of leaving an empty pane on screen.
-        pair_width += ImGui::CalcTextSize(
-            Text(translator, cabbird::MessageId::LauncherUpdateOpenPage)).x + Scale(46.0f);
-    }
+    const float pair_width = skip_width + update_width + Scale(16.0f);
     const float pair_left = ImGui::GetCursorPosX() +
         (std::max)(0.0f, (ImGui::GetContentRegionAvail().x - pair_width) * 0.5f);
     ImGui::SetCursorPosX(pair_left);
@@ -3448,13 +3437,6 @@ void DrawUpdatePrompt(
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndDisabled();
-    if (!has_notes) {
-        ImGui::SameLine(0.0f, Scale(8.0f));
-        if (LauncherChip(Text(translator, cabbird::MessageId::LauncherUpdateOpenPage),
-                ImVec2(0.0f, row_height))) {
-            LauncherOpenReleasePage(update);
-        }
-    }
     ImGui::SameLine(0.0f, Scale(16.0f));
     ImGui::BeginDisabled(busy);
     if (CommandButton("update-install", 0xe8b7, update_label.c_str(), true, true,
@@ -3462,29 +3444,14 @@ void DrawUpdatePrompt(
         actions.install_update();
     }
     ImGui::EndDisabled();
-    // The package is downloaded from github.com, which a network behind the wrong wall may not reach
-    // at all. These are the same release published where it can be fetched, offered next to the
-    // launcher's own download instead of in place of it. No extra spacing above them: the line after
-    // the answers already carries the row spacing, and a Spacing here doubled it.
     {
-        const float quark_width = ImGui::CalcTextSize(
-            Text(translator, cabbird::MessageId::LauncherUpdateQuark)).x + Scale(30.0f);
-        const float baidu_width = ImGui::CalcTextSize(
-            Text(translator, cabbird::MessageId::LauncherUpdateBaidu)).x + Scale(30.0f);
-        const float links_width = quark_width + baidu_width + Scale(8.0f);
+        const char* const page_label = Text(translator, cabbird::MessageId::LauncherUpdateOpenPage);
+        const float links_width = ImGui::CalcTextSize(page_label).x + Scale(30.0f);
         const float links_left = ImGui::GetCursorPosX() +
             (std::max)(0.0f, (ImGui::GetContentRegionAvail().x - links_width) * 0.5f);
         ImGui::SetCursorPosX(links_left);
-        if (LauncherChip(Text(translator, cabbird::MessageId::LauncherUpdateQuark),
-                ImVec2(quark_width, row_height), !update.quark_url.empty())) {
-            const std::wstring url = Utf8Wide(update.quark_url);
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        }
-        ImGui::SameLine(0.0f, Scale(8.0f));
-        if (LauncherChip(Text(translator, cabbird::MessageId::LauncherUpdateBaidu),
-                ImVec2(baidu_width, row_height), !update.baidu_url.empty())) {
-            const std::wstring url = Utf8Wide(update.baidu_url);
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (LauncherChip(page_label, ImVec2(links_width, row_height))) {
+            LauncherOpenReleasePage(update);
         }
     }
     // The padding no longer gives the bottom the room the top does not need, so the last row keeps a

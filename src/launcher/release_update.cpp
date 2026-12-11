@@ -50,28 +50,6 @@ bool IsSha256(std::string_view value) noexcept {
     });
 }
 
-std::string FindReleaseShareUrl(std::string_view notes, std::string_view prefix,
-    std::string_view fallback) {
-    constexpr std::string_view share_id_characters{
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"};
-    constexpr std::string_view query_characters{
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~%?=&+#/"};
-    for (std::size_t start = notes.find(prefix); start != std::string_view::npos;
-         start = notes.find(prefix, start + prefix.size())) {
-        const std::size_t id_start = start + prefix.size();
-        std::size_t end = notes.find_first_not_of(share_id_characters, id_start);
-        if (end == std::string_view::npos) end = notes.size();
-        if (end == id_start) continue;
-        // Markdown delimiters and the punctuation surrounding pasted share text are not URL data.
-        if (end < notes.size() && notes[end] == '?') {
-            end = notes.find_first_not_of(query_characters, end + 1);
-            if (end == std::string_view::npos) end = notes.size();
-        }
-        return std::string(notes.substr(start, end - start));
-    }
-    return std::string(fallback);
-}
-
 // SemVer tags contain only URL-safe characters except '+', which GitHub may percent-encode.
 std::string EncodeVersionPath(std::string_view value) {
     std::string encoded;
@@ -147,11 +125,6 @@ std::optional<ReleaseInfo> ParseLatestRelease(std::string_view body) {
             : std::string(kReleasePageUrl);
         const auto notes = document.find("body");
         if (notes != document.end() && notes->is_string()) release.notes = notes->get<std::string>();
-        // Only HTTPS share addresses on the providers' own hosts become ShellExecute targets.
-        release.quark_url = FindReleaseShareUrl(
-            release.notes, "https://pan.quark.cn/s/", kReleaseQuarkUrl);
-        release.baidu_url = FindReleaseShareUrl(
-            release.notes, "https://pan.baidu.com/s/", kReleaseBaiduUrl);
         const auto assets = document.find("assets");
         if (assets != document.end() && assets->is_array()) {
             for (const auto& entry : *assets) {

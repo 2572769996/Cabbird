@@ -561,8 +561,6 @@
     "launcher.update.http_failed": "检查更新失败（HTTP {0}）",
     "launcher.update.not_release": "GitHub 返回的内容不是发布信息（HTTP {0}）",
     "launcher.update.check_failed": "检查更新失败：{0}",
-    "launcher.update.quark": "夸克网盘",
-    "launcher.update.baidu": "百度网盘",
     "launcher.section.about": "关于",
     "launcher.about.github": "GitHub",
     "launcher.about.discord": "Discord"

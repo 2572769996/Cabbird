@@ -3,6 +3,11 @@ name: windows
 
 on:
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Optional package version for a test build without publishing a Release'
+        required: false
+        type: string
   push:
     branches:
       - '**'
@@ -52,6 +57,7 @@ jobs:
         env:
           # Exact source-cache hits can skip both downloading and extracting.
           CABBIRD_DEPENDENCIES_CACHED: ${{ steps.dependency-sources.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
+          CABBIRD_MANUAL_RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           $arguments = @(
             '-S', '.',
@@ -69,6 +75,8 @@ jobs:
           )
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $arguments += "-DCABBIRD_RELEASE_VERSION=$env:GITHUB_REF_NAME"
+          } elseif ($env:CABBIRD_MANUAL_RELEASE_VERSION) {
+            $arguments += "-DCABBIRD_RELEASE_VERSION=$env:CABBIRD_MANUAL_RELEASE_VERSION"
           }
           cmake @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

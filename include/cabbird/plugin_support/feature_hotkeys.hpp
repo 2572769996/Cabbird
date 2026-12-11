@@ -116,20 +116,33 @@ public:
               for (const auto& row : rows_) handles.push_back(row.registered && !row.registration_failed && row.registered_binding == row.binding
                   ? row.hotkey : CabbirdGenerationHandleV1{});
               pending = std::exchange(pending_, {}); recording = recording_ != kNone; suppressed = suppress_sequence_; }
-            CabbirdInputSnapshotV1 sample{sizeof(sample)};
-            if (!Succeeded(input_->snapshot(input_->user, &sample))) { sampled_ = false; CancelCapture(); return ReleaseHolds(); }
-            bool fresh = sampled_ && sample.sequence != last_sequence_;
-            std::array<bool, 256> pressed{}, needed{};
-            if (fresh && !recording) {
-                for (std::size_t i{}; i < bindings.size(); ++i) if (handles[i].id && bindings[i].virtual_key) {
-                    needed[bindings[i].virtual_key] = true;
-                    for (const auto key : {0x10u, 0x11u, 0x12u, 0x5bu, 0x5cu}) needed[key] = true;
+            bool need_snapshot = recording || suppressed.has_value();
+            for (std::size_t i{}; !need_snapshot && i < rows_.size(); ++i) {
+                const auto& binding = bindings[i];
+                if (rows_[i].held || (binding.virtual_key != 0 &&
+                                      (binding.mode == Mode::Hold || binding.modifiers != 0))) {
+                    need_snapshot = true;
                 }
-                for (std::uint32_t key = 1; key <= 254; ++key) if (needed[key]) pressed[key] = Pressed(key);
-                CabbirdInputSnapshotV1 confirmed{sizeof(confirmed)};
-                if (!Succeeded(input_->snapshot(input_->user, &confirmed))) { sampled_ = false; CancelCapture(); return ReleaseHolds(); }
-                if (confirmed.sequence != sample.sequence) { fresh = false; pressed.fill(false); }
-                sample = confirmed;
+            }
+
+            CabbirdInputSnapshotV1 sample{sizeof(sample)};
+            bool fresh{};
+            std::array<bool, 256> pressed{};
+            if (need_snapshot) {
+                if (!Succeeded(input_->snapshot(input_->user, &sample))) { sampled_ = false; CancelCapture(); return ReleaseHolds(); }
+                fresh = sampled_ && sample.sequence != last_sequence_;
+                std::array<bool, 256> needed{};
+                if (fresh && !recording) {
+                    for (std::size_t i{}; i < bindings.size(); ++i) if (handles[i].id && bindings[i].virtual_key) {
+                        needed[bindings[i].virtual_key] = true;
+                        for (const auto key : {0x10u, 0x11u, 0x12u, 0x5bu, 0x5cu}) needed[key] = true;
+                    }
+                    for (std::uint32_t key = 1; key <= 254; ++key) if (needed[key]) pressed[key] = Pressed(key);
+                    CabbirdInputSnapshotV1 confirmed{sizeof(confirmed)};
+                    if (!Succeeded(input_->snapshot(input_->user, &confirmed))) { sampled_ = false; CancelCapture(); return ReleaseHolds(); }
+                    if (confirmed.sequence != sample.sequence) { fresh = false; pressed.fill(false); }
+                    sample = confirmed;
+                }
             }
             // V1 has no OS-focus or hidden flag. A recording whose observed
             // modal keyboard capture disappeared is cancelled; callers also
@@ -139,20 +152,21 @@ public:
                 if (sample.capture_flags & (CABBIRD_INPUT_CAPTURE_V1_KEYBOARD | CABBIRD_INPUT_CAPTURE_V1_TEXT)) recording_capture_seen_ = true;
                 else if (recording_capture_seen_) CancelCaptureLocked();
             }
-            const bool blocked = recording || (suppressed && *suppressed == sample.sequence);
+            const bool blocked = recording || (suppressed && need_snapshot && *suppressed == sample.sequence);
             bool success = true;
             for (std::size_t i{}; i < rows_.size(); ++i) {
                 auto& row = rows_[i];
                 const auto binding = bindings[i];
                 const auto capture_mask = binding.virtual_key >= 4 && binding.virtual_key <= 6
                     ? CABBIRD_INPUT_CAPTURE_V1_MOUSE : (CABBIRD_INPUT_CAPTURE_V1_KEYBOARD | CABBIRD_INPUT_CAPTURE_V1_TEXT);
-                const bool captured = blocked || (sample.capture_flags & capture_mask);
+                const bool captured = blocked || (need_snapshot && (sample.capture_flags & capture_mask));
                 const bool rebound = !row.initialized || row.applied_binding != binding;
-                const bool down = binding.virtual_key && Down(sample, binding.virtual_key) && sample.modifiers == binding.modifiers;
+                const bool down = need_snapshot && binding.virtual_key &&
+                    Down(sample, binding.virtual_key) && sample.modifiers == binding.modifiers;
                 // Ordinary presses have exactly one source: the registered
                 // callback. Poll only a modifier pressed after the main key;
                 // that chord transition has no registered main-key callback.
-                const bool edge = fresh && !rebound && !captured && handles[i].id && !row.down && down &&
+                const bool edge = need_snapshot && fresh && !rebound && !captured && handles[i].id && !row.down && down &&
                     !pressed[binding.virtual_key] && ModifierPressed(pressed, binding.modifiers);
                 row.applied_binding = binding; row.initialized = true; row.down = down;
                 try {
@@ -176,7 +190,11 @@ public:
                     if (row.held) row.entry.set(true, true);
                 } catch (...) { success = false; Log("Feature hotkey callback failed"); }
             }
-            sampled_ = true; last_sequence_ = sample.sequence;
+            if (need_snapshot) {
+                sampled_ = true; last_sequence_ = sample.sequence;
+            } else {
+                sampled_ = false;
+            }
             return success;
         } catch (...) { Log("Feature hotkey update failed"); return false; }
     }

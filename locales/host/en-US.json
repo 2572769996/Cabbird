@@ -561,8 +561,6 @@
     "launcher.update.http_failed": "Update check failed (HTTP {0})",
     "launcher.update.not_release": "The GitHub answer was not a release (HTTP {0})",
     "launcher.update.check_failed": "Update check failed: {0}",
-    "launcher.update.quark": "Quark drive",
-    "launcher.update.baidu": "Baidu Netdisk",
     "launcher.section.about": "About",
     "launcher.about.github": "GitHub",
     "launcher.about.discord": "Discord"

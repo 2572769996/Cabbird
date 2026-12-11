@@ -173,10 +173,15 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw,const CabbirdIl2CppApiV2* api) noexc
         if (!Bind(c,*api)) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto now=std::chrono::steady_clock::now();
         if (now>=c.next_scan) {
-            c.next_scan=now+std::chrono::milliseconds(500);
-            if (!Discover(c,*api)) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+            if (!Discover(c,*api)) {
+                c.next_scan=now+std::chrono::milliseconds(500);
+                return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+            }
+            c.next_scan=now+std::chrono::milliseconds(c.owned.empty()?500:3000);
         }
-        return ApplyOwned(c,*api)?Ok():Status(CABBIRD_STATUS_V1_FAILED);
+        if (ApplyOwned(c,*api)) return Ok();
+        c.next_scan={};
+        return Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) {return Status(CABBIRD_STATUS_V1_FAILED);}
 }
 
