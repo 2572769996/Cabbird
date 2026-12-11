@@ -6,6 +6,7 @@
 // Two modes: a manual target per crop (units of product), or every crop the black/white list allows.
 // The mill queue is filled one order at a time and finished output is collected (mill_native.hpp).
 // The item tab lists the home items in the bag with their ids.
+// A run still going when the game closes is saved with what it has left and picked up in the next session.
 // Bind in Load, Draw in Render, Update and Cleanup in Game, Stop in Lifecycle.
 #include "mill_native.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +25,7 @@
 #include <exception>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -55,6 +58,16 @@ struct Settings {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, mode, listMode, listed, queue, reserve, autoCollect,
                                                 keepWatching, interval, confirmWait)
 
+// Kept apart from the settings so a saved run never changes what the player set.
+struct Resume {
+    int enabled{1};
+    int running{0};
+    int mode{0};                        // the run's mode: the settings may change before it is picked up
+    std::vector<QueueEntry> remaining;  // manual targets: what the run still had to order
+    bool operator==(const Resume&) const = default;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Resume, enabled, running, mode, remaining)
+
 class Panel final {
     static constexpr std::size_t kFilterCapacity = 64;
     static constexpr std::size_t kLogLines = 60;
@@ -68,9 +81,10 @@ class Panel final {
     struct Command {
         Kind kind{};
         Settings settings;  // Start: the settings of this run
+        bool resumed{};     // Start: picked up from the last session
     };
     struct Shared {
-        bool running{};
+        bool running{}, resuming{};
         std::vector<Recipe> recipes;
         std::vector<Item> items;
         std::vector<Mill> mills;
@@ -96,6 +110,23 @@ public:
         } catch (...) {
             Log("invalid saved mill settings; using defaults");
         }
+        const auto resume = resume_.Bind(host, "home-automation-mill-resume", ResumeSchema());
+        if (!Succeeded(resume)) return resume;
+        try {
+            if (const auto json = resume_.Read()) {
+                auto loaded = json->get<Resume>();
+                resumeSaved_ = loaded;
+                resumeEnabled_.store(loaded.enabled != 0);
+                auto run = settings_;
+                run.mode = loaded.mode;
+                if (run.mode == 0) run.queue = loaded.remaining;
+                // With nothing left to order, a run that collects still has products to pick up.
+                if (loaded.enabled && loaded.running && (run.mode == 1 || !run.queue.empty() || run.autoCollect) && Valid(run))
+                    resumeRun_ = run;
+            }
+        } catch (...) {
+            Log("invalid saved mill run; not picking it up");
+        }
         const auto profile = sdk::LoadProfile(sdk::Host(host), "compatibility.profile.json",
             {"ap", "GameAssembly.dll", "il2cpp", "cabbird.home.v2"});
         if (profile) {
@@ -116,7 +147,9 @@ public:
             work_.insert(work_.end(), inbox_.begin(), inbox_.end());
             inbox_.clear();
         }
-        if (work_.empty() && !(running_ && Clock::now() >= nextTick_)) return;
+        const auto now = Clock::now();
+        // A layout error keeps the last session's run for a build that can read the home.
+        if (work_.empty() && !(running_ && now >= nextTick_) && !(resumeRun_ && layoutError_.empty() && now >= resumeNext_)) return;
         static_cast<void>(il2cpp->with_runtime_v2(il2cpp->user, Work, this));
         std::scoped_lock guard(lock_);
         status_ = local_;
@@ -153,7 +186,10 @@ public:
     }
 
     // Lifecycle domain.
-    bool Stop() { return config_.Stop(); }
+    bool Stop() {
+        const bool settings = config_.Stop();
+        return resume_.Stop() && settings;
+    }
 
 private:
     static Json IntegerSchema(std::int64_t low, std::int64_t high) {
@@ -167,6 +203,11 @@ private:
                              {"reserve", IntegerSchema(0, kMaximumReserve)}, {"autoCollect", ToggleSchema()},
                              {"keepWatching", ToggleSchema()}, {"interval", NumberSchema(kInterval.low, kInterval.high)},
                              {"confirmWait", NumberSchema(kConfirmWait.low, kConfirmWait.high)}});
+    }
+    static Json ResumeSchema() {
+        const Json entry = ObjectSchema({{"crop", IntegerSchema(1, kMaximumItem)}, {"units", IntegerSchema(1, kMaximumUnits)}});
+        return ObjectSchema({{"enabled", ToggleSchema()}, {"running", ToggleSchema()}, {"mode", IntegerSchema(0, 1)},
+                             {"remaining", {{"type", "array"}, {"maxItems", kMaximumEntries}, {"items", entry}}}});
     }
     static bool Valid(const Settings& s) {
         const auto item = [](int id) { return id >= 1 && id <= kMaximumItem; };
@@ -253,8 +294,10 @@ private:
         running_ = false;
         if (!message.empty()) Note(std::move(message));
     }
-    void Begin(Runtime& r, const Settings& settings) {
+    void Begin(Runtime& r, const Settings& settings, bool resumed) {
         run_ = settings;
+        seenMill_ = resumed;
+        waitingMill_ = false;
         native_.Reset();
         ReadRecipes(r);
         local_.remaining.clear();
@@ -264,8 +307,23 @@ private:
         local_.ordered = local_.collects = 0;
         running_ = true;
         nextTick_ = {};
-        Note(run_.mode == 0 ? T("mill.log.start_queue", "Started: manual targets")
-                            : T("mill.log.start_list", "Started: black/white list"));
+        Note(resumed ? T("mill.log.resumed", "Picked up the run of the last session")
+                     : run_.mode == 0 ? T("mill.log.start_queue", "Started: manual targets")
+                                      : T("mill.log.start_list", "Started: black/white list"));
+    }
+    // What a run still going when the game closes needs; written from Game whenever it changes.
+    void SaveResume() {
+        if (resumeRun_) return;  // the last session's run is not picked up yet: keep it
+        const bool enabled = resumeEnabled_.load();
+        Resume state{enabled ? 1 : 0, enabled && running_ ? 1 : 0, enabled && running_ ? run_.mode : 0, {}};
+        if (state.running && run_.mode == 0)
+            for (const auto& [crop, units] : local_.remaining) {
+                if (units <= 0 || state.remaining.size() >= kMaximumEntries) continue;
+                state.remaining.push_back({crop, static_cast<int>(std::min<std::int64_t>(units, kMaximumUnits))});
+            }
+        if (state == resumeSaved_) return;
+        if (resume_.Queue(Json(state))) resumeSaved_ = std::move(state);
+        else Log("mill run could not be queued for saving");
     }
     void Tick(Runtime& r) {
         const auto result = native_.Tick(r, layout_, Jobs(), run_.reserve, run_.autoCollect != 0, run_.confirmWait);
@@ -284,9 +342,18 @@ private:
         ReadRecipes(r);
         ReadMills(r);
         if (result.outcome == Outcome::NoMill) {
+            // A mill this run already worked with is gone only while the home loads again (a new login).
+            if (seenMill_ && resumeEnabled_.load()) {
+                if (!waitingMill_) Note(T("mill.log.wait_home", "Waiting for the home to load"));
+                waitingMill_ = true;
+                nextTick_ = std::max(nextTick_, Clock::now() + 10s);
+                return;
+            }
             Halt(T("mill.log.no_mill", "Stopped: no stone mill in the home"));
             return;
         }
+        seenMill_ = true;
+        waitingMill_ = false;
         // Nothing to order until the mill finishes: sleep until then (output is collected in one go).
         // A watching list run keeps its interval instead, so newly harvested crops are ordered soon.
         const bool watching = result.outcome == Outcome::Idle && run_.mode == 1 && run_.keepWatching;
@@ -310,10 +377,12 @@ private:
     void Execute(Runtime& r, const Command& command) {
         switch (command.kind) {
         case Kind::Start:
-            Begin(r, command.settings);
+            resumeRun_.reset();
+            Begin(r, command.settings, false);
             ReadMills(r);
             return;
         case Kind::Stop:
+            resumeRun_.reset();
             if (running_) Halt(T("mill.log.stopped", "Stopped"));
             return;
         case Kind::Refresh:
@@ -331,6 +400,8 @@ private:
             if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
             Runtime runtime(*api, &p.metadata_);
             const auto now = Clock::now();
+            // Ahead of the commands: a refresh that fails while the game logs in must not keep a run the player let go.
+            if (p.resumeRun_ && !p.resumeEnabled_.load()) p.resumeRun_.reset();
             try {
                 native::Require(p.layoutError_.empty(), p.layoutError_);
                 // One by one: a failed refresh must not drop a stop queued behind it.
@@ -338,6 +409,13 @@ private:
                 for (const auto& command : p.work_)
                     try { p.Execute(runtime, command); } catch (...) { if (!failed) failed = std::current_exception(); }
                 if (failed) std::rethrow_exception(failed);
+                if (p.resumeRun_ && !p.running_ && now >= p.resumeNext_) {
+                    // Throws until the game can be read after the login; tried again a little later.
+                    p.resumeNext_ = now + 5s;
+                    p.Begin(runtime, *p.resumeRun_, true);
+                    p.resumeRun_.reset();
+                    p.ReadMills(runtime);
+                }
                 if (p.running_ && now >= p.nextTick_) {
                     p.nextTick_ = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(p.run_.interval));
                     p.Tick(runtime);
@@ -350,6 +428,8 @@ private:
             }
             p.work_.clear();
             p.local_.running = p.running_;
+            p.local_.resuming = p.resumeRun_.has_value();
+            p.SaveResume();
             ++p.local_.version;
             return sdk::Ok();
         } catch (...) {
@@ -361,7 +441,7 @@ private:
     // ------------------------------------------------------------------------------------------
     // Render domain
 
-    void Send(Kind kind) { outbox_.push_back({kind, settings_}); }
+    void Send(Kind kind) { outbox_.push_back({kind, settings_, false}); }
     void Exchange() {
         std::unique_lock guard(lock_, std::try_to_lock);
         if (!guard) return;
@@ -445,6 +525,16 @@ private:
             SameLine();
             Text(F("mill.status.running", "Running, {0} ordered, collected {1} times",
                    {std::to_string(shown_.ordered), std::to_string(shown_.collects)}));
+        }
+        if (shown_.resuming && !running) {
+            SameLine();
+            Text(T("mill.status.resuming", "Picking up the run of the last session"));
+        }
+        int resume = resumeEnabled_.load() ? 1 : 0;
+        if (ui_->checkbox(ui_->user, StringView(T("mill.option.resume", "Continue a running task after the next login")), &resume)) {
+            resumeEnabled_.store(resume != 0);
+            Send(Kind::Refresh);  // the game side saves the new choice
+            Exchange();
         }
         if (shown_.noMill) Text(T("mill.status.no_mill", "No stone mill in the home"));
         for (const auto& mill : shown_.mills)
@@ -609,6 +699,12 @@ private:
     const CabbirdCoreServiceV1* core_{};
     const CabbirdUiServiceV1* ui_{};
     ConfigStore config_;
+    ConfigStore resume_;
+    std::atomic_bool resumeEnabled_{true};  // Render writes, Game reads
+    Resume resumeSaved_;                    // Game: last state written
+    std::optional<Settings> resumeRun_;     // Game: the last session's run, until it starts
+    Clock::time_point resumeNext_{};
+    bool seenMill_{}, waitingMill_{};
     Layout layout_;  // from the package Profile, immutable after Bind
     std::string layoutError_;
 

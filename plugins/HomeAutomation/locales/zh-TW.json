@@ -163,6 +163,15 @@
     "workshop.log.goods_no_site": "商品停止：家園裡沒有工作台或工作室",
     "workshop.log.goods_short": "商品停止：剩下的目標材料不足",
     "workshop.log.rising": "今日漲價：{0}",
-    "workshop.action.scan": "掃描"
+    "workshop.action.scan": "掃描",
+    "mill.option.resume": "重新上線後繼續正在執行的任務",
+    "mill.status.resuming": "正在接續上次的任務",
+    "mill.log.resumed": "已接續上次的任務",
+    "mill.log.wait_home": "等待家園載入",
+    "workshop.option.resume": "重新上線後繼續正在執行的任務",
+    "workshop.log.wait_home": "等待家園載入",
+    "workshop.log.hatch_resumed": "已接續上次的孵蛋",
+    "workshop.log.cook_resumed": "已接續上次的烹飪",
+    "workshop.log.goods_resumed": "已接續上次的商品製作"
   }
 }
