@@ -146,6 +146,7 @@ constexpr auto kSchema = R"({"type":"object","required":["keywords"],"additional
 
 // EMonsterSpecialType has six values. The filter offers one category each.
 constexpr std::int32_t kRarityCount = 6;
+constexpr std::uint32_t kSweepPollFrames = 10;
 
 CabbirdStatusV1 Status(std::uint32_t code) { return {code, 0, {nullptr, 0}}; }
 
@@ -2204,7 +2205,7 @@ struct Context {
     std::vector<std::int32_t> wholeMapIds_;
     std::set<std::int32_t> wholeMapIdsSet_;
     std::uint32_t wholeMapIdCount_{};
-    std::size_t wholeMapKindIndex_{}, wholeMapIndex_{};
+    std::size_t wholeMapKindIndex_{}, wholeMapIndex_{}, lastWholeMapLogIndex_{};
     bool wholeMapGathering_{true}, wholeMapDone_{};
     // How often the map was not ready in a row.  The scan waits for it, for
     // the player may be travelling to another part of it.
@@ -2397,6 +2398,7 @@ struct Context {
     // The walk of a step of the sweep does not walk the map again.
     bool sweepStep_{};
     std::atomic_size_t sweepIndex_{};
+    std::uint32_t sweepWaited_{}, sweepLastPollFrame_{};
     std::uint32_t sweepWait_{};
     // Whether the game has been told to write its messages into its log.
     // Whether the game is loading a new area. The game says it itself: the
@@ -2414,9 +2416,7 @@ struct Context {
     // when the player stands near the group, so this is what says whether a
     // walk has reached what it was after.
     std::map<std::int32_t, bool> wholeMapRolled_;
-    // How long the current place has been waited for, and how many groups of
-    // it are still waiting.
-    std::uint32_t sweepWaited_{};
+    // How many groups of the current place are still waiting.
     std::uint32_t sweepPending_{};
     // How many groups have answered, and how many places had groups that did
     // not answer in time.
@@ -3545,7 +3545,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
     while (budget && c.wholeMapIndex_ < c.wholeMapIds_.size()) {
         --budget;
         const auto objectId = c.wholeMapIds_[c.wholeMapIndex_++];
-        if (c.core && c.core->log && (c.wholeMapIndex_ % 25 == 0)) {
+        if (c.core && c.core->log && (c.wholeMapIndex_ % 500 == 0)) {
             const std::string detail = "RarityScan: walking object " +
                 std::to_string(c.wholeMapIndex_) + " of " + std::to_string(c.wholeMapIds_.size());
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
@@ -4977,16 +4977,9 @@ bool WalkTable(const Runtime& runtime, Context& , const char* tableName, const c
 // The places to walk to
 // ---------------------------------------------------------------------------
 
-// The places to walk to, and the groups of the map each of them wakes up.
-//
-// The server decides the rarity of a group only when the player stands near
-// it, so the whole map is known by walking over it. The groups are gathered
-// into places by their distance: one place stands close enough to every group
-// of it, so one walk wakes up several groups at once.
-//
-// The places are found greedily: the first group that is not covered yet is
-// the centre of a new place, and every group within the reach of that place
-// belongs to it.
+// The fixed group positions to walk to, and the group each point wakes up.
+// The server reveals a group's current state when the player is nearby, so
+// the walk visits every recorded group position once.
 void BuildSweepPlaces(Context& c) {
     c.sweepPoints_.clear();
     if (c.groupMembers_.empty()) return;
@@ -7182,7 +7175,9 @@ void ScanStepBody(void* raw) {
             // The whole-map list: every pet object of the scene, with the rarity
             // the server rolled for it.
             // The walk is long, so it reports itself now and then.
-            if (c.core && c.core->log && c.wholeMapIndex_ > 0 && (c.wholeMapIndex_ % 1000 == 0)) {
+            if (c.core && c.core->log && c.wholeMapIndex_ > 0 &&
+                c.wholeMapIndex_ % 1000 == 0 && c.wholeMapIndex_ != c.lastWholeMapLogIndex_) {
+                c.lastWholeMapLogIndex_ = c.wholeMapIndex_;
                 const std::string detail = "RarityScan: scanning, whole map step " +
                     std::to_string(c.wholeMapIndex_) + " of " + std::to_string(c.wholeMapIds_.size());
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
@@ -8580,8 +8575,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         PollScanKeyCapture(c);
 
         const auto model = c.model.load();
-        const bool busy = model && (model->phase == Phase::Binding || model->phase == Phase::Catalogue ||
-            model->phase == Phase::Scanning);
+        const bool busy = (model && (model->phase == Phase::Binding || model->phase == Phase::Catalogue ||
+            model->phase == Phase::Scanning)) || c.sweepRunning_.load() ||
+            c.sweepStartRequested_.load() || c.sweepStopRequested_.load();
 
         c.ui->text(c.ui->user, StringView(c.words.Text("settings.keywords_label", "Rarity keywords")));
         c.ui->input_text(c.ui->user, StringView(c.words.Text("settings.keywords", "Keywords")),
@@ -8614,8 +8610,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         // switched off until it is over. The numbers of the scan are written
         // to the log when the scan is done; the window only says what the
         // player has to act on.
-        if (model) {
-            if (model->phase == Phase::Unavailable) {
+        if (model || c.sweepRunning_.load() || c.sweepStartRequested_.load() ||
+            c.sweepStopRequested_.load()) {
+            if (model && model->phase == Phase::Unavailable) {
                 // The scan cannot run. The reason is said here, for the
                 // player is the one who has to deal with it (a profile that
                 // does not fit the game, a game build that is not supported).
@@ -8623,7 +8620,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.ui->text(c.ui->user, StringView(c.words.Format("state.unavailable",
                     "The scan cannot run: {0}", reason)));
             }
-            if (model->phase == Phase::Ready) {
+            if (model && model->phase == Phase::Ready) {
                 // The state of the catch that is being made, or of the one
                 // that was made last. It is a snapshot of the Game domain:
                 // the window does not take a lock to read it.
@@ -8645,17 +8642,19 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 } else if (model->catchStage != "idle" && model->catchStage != "travelling") {
                     c.ui->text(c.ui->user, StringView(c.words.Text("status.catching", "The catch is being made")));
                 }
-                // The rare pets of the map, and how many of them are taken. The
-                // line is always there, for a number that appears and
-                // disappears says more than one that is always the same.
-                const std::string total = std::to_string(model->rareTotal),
-                    taken = std::to_string(model->rareTaken),
-                    left = std::to_string(model->rareTotal - model->rareTaken);
-                const std::string_view rareArgs[]{total, left, taken};
-                c.ui->text(c.ui->user, StringView(c.words.Format("state.rare",
-                    "rare pets: {0} in total, {1} still there, {2} taken", rareArgs)));
             }
         }
+        // Keep the summary row present during internal sweep scans, when the
+        // published model temporarily has no Ready phase.
+        const auto summary = model ? model : c.model.load();
+        const std::uint32_t totalCount = summary ? summary->rareTotal : 0;
+        const std::uint32_t takenCount = summary ? summary->rareTaken : 0;
+        const std::string total = std::to_string(totalCount),
+            taken = std::to_string(takenCount),
+            left = std::to_string(totalCount - std::min(totalCount, takenCount));
+        const std::string_view rareArgs[]{total, left, taken};
+        c.ui->text(c.ui->user, StringView(c.words.Format("state.rare",
+            "rare pets: {0} in total, {1} still there, {2} taken", rareArgs)));
 
         if (model && !model->categories.empty()) {
             // The rarity categories, the way the collectible plugin shows its
@@ -9751,15 +9750,11 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     }
                     if (moved) {
                         ++c.sweepPoints_[c.sweepIndex_.load(std::memory_order_acquire)].visits;
-                        // The wait is a poll: the server decides the rarity
-                        // of a group only when the player stands near it, so
-                        // the walk is not over until the groups of this place
-                        // have answered.
-                        // The wait is counted in frames, for the server
-                        // needs a moment to answer, and the wait is checked
-                        // every half second.
+                        // Wait thirty game frames after teleporting, then poll
+                        // at most once every ten frames while the area settles.
                         c.sweepWait_ = 30;
                         c.sweepWaited_ = 0;
+                        c.sweepLastPollFrame_ = 0;
                         c.sweepPending_ = 0;
                         c.sweepAliveStable_ = 0;
                         c.sweepSilentWait_ = 0;
@@ -9795,11 +9790,21 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     break;
                 }
                 case Sweep::Wait: {
-                    // The wait is counted in frames, so it lasts the time the
-                    // server needs whatever the scan takes.
+                    // Keep the timeout in real game frames, while running the
+                    // state checks and internal scans at a lower cadence.
                     ++c.sweepWaited_;
-                    if (c.sweepWait_ > 0) { --c.sweepWait_; break; }
+                    const bool loading = c.loading_ || c.aliveTotal_ == 0;
+                    const auto waitLimit = loading ? 900u : 360u;
+                    const bool outOfTime = c.sweepWaited_ >= waitLimit;
+                    if (c.sweepWait_ > 0 && outOfTime && c.phase_ == Phase::Ready) {
+                        c.sweepWait_ = 0;
+                    } else if (c.sweepWait_ > 0 && --c.sweepWait_ > 0) {
+                        break;
+                    }
+                    c.sweepWait_ = kSweepPollFrames;
                     if (c.phase_ != Phase::Ready) break;
+                    const std::uint32_t pollDelta = c.sweepLastPollFrame_ == 0
+                        ? 0 : c.sweepWaited_ - c.sweepLastPollFrame_;
                     // The scan of this place tells which of its groups have
                     // answered. A group that has answered has been rolled by
                     // the server, and its rarity is known.
@@ -9828,8 +9833,11 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     // they are all there.
                     // The pets are what the walk is for, so the wait is for
                     // them and not for the creatures of every kind.
-                    if (c.aliveCatchable_ == c.sweepAliveLast_) {
-                        ++c.sweepAliveStable_;
+                    if (c.sweepLastPollFrame_ == 0) {
+                        c.sweepAliveLast_ = c.aliveCatchable_;
+                        c.sweepLastPollFrame_ = c.sweepWaited_;
+                    } else if (c.aliveCatchable_ == c.sweepAliveLast_) {
+                        c.sweepAliveStable_ += pollDelta;
                     } else {
                         c.sweepAliveLast_ = c.aliveCatchable_;
                         c.sweepAliveStable_ = 0;
@@ -9839,7 +9847,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     // when the area is far away, and the groups of the new
                     // area are not there while it runs: the walk would step
                     // over them.
-                    const bool loading = c.loading_ || c.aliveTotal_ == 0;
                     const bool loaded = c.sweepAliveStable_ >= 15 && !loading;
                     // The groups of this place that have not said what they
                     // hold yet. A group without members is a group whose
@@ -9855,13 +9862,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     // It is short: the creatures of a group spawn a moment
                     // after the group itself, and a group that never says
                     // what it holds must not hold the whole walk up.
+                    if (silent > 0) c.sweepSilentWait_ += pollDelta;
                     const bool extraWait = silent > 0 && c.sweepSilentWait_ < 180;
-                    if (extraWait) ++c.sweepSilentWait_;
+                    c.sweepLastPollFrame_ = c.sweepWaited_;
                     // Six seconds is the longest the walk waits for one
                     // place. A place that is still loading is waited for
                     // longer, for the groups of it are not there yet.
-                    const bool outOfTime = c.sweepWaited_ >= (loading ? 900u : 360u);
-                    if ((loaded && !extraWait) || outOfTime) {
+                    if (((loaded && !extraWait) || outOfTime) && c.phase_ == Phase::Ready) {
                         if (c.sweepPending_ > 0) ++c.sweepUnanswered_;
                         if (silent) {
                             c.sweepSilent_ += silent;
@@ -9882,7 +9889,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                         c.sweep_ = Sweep::Scan;
                         break;
                     }
-                    c.sweepWait_ = 1;
+                    c.sweepWait_ = kSweepPollFrames;
                     c.internalScan_ = true;
                     c.sweepStep_ = true;
                     c.command.store(Command::Scan);
@@ -9939,16 +9946,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                         c.sweepPoints_.clear();
                         break;
                     }
-                    // The places of the walk are the clusters of the groups,
-                    // and they are not rebuilt: the clusters are what covers
-                    // the map, and the centres of the areas are far too few
-                    // and far too wide to cover it.
-                    //
-                    // A place that has been walked to twice is done.
-                    while (c.sweepIndex_.load(std::memory_order_acquire) < c.sweepPoints_.size() &&
-                           c.sweepPoints_[c.sweepIndex_.load(std::memory_order_acquire)].visits >= 2) {
-                        ++c.sweepIndex_;
-                    }
+                    // Each fixed map point is visited once in this sweep.
                     // The sweep is done when every pet of the map is known.
                     if (c.petTotal_ && c.petKnown_ >= c.petTotal_) {
                         if (c.core && c.core->log) {
