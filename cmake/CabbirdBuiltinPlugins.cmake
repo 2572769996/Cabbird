@@ -111,6 +111,11 @@ cabbird_add_plugin(WorldTools
     PACKAGE_NAME WorldTools)
 target_link_libraries(WorldTools PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(WorldTools PRIVATE /utf-8)
+cabbird_add_plugin(AutoShop
+    SOURCES plugins/AutoShop/plugin.cpp
+    MANIFEST plugins/AutoShop/manifest.json
+    PACKAGE_NAME AutoShop)
+target_link_libraries(AutoShop PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(CombatTools
     SOURCES plugins/CombatTools/plugin.cpp
