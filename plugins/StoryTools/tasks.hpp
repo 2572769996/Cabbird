@@ -2,6 +2,7 @@
 #include "game_values.hpp"
 #include "cabbird/plugin_support/native_reply.hpp"
 #include "cabbird/sdk/services/unity.h"
+#include <algorithm>
 #include <set>
 #include <tuple>
 
@@ -17,11 +18,17 @@ public:
     bool Pending() const noexcept { return active_; }
     void Stop(n::Runtime& r) noexcept { active_ = false; inbox_.Reset(r); points_.clear(); transfer_ = 0; point_ = 0; moving_ = false; }
     bool Release(const CabbirdIl2CppServiceV2* service) noexcept { return inbox_.Release(service); }
-    void Start(game::Values& v, const CabbirdUnityPlayerTeleportServiceV1* teleport, const CabbirdUnityPlayerSnapshotV1& player, std::uint64_t now) {
+    void Start(game::Values& v, const CabbirdUnityPlayerTeleportServiceV1* teleport, const CabbirdUnityPlayerSnapshotV1& player, std::uint64_t now, bool safe_guard = true) {
         if (active_) return;
         const auto epoch = player.generation; player_ = player.entity_id;
         Stop(v.r); target_ = Resolve(v, true); auto* manager = Manager(v); auto* node = Node(v, manager, target_.task, target_.node);
         auto conditions = v.Items(v.Get(node, "conditionList")); n::Require(!conditions.empty(), "Advance this node through dialogue or manually");
+        if (safe_guard && !v.Items(v.Get(node, "beforActionList")).empty()) {
+            auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
+            if (!v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(target_.task), v.Box(target_.node)}))) {
+                v.Call(store, "ReqTaskClientBeforeSave", {v.Box(target_.task), v.Box(target_.node), nullptr});
+            }
+        }
         struct Candidate { int index{}, rank{}; }; std::vector<Candidate> order;
         for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(target_.task), v.Box(target_.node)})))
             order.push_back({v.Int(v.Get(info, "index")), (v.Bool(v.Get(info, "isComplate")) ? 2 : 0) + (v.Bool(v.Get(info, "isUnneed")) ? 1 : 0)});
@@ -107,45 +114,215 @@ public:
         }
         throw std::runtime_error("Tracked task has no valid position in this scene");
     }
-    void Rescue(game::Values& v) {
-        auto* manager = Manager(v); auto* store = v.Store("Lens.Gameplay.UI.TaskStore"); auto* dungeon = v.Static(kWorld, "get_DungeonMgr"); auto* map = Map(v);
+    bool IsSensitiveTransitionNode(game::Values& v, int& out_task, int& out_node) {
+        out_task = 0;
+        out_node = 0;
+        try {
+            if (auto* dungeon = v.Static(kWorld, "get_DungeonMgr");
+                dungeon && v.Bool(v.Call(dungeon, "CheckIsDungeonScene"))) {
+                return true;
+            }
+        } catch (...) {
+        }
+        try {
+            auto* manager = v.Static(kWorld, "get_TaskMgr");
+            if (!manager) return false;
+            const auto check_task = [&](int id) {
+                if (id <= 0 || v.Bool(v.Call(manager, "IsFinishTask", {v.Box(id)}))) return false;
+                const int node_id = v.Int(v.Call(manager, "GetExcuteNode", {v.Box(id)}));
+                if (node_id <= 0) return false;
+                auto* metadata = v.Call(manager, "TryGetLoadedTaskMetadata", {v.Box(id)});
+                if (!metadata) return false;
+                auto* node = v.Static("Azur.Gameplay.Task.TaskHelper", "GetTaskBaseNodeData", {metadata, v.Box(node_id)});
+                if (!node) return false;
+                try {
+                    if (!v.Items(v.Get(node, "beforActionList")).empty()) {
+                        auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
+                        if (!v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(id), v.Box(node_id)}))) {
+                            out_task = id;
+                            out_node = node_id;
+                            return true;
+                        }
+                    }
+                } catch (...) {}
+                for (auto list_field : {"afterActionList", "taskCondAfterActionList"}) {
+                    try {
+                        if (!v.Items(v.Get(node, list_field)).empty()) {
+                            out_task = id;
+                            out_node = node_id;
+                            return true;
+                        }
+                    } catch (...) {}
+                }
+                std::set<int> incomplete_indices;
+                try {
+                    for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(id), v.Box(node_id)}))) {
+                        if (!v.Bool(v.Get(info, "isComplate"))) {
+                            incomplete_indices.insert(v.Int(v.Get(info, "index")));
+                        }
+                    }
+                } catch (...) {
+                    incomplete_indices.clear();
+                }
+                std::vector<Object*> conditions;
+                try {
+                    conditions = v.Items(v.Get(node, "conditionList"));
+                } catch (...) {
+                    return false;
+                }
+                for (auto* condition : conditions) {
+                    try {
+                        if (!incomplete_indices.empty()) {
+                            try {
+                                const int index = v.Int(v.Get(condition, "index"));
+                                if (!incomplete_indices.contains(index)) continue;
+                            } catch (...) {}
+                        }
+                        const auto type = ShortType(v, condition);
+                        if (type == "TaskCondEntityStatusData" ||
+                            type == "TaskCondCompletePlayableData" ||
+                            type == "TaskCondPlayableStepData" ||
+                            type == "TaskCondPlayableIsFinishData" ||
+                            type == "TaskCondWorldUnitVirtualStateData" ||
+                            type == "TaskCondDungeonData") {
+                            out_task = id;
+                            out_node = node_id;
+                            return true;
+                        }
+                    } catch (...) {}
+                }
+                return false;
+            };
+            int trace_id{};
+            try {
+                trace_id = v.Int(v.Call(manager, "GetTraceTaskId"));
+                if (check_task(trace_id)) return true;
+            } catch (...) {}
+            try {
+                const auto ids = v.Items(v.Call(manager, "GetTaskExecuteTaskId", {v.Box(false)}));
+                const std::size_t limit = (std::min)(ids.size(), std::size_t{8});
+                for (std::size_t i{}; i < limit; ++i) {
+                    try {
+                        const int id = v.Int(ids[i]);
+                        if (id == trace_id) continue;
+                        if (check_task(id)) return true;
+                    } catch (...) {}
+                }
+            } catch (...) {}
+        } catch (...) {
+        }
+        return false;
+    }
+
+    void Rescue(game::Values& v, std::vector<std::string>* diagnostics = nullptr) {
+        auto* manager = Manager(v); auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
+        Object* dungeon{};
+        try { dungeon = v.Static(kWorld, "get_DungeonMgr"); } catch (...) {}
+        auto* map = Map(v);
         std::vector<std::string> errors;
-        const auto attempt = [&](auto action) { try { action(); } catch (const std::exception& error) { errors.emplace_back(error.what()); } };
-        attempt([&] { v.Call(manager, "SetVisibleAllTaskObjects", {v.Box(true)}); });
-        attempt([&] { v.Call(manager, "ResetTaskObjectTrackingForRecovery"); });
-        for (auto method : {"ForceTaskObjectReadyRefreshCheck", "ForceReconnectTaskCheck"}) attempt([&] { v.Call(manager, method, {v.Box(true), v.Box(true)}); });
-        attempt([&] { v.Call(manager, "RestoreTaskExecutionAfterRecovery"); }); attempt([&] { v.Call(manager, "SetTaskToRefresh"); });
-        if (dungeon) attempt([&] { v.Call(dungeon, "OnRefreshReconnect"); });
-        attempt([&] { v.Call(v.Static(kWorld, "get_PlayableUnitMgr"), "RefreshWorldMapEntity"); });
+        bool global_recovered{};
+        std::size_t task_steps_attempted{}, task_steps_succeeded{};
+        const auto attempt = [&](bool& recovered, auto action) {
+            try { action(); recovered = true; }
+            catch (const std::exception& error) { errors.emplace_back(error.what()); }
+        };
+        const auto attempt_task = [&](auto action) {
+            ++task_steps_attempted;
+            try { action(); ++task_steps_succeeded; }
+            catch (const std::exception& error) { errors.emplace_back(error.what()); }
+        };
+        attempt(global_recovered, [&] { RestoreTaskObjectVisibility(v, manager); });
+        if (v.Has(manager, "ResetTaskObjectTrackingForRecovery", 0)) {
+            attempt(global_recovered, [&] { v.Call(manager, "ResetTaskObjectTrackingForRecovery"); });
+        }
+        for (auto method : {"ForceTaskObjectReadyRefreshCheck", "ForceReconnectTaskCheck"}) {
+            if (v.Has(manager, method, 2)) attempt(global_recovered, [&] { v.Call(manager, method, {v.Box(true), v.Box(true)}); });
+        }
+        if (v.Has(manager, "RestoreTaskExecutionAfterRecovery", 0)) {
+            attempt(global_recovered, [&] { v.Call(manager, "RestoreTaskExecutionAfterRecovery"); });
+        }
+        if (v.Has(manager, "SetTaskToRefresh", 0)) {
+            attempt(global_recovered, [&] { v.Call(manager, "SetTaskToRefresh"); });
+        }
+        if (dungeon) {
+            if (v.Has(dungeon, "OnRefreshReconnect", 0)) attempt(global_recovered, [&] { v.Call(dungeon, "OnRefreshReconnect"); });
+            if (v.Has(dungeon, "GetDungeonPlayingManager", 0)) {
+                attempt(global_recovered, [&] {
+                    if (auto* playing = v.Call(dungeon, "GetDungeonPlayingManager");
+                        playing && v.Has(playing, "RefreshWorldMapEntity", 0)) {
+                        v.Call(playing, "RefreshWorldMapEntity");
+                    }
+                });
+            }
+        }
+        attempt(global_recovered, [&] {
+            if (auto* playableMgr = v.Static(kWorld, "get_PlayableUnitMgr");
+                playableMgr && v.Has(playableMgr, "RefreshWorldMapEntity", 0)) {
+                v.Call(playableMgr, "RefreshWorldMapEntity");
+            }
+        });
         std::set<int> candidates; const int city = World(v);
-        const bool inDungeon = city > 1000 || (dungeon && v.Bool(v.Call(dungeon, "CheckIsDungeonScene")));
+        bool inDungeon = city > 1000;
+        if (!inDungeon && dungeon) {
+            try { inDungeon = v.Bool(v.Call(dungeon, "CheckIsDungeonScene")); } catch (...) {}
+        }
         const auto add = [&](Object* value) { const int id = v.Int(value); if (id > 0 && !v.Bool(v.Call(manager, "IsFinishTask", {v.Box(id)})) && v.Int(v.Call(manager, "GetExcuteNode", {v.Box(id)})) > 0) candidates.insert(id); };
-        if (dungeon) attempt([&] { add(v.Call(dungeon, "GetCurrentDungeonTaskId")); });
-        attempt([&] { for (auto* trace : v.Items(v.Call(manager, "GetTaskTraceInfosBySceneId", {v.Box(city)}))) add(v.Get(trace, "taskId")); });
-        if (inDungeon) attempt([&] { for (auto* id : v.Items(v.Call(manager, "GetCurTaskIdsByType", {v.Box(v.r.Enum("Azur.Gameplay.Task.ETaskType", "Dungeon"))}))) add(id); });
-        attempt([&] { for (auto* id : v.Items(v.Call(manager, "GetShowTraceTaskHudList"))) add(id); });
+        if (dungeon) attempt(global_recovered, [&] { add(v.Call(dungeon, "GetCurrentDungeonTaskId")); });
+        attempt(global_recovered, [&] { for (auto* trace : v.Items(v.Call(manager, "GetTaskTraceInfosBySceneId", {v.Box(city)}))) add(v.Get(trace, "taskId")); });
+        if (inDungeon) attempt(global_recovered, [&] { for (auto* id : v.Items(v.Call(manager, "GetCurTaskIdsByType", {v.Box(v.r.Enum("Azur.Gameplay.Task.ETaskType", "Dungeon"))}))) add(id); });
+        attempt(global_recovered, [&] { for (auto* id : v.Items(v.Call(manager, "GetShowTraceTaskHudList"))) add(id); });
         add(v.Call(manager, "GetTraceTaskId"));
         if (candidates.empty()) for (auto* id : v.Items(v.Call(manager, "GetTaskExecuteTaskId", {v.Box(false)}))) add(id);
-        for (int task : candidates) {
-            const int nodeId = v.Int(v.Call(manager, "GetExcuteNode", {v.Box(task)})); auto* node = Node(v, manager, task, nodeId); auto conditions = v.Items(v.Get(node, "conditionList"));
-            if (inDungeon && !conditions.empty() && std::all_of(conditions.begin(), conditions.end(), [&](Object* c) { return ShortType(v, c) == "TaskCondDungeonData"; })) continue;
-            if (!v.Items(v.Get(node, "beforActionList")).empty() && !v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(task), v.Box(nodeId)})))
-                attempt([&] { v.Call(store, "ReqTaskClientBeforeSave", {v.Box(task), v.Box(nodeId), nullptr}); });
-            for (auto* data : v.Items(v.Get(node, "mapDataList"))) attempt([&] { Respawn(v, dungeon, map, city, v.Int(v.Get(data, "targetId"))); });
-            auto* indices = v.r.NewGeneric("System.Collections.Generic.List`1", {"System.Int32"});
-            for (auto* condition : conditions) {
-                const int index = v.Int(v.Get(condition, "index")); v.Call(indices, "Add", {v.Box(index)});
-                for (auto key : {"npcId", "worldMapId", "createNpcId"}) { const int object = v.Int(v.Get(condition, key)); if (object > 0) { attempt([&] { Respawn(v, dungeon, map, city, object); }); break; } }
-                Target target{task, nodeId, index}; const auto type = ShortType(v, condition);
-                if (type == "TaskCondGuidedAchievementsData" || serverSide_.contains(Key(target))) continue;
-                attempt([&] { const auto request = For(v, condition, type, task); Send(v, request, target, nullptr); });
+        std::set<int> respawned;
+        const auto try_respawn = [&](int object) {
+            if (object > 0 && respawned.insert(object).second) {
+                attempt_task([&] { Respawn(v, dungeon, map, city, object); });
             }
-            if (!v.Items(v.Get(node, "taskCondAfterActionList")).empty()) attempt([&] { v.Call(store, "ReqTaskClientCondAfterSave", {v.Box(task), v.Box(nodeId), indices, nullptr}); });
-            if (!v.Items(v.Get(node, "afterActionList")).empty() && v.Int(v.Call(manager, "GetExcuteNode", {v.Box(task)})) == nodeId)
-                attempt([&] { v.Call(store, "ReqTaskClientAfterSave", {v.Box(task), v.Box(nodeId), nullptr}); });
-            if (inDungeon) break;
+        };
+        for (int task : candidates) {
+            bool processed_dungeon_task{};
+            try {
+                const int nodeId = v.Int(v.Call(manager, "GetExcuteNode", {v.Box(task)}));
+                auto* node = Node(v, manager, task, nodeId);
+                auto conditions = v.Items(v.Get(node, "conditionList"));
+                if (inDungeon && !conditions.empty() && std::all_of(conditions.begin(), conditions.end(), [&](Object* c) { return ShortType(v, c) == "TaskCondDungeonData"; })) {
+                    continue;
+                }
+                if (!v.Items(v.Get(node, "beforActionList")).empty() && !v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(task), v.Box(nodeId)})))
+                    attempt_task([&] { v.Call(store, "ReqTaskClientBeforeSave", {v.Box(task), v.Box(nodeId), nullptr}); });
+                auto* indices = v.r.NewGeneric("System.Collections.Generic.List`1", {"System.Int32"});
+                for (auto* condition : conditions) {
+                    const int index = v.Int(v.Get(condition, "index")); v.Call(indices, "Add", {v.Box(index)});
+                    if (auto* mapData = v.Get(condition, "mapData")) try_respawn(v.Int(v.Get(mapData, "targetId")));
+                    for (auto* mapData : v.Items(v.Get(condition, "mapDatas"))) try_respawn(v.Int(v.Get(mapData, "targetId")));
+                    for (auto key : {"npcId", "worldMapId", "createNpcId"}) {
+                        const int object = v.Int(v.Get(condition, key));
+                        if (object > 0) { try_respawn(object); break; }
+                    }
+                    Target target{task, nodeId, index}; const auto type = ShortType(v, condition);
+                    if (type == "TaskCondGuidedAchievementsData" || serverSide_.contains(Key(target))) continue;
+                    attempt_task([&] { const auto request = For(v, condition, type, task); Send(v, request, target, nullptr); });
+                }
+                if (!v.Items(v.Get(node, "taskCondAfterActionList")).empty()) attempt_task([&] { v.Call(store, "ReqTaskClientCondAfterSave", {v.Box(task), v.Box(nodeId), indices, nullptr}); });
+                if (!v.Items(v.Get(node, "afterActionList")).empty() && v.Int(v.Call(manager, "GetExcuteNode", {v.Box(task)})) == nodeId)
+                    attempt_task([&] { v.Call(store, "ReqTaskClientAfterSave", {v.Box(task), v.Box(nodeId), nullptr}); });
+                if (inDungeon) processed_dungeon_task = true;
+            } catch (const std::exception& error) {
+                ++task_steps_attempted;
+                errors.emplace_back(error.what());
+            }
+            if (processed_dungeon_task) break;
         }
-        if (!errors.empty()) throw std::runtime_error("Task recovery was incomplete: " + errors.front());
+        if (!errors.empty()) {
+            const bool candidate_failed_all =
+                (task_steps_attempted > 0 && task_steps_succeeded == 0) ||
+                candidates.empty() ||
+                (!global_recovered && task_steps_succeeded == 0);
+            if (candidate_failed_all) {
+                throw std::runtime_error("Task recovery was incomplete: " + errors.front());
+            }
+            if (diagnostics) *diagnostics = std::move(errors);
+        }
     }
 private:
     static constexpr auto kWorld = "Lens.Gameplay.Modules.Azur.AzurWorld";
@@ -230,8 +407,7 @@ private:
             auto* unit = v.r.Invoke(v.r.Method(v.r.Api().v1.il2cpp_object_get_class(worldMap), "GetWorldMapUnit",
                 "Azur.Gameplay.Units.World.WorldUnit", {"System.Int32"}), worldMap, {&object});
             n::Require(unit != nullptr, "Move near the task target first");
-            auto* type = v.Get(unit, "ObjectType"); const auto text = v.Text(v.Call(type, "ToString"));
-            n::Require(text.starts_with("Chest") && v.Bool(v.Call(map, "IsObjectActive", {v.Box(request.object)})), "Interact with this target manually");
+            n::Require(v.Bool(v.Call(map, "IsObjectActive", {v.Box(request.object)})), "Interact with this target manually");
             Interact(v, map, request.object, callback); return;
         }
         auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
@@ -286,18 +462,56 @@ private:
         if (transfer_ == 1 && (now >= due_ || v.Bool(v.Call(map, "IsObjectActive", {v.Box(point.id)})))) { Discover(v, point.id); Interact(v, map, point.id, nullptr); transfer_ = 2; due_ = now + 600; }
         else if (transfer_ == 2 && now >= due_) { if (++point_ >= points_.size()) { Stop(v.r); throw std::runtime_error("Transfer points processed; check the task target"); } started_ = now; Move(v, teleport, now); }
     }
+    static void RestoreTaskObjectVisibility(game::Values& v, Object* manager) {
+        if (v.Has(manager, "SetVisibleAllTaskObjects", 2)) {
+            bool called{};
+            try {
+                if (auto* hide_enum = v.r.SystemType("Lens.Gameplay.Modules.BigWorld.EEntityHideSource")) {
+                    const auto values = v.Items(v.Static("System.Enum", "GetValues", {hide_enum}));
+                    const std::size_t limit = (std::min)(values.size(), std::size_t{16});
+                    for (std::size_t i{}; i < limit; ++i) {
+                        if (values[i]) {
+                            v.Call(manager, "SetVisibleAllTaskObjects", {v.Box(true), values[i]});
+                            called = true;
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+            if (!called) v.Call(manager, "SetVisibleAllTaskObjects", {v.Box(true), v.Box<std::int32_t>(0)});
+            return;
+        }
+        v.Call(manager, "SetVisibleAllTaskObjects", {v.Box(true)});
+    }
     static void Discover(game::Values& v, int id) { SendMessage(v, "CSProtoWorldObjDiscovery", v.Table({{"u32s", v.List({v.Box(id)})}})); }
     static void Respawn(game::Values& v, Object* dungeon, Object* map, int city, int id) {
         if (id <= 0) return;
+        bool already_complete{};
+        int current_step{};
         if (auto* data = v.Call(map, "GetServerData", {v.Box(id)})) {
-            v.Set(data, "complete", v.Box(false)); v.Set(data, "active", v.Box(true));
+            already_complete = v.Bool(v.Get(data, "complete"));
             if (auto* state = v.Get(data, "stateData")) {
-                v.Set(state, "step", v.Box(0)); v.Set(state, "complete", v.Box(false));
-                if (v.r.Api().il2cpp_class_is_valuetype(v.r.Api().v1.il2cpp_object_get_class(state)))
-                    v.Set(data, "stateData", state);
+                already_complete |= v.Bool(v.Get(state, "complete"));
+                current_step = v.Int(v.Get(state, "step"));
+                if (!already_complete && current_step == 0) {
+                    v.Set(state, "complete", v.Box(false));
+                    if (v.r.Api().il2cpp_class_is_valuetype(v.r.Api().v1.il2cpp_object_get_class(state)))
+                        v.Set(data, "stateData", state);
+                }
+            }
+            if (!already_complete) v.Set(data, "active", v.Box(true));
+        }
+        if (already_complete) return;
+        try { Discover(v, id); } catch (...) {}
+        if (dungeon) {
+            if (v.Has(dungeon, "CreateWorldObject", 1)) {
+                try { v.Call(dungeon, "CreateWorldObject", {v.Box(id)}); } catch (...) {}
+            }
+            if (v.Has(dungeon, "RefreshWorldObjectStatus", 1)) {
+                try { v.Call(dungeon, "RefreshWorldObjectStatus", {v.Box(id)}); } catch (...) {}
             }
         }
-        if (dungeon) { v.Call(dungeon, "CreateWorldObject", {v.Box(id)}); v.Call(dungeon, "RefreshWorldObjectStatus", {v.Box(id)}); }
+        if (current_step != 0) return;
         auto point = Vector(v, v.Get(v.Static("Azur.Gameplay.Table.TDWorldmapTable", "GetData", {v.Box(id), v.Box(city)}), "Position"));
         if (!point) { auto* hero = v.Static("Lens.Gameplay.Modules.BigWorld.EntityManager", "get_MainPlayer"); point = Vector(v, v.Get(v.Get(v.Get(hero, "entity"), "relativeTransform"), "worldPosition")); }
         n::Require(point.has_value(), "Task object recovery position is unavailable");
