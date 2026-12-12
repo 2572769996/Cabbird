@@ -15,18 +15,16 @@ class OpacitySupport {
     };
     std::map<int, Entry> entries_;
     static void Cancel(Runtime& r, Entry& entry) {
-        if (Alive(r, entry.renderer.Get(r)))
-            for (auto& token : entry.tokens) Invoke(r, token.Get(r), "Cancel", "System.Boolean");
-        entry.tokens.clear();
-        if(entry.orderChanged&&Alive(r,entry.renderer.Get(r)))Invoke(r,entry.renderer.Get(r),"set_sortingOrder","System.Void",{"System.Int32"},{&entry.oldOrder});
+        CleanupBatch cleanup;
+        for(auto it=entry.tokens.begin();it!=entry.tokens.end();){bool done=false;cleanup.Step([&]{if(Alive(r,entry.renderer.Get(r)))Invoke(r,it->Get(r),"Cancel","System.Boolean");done=true;});if(done)it=entry.tokens.erase(it);else ++it;}
+        cleanup.Step([&]{if(entry.orderChanged&&Alive(r,entry.renderer.Get(r)))Invoke(r,entry.renderer.Get(r),"set_sortingOrder","System.Void",{"System.Int32"},{&entry.oldOrder});entry.orderChanged=false;});cleanup.Finish();
     }
 public:
     std::map<int,std::map<std::string,int>> rendererGroups;
     std::string error;
     std::size_t Count() const { return entries_.size(); }
     void Clear(Runtime& r) {
-        for (auto& [id, entry] : entries_) Cancel(r, entry);
-        entries_.clear(); error.clear();
+        CleanupBatch cleanup;for(auto it=entries_.begin();it!=entries_.end();){bool done=false;cleanup.Step([&]{Cancel(r,it->second);done=true;});if(done)it=entries_.erase(it);else ++it;}cleanup.Finish();error.clear();
     }
     void Update(Runtime& r, const std::map<int, std::pair<Object*, int>>& targets, const std::map<int,std::array<float,4>>& levels) {
         if (targets.empty()) { Clear(r); return; }
@@ -62,12 +60,12 @@ public:
         auto layer = r.Enum("Lens.Gameplay.Managers.ERenderLayer", "Editor");
         for (const auto& [id, renderer] : renderers) {
             if (entries_.contains(id)) continue;
-            float percent=renderer.percent;Entry entry{Managed(r, renderer.renderer), {}, percent, renderer.mesh};
+            float percent=renderer.percent;auto& entry=entries_.try_emplace(id).first->second;entry.renderer=Managed(r,renderer.renderer);entry.percent=percent;entry.mesh=renderer.mesh;
             try {
                 entry.oldOrder=r.Value<int>(Invoke(r,renderer.renderer,"get_sortingOrder","System.Int32"));
                 int order=entry.oldOrder+renderer.orderOffset;
                 if(order!=entry.oldOrder){Invoke(r,renderer.renderer,"set_sortingOrder","System.Void",{"System.Int32"},{&order});entry.orderChanged=true;}
-                if(percent>=100){entries_.emplace(id,std::move(entry));continue;}
+                if(percent>=100)continue;
                 auto fade = percent / 100.0f;
                 auto* token = r.Invoke(r.Method("Lens.Gameplay.Managers.RendererSetterExtension", "AZSetFade", "@value",
                     {"UnityEngine.Renderer", "System.Single", "Lens.Gameplay.Managers.ERenderLayer"}, true),
@@ -82,8 +80,8 @@ public:
                     entry.tokens.emplace_back(r, token);
                     Require(r.Value<bool>(Invoke(r, token, "get_isValid", "System.Boolean")), "Native garment hiding was rejected");
                 }
-                entries_.emplace(id, std::move(entry));
-            } catch (const std::exception& e) { Cancel(r, entry); error = e.what(); }
+
+            } catch (const std::exception& e) { error=e.what();try{Cancel(r,entry);entries_.erase(id);}catch(...){error+="; opacity cleanup pending";}throw; }
         }
     }
 };

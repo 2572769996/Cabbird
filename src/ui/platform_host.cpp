@@ -11,6 +11,7 @@
 #include "cabbird/platform_ui_layout.hpp"
 #include "cabbird/platform_ui_input_policy.hpp"
 #include "platform_window_region.hpp"
+#include "standalone_ui_resource_render_backend.hpp"
 #include "cabbird/cabbird_ui_theme.hpp"
 #include "cabbird/liquid_glass.hpp"
 #include "cabbird/plugin_scope.hpp"
@@ -341,7 +342,8 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
                 static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::max)())));
         }
     }
-    if (!cabbird::HostUiAllHidden() && ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
+    if ((!cabbird::HostUiAllHidden() || cabbird::HostUiHasPresentedWindow()) &&
+        ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
     switch (message) {
     case WM_SIZE:
         if (g_window != nullptr && g_window->device != nullptr && wparam != SIZE_MINIMIZED) {
@@ -1181,7 +1183,16 @@ public:
         const bool shell_collapsed_now = !notice_pending && ManagementShellCollapsed();
         const bool expanding_shell =
             !notice_pending && management_shell_was_collapsed_ && !shell_collapsed_now;
-        RefreshSnapshot(measure, shell_collapsed_now, expanding_shell);
+        const bool restored = !notice_pending && !shell_collapsed_now && cabbird::ConsumeHostUiRestored();
+        RefreshSnapshot(measure, shell_collapsed_now, expanding_shell || restored);
+        if (!notice_pending && !shell_collapsed_now && (restored || !plugin_order_initialized_)) {
+            model_.CaptureRunningPlugins();
+            plugin_order_initialized_ = !model_.Snapshot().installed_plugins.empty();
+            if (restored && model_.State().plugin_filter == Filter::All) {
+                scroll_plugins_to_top_ = true;
+                keyboard_plugin_focus_id_.clear();
+            }
+        }
         ApplySettingsPreview();
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
@@ -3844,6 +3855,8 @@ private:
             return;
         }
 
+        if (std::exchange(scroll_plugins_to_top_, false) && model_.State().plugin_filter == Filter::All)
+            ImGui::SetNextWindowScroll(ImVec2(-1.0f, 0.0f));
         if (IsCompact()) {
             BeginCardChild("PlatformPluginList", ImVec2(0.0f, 0.0f), 6.0f);
             DrawPluginRows(visible);
@@ -8186,6 +8199,8 @@ private:
     bool plugin_search_active_{};
     float plugin_search_reveal_{};
     bool focus_plugin_search_{};
+    bool plugin_order_initialized_{};
+    bool scroll_plugins_to_top_{};
     std::string keyboard_plugin_focus_id_;
     bool keyboard_plugin_navigation_consumed_{};
     bool logs_follow_live_{};
@@ -8563,6 +8578,7 @@ void RunPlatform(
     bool imgui_dx11_initialized{};
     bool plugin_context_published{};
     bool plugin_service_published{};
+    std::shared_ptr<cabbird::UiResourceRenderBackend> plugin_texture_backend;
     bool tick_callback_installed{};
     bool ui_initialized{};
     bool cleanup_finished{};
@@ -8632,6 +8648,13 @@ void RunPlatform(
                 can_release = false;
             } else {
                 try {
+                    if (plugin_texture_backend != nullptr) {
+                        // Withdraw the plugin textures while the device that
+                        // created them is still alive.
+                        plugins.SetUiResourceRenderBackend({});
+                        static_cast<void>(plugins.UiResources().InvalidateDeviceResources());
+                        plugin_texture_backend.reset();
+                    }
                     if (plugin_service_published) {
                         plugins.SetUiService(nullptr);
                         plugin_service_published = false;
@@ -8826,6 +8849,18 @@ void RunPlatform(
         plugins.SetImGuiContext(ImGui::GetCurrentContext());
         plugin_service_published = true;
         plugins.SetUiService(cabbird::HostUiServiceTable());
+        // The embedded overlay publishes a texture backend of its own; without
+        // one here plugin pictures stay queued and never draw in this window.
+        plugin_texture_backend = cabbird::CreateStandaloneUiResourceRenderBackend(
+            host.device, ImGui::GetCurrentContext());
+        if (plugin_texture_backend != nullptr) {
+            static_cast<void>(plugins.UiResources().InvalidateDeviceResources());
+            plugins.SetUiResourceRenderBackend(plugin_texture_backend);
+            if (!plugins.OnUiDeviceRebuilt()) {
+                plugins.SetUiResourceRenderBackend({});
+                plugin_texture_backend.reset();
+            }
+        }
     }
     // Match the embedded renderer: `Visible` starts the management menu
     // collapsed, never hidden; the overlay keeps drawing behind it.
@@ -8936,6 +8971,7 @@ void RunPlatform(
         ImGui_ImplWin32_NewFrame();
         {
             std::scoped_lock lock(*plugin_mutex);
+            if (plugin_texture_backend != nullptr) plugins.PrepareUiResources();
             PreparePlatformUiResources();
         }
         ImGui::NewFrame();

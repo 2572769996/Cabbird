@@ -103,14 +103,14 @@ public:
                 if (row.group != 3 && row.group != 4) continue;
                 const auto index = row.group - 3;
                 const auto metric = routeMetrics[index];
-                const bool completed = row.complete || !row.active;
+                // A despawn or an unmet spawn condition is not a completion.
+                const bool completed = row.complete;
                 if (ready) {
                     ++counts[index].total;
                     if (completed) ++counts[index].done;
                 }
                 if (collection || !(selectedMetrics & MetricBit(metric))) continue;
                 auto item = TargetJson(row);
-                item["completed"] = completed;
                 item["progress_metric"] = static_cast<unsigned>(metric);
                 rows.push_back(std::move(item));
             }

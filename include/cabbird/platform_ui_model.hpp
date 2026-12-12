@@ -223,6 +223,8 @@ struct PlatformUiState final {
     std::string diagnostics_log_filter;
     // A shell preference, kept in sync with PluginManager's persisted UI state.
     std::unordered_set<std::string> favorite_plugin_ids;
+    // Frozen until the next Hide All / restore cycle. Status badges remain live.
+    std::unordered_set<std::string> running_at_open;
 };
 
 struct PlatformUiIntent final {
@@ -399,7 +401,8 @@ struct PlatformUiIntentSubmission final {
     PlatformUiPluginFilter filter,
     PlatformUiPluginSort sort,
     bool include_developer = true,
-    const std::unordered_set<std::string>& favorites = {});
+    const std::unordered_set<std::string>& favorites = {},
+    const std::unordered_set<std::string>& running_at_open = {});
 [[nodiscard]] std::vector<std::string> FilteredPluginIds(
     const std::vector<InstalledPluginView>& plugins,
     std::string_view search,
@@ -468,6 +471,7 @@ public:
     // progress may refresh without invalidating a queued plugin operation.
     // A change to the installed catalog, generation or control state advances it.
     void Publish(PlatformUiSnapshot snapshot);
+    void CaptureRunningPlugins();
     [[nodiscard]] const PlatformUiSnapshot& Snapshot() const noexcept { return snapshot_; }
     [[nodiscard]] const PlatformUiState& State() const noexcept { return state_; }
     [[nodiscard]] PlatformUiState& State() noexcept { return state_; }

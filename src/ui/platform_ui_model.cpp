@@ -441,8 +441,10 @@ std::vector<InstalledPluginView> FilterAndSortPlugins(
     PlatformUiPluginFilter filter,
     PlatformUiPluginSort sort,
     bool include_developer,
-    const std::unordered_set<std::string>& favorites) {
+    const std::unordered_set<std::string>& favorites,
+    const std::unordered_set<std::string>& running_at_open) {
     struct SortEntry final {
+        bool priority;
         const InstalledPluginView* plugin;
         std::string key;
         std::string id;
@@ -452,10 +454,12 @@ std::vector<InstalledPluginView> FilterAndSortPlugins(
     for (const auto& plugin : plugins) {
         if (!include_developer && plugin.audience == PluginAudience::Developer) continue;
         if (MatchesPluginSearch(plugin, search) && MatchesPluginFilter(plugin, filter, favorites)) {
-            sorted.push_back({&plugin, SortKey(plugin, sort), Lower(plugin.id)});
+            const bool priority = filter == PlatformUiPluginFilter::All && running_at_open.contains(plugin.id);
+            sorted.push_back({priority, &plugin, SortKey(plugin, sort), Lower(plugin.id)});
         }
     }
     std::stable_sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) {
+        if (left.priority != right.priority) return left.priority;
         if (left.key != right.key) return left.key < right.key;
         return left.id < right.id;
     });
@@ -523,7 +527,7 @@ void ReconcileUiStateSelection(
     bool include_developer) {
     const auto sorted = FilterAndSortPlugins(
         snapshot.installed_plugins, state.search, state.plugin_filter, state.plugin_sort,
-        include_developer, state.favorite_plugin_ids);
+        include_developer, state.favorite_plugin_ids, state.running_at_open);
     state.selected_plugin_id = ReconcilePluginSelection(sorted, state.selected_plugin_id);
 }
 
@@ -690,10 +694,17 @@ void PlatformUiModel::Publish(PlatformUiSnapshot snapshot) {
         }), pending_operations_.end());
 }
 
+void PlatformUiModel::CaptureRunningPlugins() {
+    state_.running_at_open.clear();
+    for (const auto& plugin : snapshot_.installed_plugins) {
+        if (plugin.IsRunning()) state_.running_at_open.insert(plugin.id);
+    }
+}
+
 std::vector<InstalledPluginView> PlatformUiModel::VisiblePlugins(
     bool include_developer) const {
     return FilterAndSortPlugins(snapshot_.installed_plugins, state_.search,
-        state_.plugin_filter, state_.plugin_sort, include_developer, state_.favorite_plugin_ids);
+        state_.plugin_filter, state_.plugin_sort, include_developer, state_.favorite_plugin_ids, state_.running_at_open);
 }
 
 PlatformUiPluginFilterCounts PlatformUiModel::FilterCounts(

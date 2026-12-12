@@ -5,19 +5,23 @@
   "author": "CarolBicsi",
   "license": "AGPL-3.0-only",
   "version": "0.1.0",
-  "description": "Import, recover and export Azur Fight records with damage, events, buff coverage, build snapshots and official totals.",
+  "description": "Show live damage rankings, save local observations and review Azur Fight history, events, buffs and builds.",
   "entry": "plugin.dll",
   "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
   "games": ["ap"],
   "builds": ["ap-*"],
   "loadPhase": "game-ready",
   "services": [
+    { "id": "cabbird.input", "minVersion": 1, "optional": true },
+    { "id": "cabbird.unity.entities", "minVersion": 1, "optional": true },
+    { "id": "cabbird.unity.il2cpp", "minVersion": 1, "optional": true },
     { "id": "cabbird.core", "minVersion": 1 },
     { "id": "cabbird.ui", "minVersion": 1 },
     { "id": "cabbird.window", "minVersion": 1 },
     { "id": "cabbird.config", "minVersion": 1 },
     { "id": "cabbird.scheduler", "minVersion": 1 },
+    { "id": "cabbird.texture", "minVersion": 1, "optional": true },
     { "id": "cabbird.localization", "minVersion": 1 }
   ],
-  "capabilities": ["ui", "ui-window", "configuration", "scheduler"]
+  "capabilities": ["input", "ui", "ui-window", "ui-overlay", "ui-overlay-persistent", "ui-texture", "configuration", "scheduler", "unity-entities", "unity-il2cpp"]
 }

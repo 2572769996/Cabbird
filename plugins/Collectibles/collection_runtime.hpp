@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <sstream>
 #include <map>
@@ -27,13 +28,21 @@ using Method = CabbirdMethodInfoV1;
 using Field = CabbirdFieldInfoV1;
 struct Vector3 { float x{}, y{}, z{}; };
 enum class CompletionState { Unknown, Incomplete, Complete, Unavailable };
-enum class RouteState { AlreadyComplete, Queued, Moving, Waiting, Interacting, Complete, Skipped, UnknownTimeout, Unsupported, InteractionTimeout, Stopped, Failed, NotSpawned, Filtered };
+enum class RouteState { AlreadyComplete, Queued, Moving, Waiting, Interacting, Complete, Skipped, UnknownTimeout, Unsupported, InteractionTimeout, Stopped, Failed, NotSpawned, Filtered, FilteredByName, FilteredByDistance };
 enum class PresenceState { MayLoad, NotSpawned, Unavailable };
 struct TargetPresence { CompletionState completion{CompletionState::Unavailable}; PresenceState presence{PresenceState::Unavailable};
     // A failed native read is not the same as "this target is unavailable": the route can retry
     // or skip one target instead of ending the whole run.
     bool transient{}; };
 enum class PickupKind { None, Collection, Book, Special };
+struct TargetDisplayText {
+    // The host freezes locale/catalogs for a plugin generation, so these strings stay valid until that generation unloads.
+    // Once built, the record is published as const and must be replaced rather than edited.
+    std::string category;
+    std::string name;
+    // This preserves the existing "only unidentified names" rule independently of translated wording.
+    bool hasSpecificName{};
+};
 struct Target {
     std::int32_t mapId{};
     std::int32_t spawnerId{};
@@ -44,6 +53,10 @@ struct Target {
     std::string kind;
     std::int32_t collectionId{}, categoryId{}, itemId{};
     std::string categoryLabel, name, nameKey;
+    // Computed when queued; recompute this value if target IDs or category rules change.
+    std::int32_t effectiveCategoryId{};
+    // Queue entries and copied result-page rows share one immutable record instead of deep-copying its strings.
+    std::shared_ptr<const TargetDisplayText> displayText;
     bool official{};
     PickupKind nativePickup{PickupKind::None};
     bool livePosition{};

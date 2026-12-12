@@ -715,7 +715,16 @@ private:
             if(!host)continue;
             if(!r.Value<bool>(r.Invoke(r.Method(hostType,"IsHostValid","System.Boolean"),host)))continue;
             const auto point=Position(r,r.Invoke(r.Method(hostType,"GetWorldPosition","UnityEngine.Vector3"),host));
-            if(Squared(point,position)>range2||!Property<bool>(r,object,"IsEnabled","System.Boolean"))continue;
+            const auto distance2=Squared(point,position);
+            if(!(distance2<=range2)||!Property<bool>(r,object,"IsEnabled","System.Boolean"))continue;
+            if(astra){
+                // Astraxioms also check the real player-to-object distance on the server.
+                // Use the live interaction's range, including a map-specific override.
+                const auto* getRange=r.TryMethod(dataType,"get_Range","System.Single");
+                if(!getRange)continue;
+                const auto nativeRange=r.Value<float>(r.Invoke(getRange,data));
+                if(!std::isfinite(nativeRange)||nativeRange<=0||distance2>static_cast<double>(nativeRange)*nativeRange)continue;
+            }
             const bool chest=!astra&&!reward;
             std::string actionName;
             if(chest){

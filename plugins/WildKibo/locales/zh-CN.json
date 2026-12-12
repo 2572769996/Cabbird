@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "野生奇波属性",
+    "plugin.description": "显示已扫描野生奇波的个体资质、数值与天赋等级",
+    "range": "显示距离（米）",
+    "scale": "卡片缩放",
+    "attributes": "六维资质",
+    "genes": "天赋与等级",
+    "nearest": "只显示最近一只",
+    "name": "野生奇波",
+    "scan.count": "视野内已识别 {0} 只",
+    "scan": "用游戏扫描对准野生奇波，获取个体资质与天赋",
+    "distance": "{0} 米",
+    "label.gene_id": "遗传词条 #{0}",
+    "label.gene_level": "{0} {1} 级",
+    "label.attribute_id": "资质 #{0}",
+    "label.aptitude_rank": "{0} {1}",
+    "label.aptitude_value": "{0}：{1}"
+  }
+}

@@ -74,11 +74,29 @@ https://github.com/AhKiu69/azurpromilia-kibo-capture-book
 https://github.com/AhKiu69/azurpromilia-kibo-egg-hud
 
 Radar uses the design of AzurPromiliaPlugins/AzurPromilia_Radar_Plugin as a
-reference. It does not redistribute that project's generated game catalogs.
+reference. Its native chart adapts MinimapWindow and the marker strokes in
+PuzzleMarkerIcons.cs under AGPL-3.0-only. Species names, elements, enemy and pack mappings, and fixed and
+random rosters use that project's kibo-catalog.json under AGPL-3.0-only. Game data remains the
+property of its developer and publisher. Original source tables:
+https://github.com/X-Zero-L/AzurPromiliaData/tree/33c71b4ba89bba5be3de0723489f2b0fc0ae3e29
 Source: https://github.com/AzurPromiliaPlugins/AzurPromilia_Radar_Plugin
+The offline capture reader uses the public file and protocol formats from:
+https://github.com/AzurPromiliaPlugins/AzurPromilia_PacketParser
 License: AGPL-3.0-only.
 
 Damage Replay Viewer is a native Cabbird implementation of the saved encounter
 archive from AzurPromiliaPlugins/AzurPromilia_Damage_Plugin by azurpromiliafan.
 Source format and behavior reference: https://github.com/AzurPromiliaPlugins/AzurPromilia_Damage_Plugin/tree/bdf250b4f818a2b91c5bd791425180ed3b917337aa8c082994105db989b75597
-License: AGPL-3.0-only. The viewer does not bundle the upstream artwork or catalogs.
+License: AGPL-3.0-only. The viewer uses Chinese and Japanese game names,
+build labels, skill mappings and gear reference data derived from the upstream
+damage-names, build-labels and equipment-catalog files. The bundled DamageStats/assets/icons.zip is from the
+same upstream Damage Plugin. Game data remains the property of its developer and
+publisher. Source tables at the same AzurPromiliaData revision as Radar above.
+
+SpecialDormOutfit, Copyright (C) 2026 Lazarites. License: AGPL-3.0-only.
+Source: https://github.com/CabbirdAP/Cabbird/pull/144
+Includes outfit discovery code derived from DormOutfit by Sakuya (AGPL-3.0-only).
+Fitting and partition references are derived from Azur Promilia client assets.
+Game asset names and rights remain with their respective owners.
+See plugins/SpecialDormOutfit/NOTICE in the source tree or assets/NOTICE
+in the packaged plugin for the full attribution.

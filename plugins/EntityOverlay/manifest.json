@@ -5,7 +5,7 @@
   "author": "Cabbird / CarolBicsi",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
-  "description": "Entity boxes, names, distance, health, toughness, shiny kibo, world map markers and a filtered radar list.",
+  "description": "Entity boxes, names, distance, health, toughness, shiny kibo and world map markers.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -65,7 +65,6 @@
     "ui",
     "ui-window",
     "ui-overlay",
-    "ui-overlay-persistent",
     "configuration",
     "unity-entities",
     "unity-il2cpp",

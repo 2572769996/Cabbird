@@ -11,10 +11,8 @@ constexpr std::size_t kEntityLimit = 512;
 constexpr std::size_t kRowLimit = kEntityLimit + 256;
 struct Settings {
     int enabled{1}, boxes{1}, labels{1}, hideUnnamed{1}, showLocal{};
-    int distance{1}, lines{}, health{}, toughness{}, shiny{}, scannedKibo{}, mapMarkers{}, radar{};
+    int distance{1}, lines{}, health{}, toughness{}, shiny{}, mapMarkers{};
     std::array<int, 3> worldKinds{1, 1, 1};
-    std::string radarSearch;
-    float radarWidth{480}, radarHeight{620};
     std::array<int, 5> categories{1, 1, 1, 1, 1};
     float minimumDistance{}, maximumDistance{}, thickness{1.5f}, labelScale{1.6f};
     std::array<std::array<float, 4>, 5> colors{{{0.3f, 0.85f, 1, 1},
@@ -29,7 +27,7 @@ struct Settings {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, enabled, boxes, labels, hideUnnamed, showLocal, categories,
                                    minimumDistance, maximumDistance, thickness, labelScale, colors,
                                    labelColor, width, height, distance, lines, health, toughness, shiny,
-                                   scannedKibo, mapMarkers, radar, worldKinds, radarSearch, radarWidth, radarHeight)
+                                   mapMarkers, worldKinds)
 Json Schema() {
     auto schema = ObjectSchema({{"enabled", ToggleSchema()},
                          {"boxes", ToggleSchema()},
@@ -46,6 +44,7 @@ Json Schema() {
                          {"width", NumberSchema(100, 8192)},
                          {"height", NumberSchema(100, 8192)},
                          {"distance", ToggleSchema()}, {"lines", ToggleSchema()}, {"health", ToggleSchema()},
+                         // Accepted only on input so old files still load after the two plugins split.
                          {"toughness", ToggleSchema()}, {"shiny", ToggleSchema()}, {"scannedKibo", ToggleSchema()}, {"mapMarkers", ToggleSchema()},
                          {"radar", ToggleSchema()}, {"worldKinds", ArraySchema(3, ToggleSchema())},
                          {"radarSearch", {{"type", "string"}, {"maxLength", 127}}},
@@ -61,9 +60,8 @@ bool Valid(const Settings& s) {
         !Range(s.thickness, 1, 6) || !Range(s.labelScale, 0.6, 2) || !Range(s.width, 100, 8192) ||
         !Range(s.height, 100, 8192) || !InRange(s.labelColor, 0, 1) ||
         !Toggle(s.distance) || !Toggle(s.lines) || !Toggle(s.health) || !Toggle(s.toughness) ||
-        !Toggle(s.shiny) || !Toggle(s.scannedKibo) || !Toggle(s.mapMarkers) || !Toggle(s.radar) ||
-        !std::all_of(s.worldKinds.begin(), s.worldKinds.end(), Toggle) || s.radarSearch.size() > 127 ||
-        !Range(s.radarWidth, 100, 8192) || !Range(s.radarHeight, 100, 8192))
+        !Toggle(s.shiny) || !Toggle(s.mapMarkers) ||
+        !std::all_of(s.worldKinds.begin(), s.worldKinds.end(), Toggle))
         return false;
     return std::all_of(s.colors.begin(), s.colors.end(),
                        [](const auto& color) { return InRange(color, 0, 1); });
@@ -71,7 +69,7 @@ bool Valid(const Settings& s) {
 struct Row {
     CabbirdUnityEntityV1 entity{sizeof(entity)};
     std::array<char, 256> label{};
-    std::string caption, radarText;
+    std::string caption;
     entity_overlay::Detail detail;
     bool point{};
 };
@@ -91,7 +89,7 @@ struct Context {
     const CabbirdCoreServiceV1* core{};
     const CabbirdUiServiceV1* ui{};
     const CabbirdWindowServiceV1* windows{};
-    CabbirdGenerationHandleV1 window{}, radarWindow{};
+    CabbirdGenerationHandleV1 window{};
     const CabbirdUnityEntitiesServiceV1* entities{};
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
@@ -100,6 +98,7 @@ struct Context {
     struct CachedDetail {
         entity_overlay::Detail value;
         std::chrono::steady_clock::time_point refreshed;
+        bool visible{};
     };
     std::map<std::uint64_t, CachedDetail> detailCache;
     std::size_t detailCursor{};
@@ -109,13 +108,6 @@ struct Context {
     std::atomic<std::shared_ptr<const Settings>> display;
     std::atomic<std::shared_ptr<const Snapshot>> snapshot;
     std::array<LabelMeasure, kRowLimit> measurements;
-    std::vector<const Row*> radarRows;
-    std::shared_ptr<const Snapshot> radarSnapshot;
-    std::shared_ptr<const Settings> radarSettings;
-    std::string radarFilter;
-    std::chrono::steady_clock::time_point radarRefreshed{};
-    std::size_t radarPage{};
-    std::array<char, 128> radarSearch{};
     std::uint32_t readFailure{};
 };
 void LogFailure(Context& c, std::string_view message) noexcept {
@@ -156,7 +148,6 @@ CabbirdStatusV1 BindHotkeys(Context& c, const CabbirdHostApiV1* host) {
     toggle("toughness", "settings.toughness", "Draw toughness", &Settings::toughness);
     toggle("shiny", "settings.shiny", "Highlight shiny kibo", &Settings::shiny);
     toggle("map-objects", "settings.map", "Draw map objects", &Settings::mapMarkers);
-    toggle("radar", "settings.radar", "Show radar list", &Settings::radar);
     return c.hotkeys.Bind(host, c.text, std::move(entries));
 }
 
@@ -193,36 +184,20 @@ std::string Rounded(double value) {
     std::snprintf(result, sizeof(result), "%.0f", value);
     return result;
 }
-std::string Caption(Context& c, const Settings& s, const Row& row, bool radar) {
+std::string Caption(Context& c, const Settings& s, const Row& row) {
     std::string caption;
-    const auto append = [&](std::string value) {
+    const auto append = [&](std::string_view value) {
         if (!caption.empty()) caption += " / ";
         caption += value;
     };
-    if ((s.labels || radar) && row.entity.label_size) caption.assign(row.label.data(), row.entity.label_size);
+    if (s.labels && row.entity.label_size) caption.assign(row.label.data(), row.entity.label_size);
     if (s.shiny && row.detail.shiny) append("*");
     if (s.health && row.detail.hasHp)
         append(Format(c.text, "label.hp", "HP {0}", {Rounded(row.detail.hp)}));
     if (s.toughness && row.detail.hasWeakness)
         append(Format(c.text, "label.weakness", "W {0}", {Rounded(row.detail.weakness)}));
-    if ((s.distance || radar) && std::isfinite(row.entity.distance_meters))
+    if (s.distance && std::isfinite(row.entity.distance_meters))
         append(Format(c.text, "label.distance", "{0} m", {Rounded(row.entity.distance_meters)}));
-    if (s.scannedKibo) {
-        for (const auto& gene : row.detail.genes) {
-            const auto name = gene.name.empty()
-                ? Format(c.text, "label.gene_id", "Gene #{0}", {std::to_string(gene.id)}) : gene.name;
-            append(gene.level ? Format(c.text, "label.gene_level", "{0} Lv. {1}",
-                {name, std::to_string(gene.level)}) : name);
-        }
-        constexpr std::array ranks{"", "F", "E", "D", "C", "B", "A", "S", "SS", "SSS"};
-        for (const auto& aptitude : row.detail.aptitudes) {
-            const auto name = Format(c.text, "label.attribute_id", "Attribute #{0}", {std::to_string(aptitude.attribute)});
-            const auto rank = aptitude.rank < ranks.size() ? std::string(ranks[aptitude.rank]) : std::to_string(aptitude.rank);
-            const auto label = rank.empty() ? name : Format(c.text, "label.aptitude_rank", "{0} {1}", {name, rank});
-            append(aptitude.hasValue ? Format(c.text, "label.aptitude_value", "{0}: {1}",
-                {label, std::to_string(aptitude.value)}) : label);
-        }
-    }
     return caption;
 }
 struct DetailWork {
@@ -231,6 +206,9 @@ struct DetailWork {
     const Settings& settings;
     const double* camera;
 };
+bool HasProjection(const CabbirdUnityEntityV1& e) {
+    return (e.flags & CABBIRD_UNITY_ENTITY_V1_SCREEN_POINTS) && e.screen_point_mask == 0xff;
+}
 CabbirdStatusV1 CABBIRD_CALL ReadDetails(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
     auto& work = *static_cast<DetailWork*>(raw);
     auto& c = work.context;
@@ -242,9 +220,6 @@ CabbirdStatusV1 CABBIRD_CALL ReadDetails(void* raw, const CabbirdIl2CppApiV1* ap
         const auto now = std::chrono::steady_clock::now();
         const auto detailDeadline = now + std::chrono::milliseconds(1);
         bool detailFailed{};
-        std::set<std::uint64_t> live;
-        for (const auto& row : work.snapshot.rows) live.insert(row.entity.entity_id);
-        std::erase_if(c.detailCache, [&](const auto& item) { return !live.contains(item.first); });
         const auto count = work.snapshot.rows.size();
         for (std::size_t step{}; step < std::min<std::size_t>(count, 16); ++step) {
             if (step && std::chrono::steady_clock::now() >= detailDeadline) break;
@@ -255,8 +230,7 @@ CabbirdStatusV1 CABBIRD_CALL ReadDetails(void* raw, const CabbirdIl2CppApiV1* ap
             try {
                 Root data(runtime, reinterpret_cast<Object*>(static_cast<std::uintptr_t>(row.entity.entity_data)));
                 if (!data.get()) continue;
-                cached.value = c.details.Inspect(runtime, data.get(), s.health != 0, s.toughness != 0, s.shiny != 0,
-                    s.scannedKibo != 0);
+                cached.value = c.details.Inspect(runtime, data.get(), s.health != 0, s.toughness != 0, s.shiny != 0);
             } catch (const std::exception& error) {
                 detailFailed = true;
                 cached.value = {};
@@ -265,8 +239,14 @@ CabbirdStatusV1 CABBIRD_CALL ReadDetails(void* raw, const CabbirdIl2CppApiV1* ap
             cached.refreshed = now;
         }
         for (auto& row : work.snapshot.rows) {
-            if (const auto found = c.detailCache.find(row.entity.entity_id); found != c.detailCache.end())
+            if (const auto found = c.detailCache.find(row.entity.entity_id); found != c.detailCache.end()) {
+                found->second.visible = true;
                 row.detail = found->second.value;
+            }
+        }
+        for (auto it = c.detailCache.begin(); it != c.detailCache.end();) {
+            if (!it->second.visible) it = c.detailCache.erase(it);
+            else { it->second.visible = false; ++it; }
         }
         if (s.mapMarkers && work.snapshot.cameraValid) {
             c.details.ScanMap(runtime);
@@ -327,15 +307,17 @@ void DrawOverlay(Context& c) noexcept {
         const auto* ui = c.ui;
         const auto settings = c.display.load();
         const auto snapshot = c.snapshot.load();
-        if (!settings || !snapshot || !settings->enabled)
+        if (!settings || !snapshot || snapshot->rows.empty() || !settings->enabled)
             return;
         const auto& s = *settings;
         float viewportWidth{}, viewportHeight{};
         ui->overlay_viewport_size(ui->user, &viewportWidth, &viewportHeight);
         if (viewportWidth <= 0 || viewportHeight <= 0) return;
-        float fontWidth{}, fontHeight{};
-        ui->overlay_measure_text(ui->user, StringView("M"), 0, &fontWidth, &fontHeight);
-        const float fontSize = fontHeight * s.labelScale;
+        float fontSize{};
+        std::array<std::uint32_t, 5> colors{};
+        if (s.boxes || s.lines)
+            std::transform(s.colors.begin(), s.colors.end(), colors.begin(), Color);
+        const auto labelColor = Color(s.labelColor);
         for (std::size_t index = 0; index < snapshot->rows.size(); ++index) {
             const auto& row = snapshot->rows[index];
             const auto& e = row.entity;
@@ -356,15 +338,20 @@ void DrawOverlay(Context& c) noexcept {
                 left > viewportWidth || top > viewportHeight)
                 continue;
             if (s.boxes) {
-                const auto color = s.shiny && row.detail.shiny ? CABBIRD_RGBA_V1(255, 210, 70, 255) : Color(s.colors[kind]);
+                const auto color = s.shiny && row.detail.shiny ? CABBIRD_RGBA_V1(255, 210, 70, 255) : colors[kind];
                 ui->overlay_line(ui->user, left, top, right, top, color, s.thickness);
                 ui->overlay_line(ui->user, right, top, right, bottom, color, s.thickness);
                 ui->overlay_line(ui->user, right, bottom, left, bottom, color, s.thickness);
                 ui->overlay_line(ui->user, left, bottom, left, top, color, s.thickness);
             }
             if (s.lines) ui->overlay_line(ui->user, viewportWidth * 0.5f, viewportHeight,
-                (left + right) * 0.5f, bottom, Color(s.colors[kind]), s.thickness);
+                (left + right) * 0.5f, bottom, colors[kind], s.thickness);
             if (!row.caption.empty()) {
+                if (!fontSize) {
+                    float fontWidth{}, fontHeight{};
+                    ui->overlay_measure_text(ui->user, StringView("M"), 0, &fontWidth, &fontHeight);
+                    fontSize = fontHeight * s.labelScale;
+                }
                 auto& measure = c.measurements[index];
                 if (measure.fontSize != fontSize || measure.text != row.caption) {
                     ui->overlay_measure_text(ui->user, StringView(row.caption), fontSize,
@@ -372,9 +359,11 @@ void DrawOverlay(Context& c) noexcept {
                     measure.text = row.caption;
                     measure.fontSize = fontSize;
                 }
-                ui->overlay_text(ui->user, (left + right - measure.width) * 0.5f, top - measure.height - 2,
+                const float x = std::clamp((left + right - measure.width) * 0.5f, 0.f, std::max(0.f, viewportWidth - measure.width));
+                const float y = std::clamp(top - measure.height - 2, 0.f, std::max(0.f, viewportHeight - measure.height));
+                ui->overlay_text(ui->user, x, y,
                                  StringView(row.caption), s.shiny && row.detail.shiny ?
-                                     CABBIRD_RGBA_V1(255, 210, 70, 255) : Color(s.labelColor), fontSize);
+                                     CABBIRD_RGBA_V1(255, 210, 70, 255) : labelColor, fontSize);
             }
         }
     } catch (...) {
@@ -396,7 +385,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (!settings || !c.entities)
             return;
         std::uint32_t failure{};
-        const int want = settings->enabled && (settings->labels || settings->hideUnnamed || settings->radar);
+        const int want = settings->enabled && (settings->labels || settings->hideUnnamed);
         if (c.entities->set_want_labels) {
             const auto status = c.entities->set_want_labels(c.entities->user, want);
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_UNAVAILABLE &&
@@ -404,6 +393,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 failure = status.code;
         }
         if (!settings->enabled) {
+            c.detailCache.clear();
             c.snapshot.store({});
             return;
         }
@@ -412,7 +402,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         next->cameraValid =
             c.entities->camera_position && Succeeded(c.entities->camera_position(c.entities->user, camera));
         const auto count = std::min<std::size_t>(c.entities->entity_count(c.entities->user), kEntityLimit);
-        next->rows.reserve(kRowLimit);
+        next->rows.reserve(count + (settings->mapMarkers ? kRowLimit - kEntityLimit : 0));
         for (std::size_t index = 0; index < count; ++index) {
             Row row;
             const auto status = c.entities->entity_at(c.entities->user, static_cast<std::uint32_t>(index), &row.entity);
@@ -421,6 +411,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     failure = status.code;
                 continue;
             }
+            if (!HasProjection(row.entity)) continue;
+            row.entity.distance_meters = next->cameraValid
+                ? std::hypot(row.entity.bounds_center[0] - camera[0],
+                             row.entity.bounds_center[1] - camera[1],
+                             row.entity.bounds_center[2] - camera[2])
+                : std::numeric_limits<double>::quiet_NaN();
+            if (!Allowed(*settings, *next, row)) continue;
             const auto size = std::min<std::size_t>(row.entity.label_size, row.label.size() - 1);
             std::size_t copied = row.entity.label ? size : 0;
             // A bounded label must end at a UTF-8 character boundary.
@@ -431,24 +428,19 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 std::memcpy(row.label.data(), row.entity.label, copied);
             row.entity.label = nullptr;
             row.entity.label_size = static_cast<std::uint32_t>(copied);
-            row.entity.distance_meters = next->cameraValid
-                ? std::hypot(row.entity.bounds_center[0] - camera[0],
-                             row.entity.bounds_center[1] - camera[1],
-                             row.entity.bounds_center[2] - camera[2])
-                : std::numeric_limits<double>::quiet_NaN();
-            next->rows.push_back(row);
+            next->rows.push_back(std::move(row));
         }
-        if (c.il2cpp && (settings->health || settings->toughness || settings->shiny || settings->scannedKibo || settings->mapMarkers ||
+        if (c.il2cpp && (settings->health || settings->toughness || settings->shiny || settings->mapMarkers ||
                         !std::all_of(settings->worldKinds.begin(), settings->worldKinds.end(), [](int v) { return v != 0; }))) {
             DetailWork work{c, *next, *settings, camera};
             static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, ReadDetails, &work));
-        }
+        } else c.detailCache.clear();
         for (auto& row : next->rows) {
             // The Render snapshot owns plain text and numbers only
             row.entity.entity_data = 0;
             if (!Allowed(*settings, *next, row)) continue;
-            row.caption = Caption(c, *settings, row, false);
-            if (settings->radar) row.radarText = Caption(c, *settings, row, true);
+            const bool projected = HasProjection(row.entity);
+            if (projected) row.caption = Caption(c, *settings, row);
         }
         if (failure && failure != c.readFailure)
             LogFailure(c, Format(c.text, "error.snapshot", "Entity snapshot failed (status {0})", {std::to_string(failure)}));
@@ -478,12 +470,7 @@ void DrawContent(Context& c) {
     check("settings.health", "Draw health", s.health);
     check("settings.toughness", "Draw toughness", s.toughness);
     check("settings.shiny", "Highlight shiny kibo", s.shiny);
-    check("settings.scanned_kibo", "Show scanned Kibo details", s.scannedKibo);
     check("settings.map", "Draw map objects", s.mapMarkers);
-    const int oldRadar = s.radar;
-    check("settings.radar", "Show radar list", s.radar);
-    if (s.radar != oldRadar && c.radarWindow.id)
-        static_cast<void>(c.windows->set_open(c.windows->user, c.radarWindow, s.radar));
     check("settings.hide_unnamed", "Hide unnamed entities", s.hideUnnamed);
     check("settings.show_local", "Show controlled player", s.showLocal);
     ui->separator(ui->user);
@@ -520,78 +507,6 @@ void DrawContent(Context& c) {
     }
     c.hotkeys.Draw(ui);
 }
-void ClearRadarRows(Context& c) {
-    c.radarRows.clear();
-    c.radarSnapshot.reset();
-    c.radarSettings.reset();
-}
-void RefreshRadarRows(Context& c, const std::shared_ptr<const Snapshot>& snapshot,
-                      const std::shared_ptr<const Settings>& effective) {
-    constexpr auto refreshInterval = std::chrono::milliseconds(200);
-    const auto now = std::chrono::steady_clock::now();
-    if (c.radarSnapshot && c.radarSettings == effective && c.radarFilter == c.settings.radarSearch &&
-        now - c.radarRefreshed < refreshInterval) return;
-
-    ClearRadarRows(c);
-    c.radarFilter = c.settings.radarSearch;
-    c.radarRows.reserve(snapshot->rows.size());
-    for (const auto& row : snapshot->rows) {
-        if (Allowed(*effective, *snapshot, row) && (c.radarFilter.empty() ||
-            row.radarText.find(c.radarFilter) != std::string::npos)) c.radarRows.push_back(&row);
-    }
-    const auto sortDistance = [](const Row* row) {
-        const auto distance = row->entity.distance_meters;
-        return std::isfinite(distance) ? distance : std::numeric_limits<double>::infinity();
-    };
-    std::sort(c.radarRows.begin(), c.radarRows.end(), [&](const Row* first, const Row* second) {
-        const auto firstDistance = sortDistance(first);
-        const auto secondDistance = sortDistance(second);
-        // All rows are from the same snapshot vector. Keep its order for ties.
-        return firstDistance == secondDistance ? first < second : firstDistance < secondDistance;
-    });
-    c.radarSnapshot = snapshot;
-    c.radarSettings = effective;
-    c.radarRefreshed = now;
-}
-void DrawRadar(Context& c) {
-    auto& s = c.settings;
-    const auto effective = c.display.load();
-    const auto* ui = c.ui;
-    CabbirdWindowStateV1 state{sizeof(state)};
-    if (!c.radarWindow.id || !Succeeded(c.windows->state(c.windows->user, c.radarWindow, &state))) return;
-    if (!s.radar || !state.open) {
-        if (state.open) static_cast<void>(c.windows->set_open(c.windows->user, c.radarWindow, 0));
-        ClearRadarRows(c);
-        return;
-    }
-    const cabbird::plugins::automation::WindowFrame window(c.windows, c.radarWindow);
-    if (!window) return;
-    if (!effective || !effective->radar) return;
-    if (ui->input_text && ui->input_text(ui->user, StringView(c.text.Text("radar.search", "Search")),
-        c.radarSearch.data(), c.radarSearch.size(), 0)) {
-        s.radarSearch = c.radarSearch.data();
-        c.radarPage = 0;
-    }
-    const auto snapshot = c.snapshot.load();
-    if (!snapshot) {
-        ClearRadarRows(c);
-        return;
-    }
-    RefreshRadarRows(c, snapshot, effective);
-    const auto& rows = c.radarRows;
-    constexpr std::size_t pageSize = 64;
-    const auto pages = std::max<std::size_t>(1, (rows.size() + pageSize - 1) / pageSize);
-    c.radarPage = std::min(c.radarPage, pages - 1);
-    if (pages > 1 && ui->button_enabled) {
-        if (ui->button_enabled(ui->user, StringView(c.text.Text("radar.previous", "Previous")), 0, 0, c.radarPage > 0)) --c.radarPage;
-        if (ui->button_enabled(ui->user, StringView(c.text.Text("radar.next", "Next")), 0, 0, c.radarPage + 1 < pages)) ++c.radarPage;
-    }
-    ui->text(ui->user, StringView(Format(c.text, "radar.count", "{0} targets / Page {1} of {2}",
-        {std::to_string(rows.size()), std::to_string(c.radarPage + 1), std::to_string(pages)})));
-    const auto end = std::min(rows.size(), (c.radarPage + 1) * pageSize);
-    for (auto index = c.radarPage * pageSize; index < end; ++index)
-        ui->text(ui->user, StringView(rows[index]->radarText));
-}
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
@@ -599,7 +514,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             std::scoped_lock lock(c.settingsMutex);
             const auto before = c.settings;
             DrawContent(c);
-            DrawRadar(c);
             if (c.settings != before) {
                 if (!c.config.Queue(Json(c.settings)))
                     LogFailure(c, c.text.Text("error.save", "Could not save overlay settings"));
@@ -616,12 +530,13 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        if (ui && ui->struct_size >= offsetof(CabbirdUiServiceV1, item_hover_fraction)) c->ui = ui.get();
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         if (!UiAvailable(c->ui) || !c->ui->overlay_viewport_size || !c->ui->overlay_line ||
             !c->ui->overlay_measure_text || !c->ui->overlay_text || !c->windows ||
             !c->windows->register_window || !c->windows->release_window ||
-            !c->windows->begin || !c->windows->end || !c->windows->set_open || !c->windows->state)
+            !c->windows->begin || !c->windows->end || !c->windows->state)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto bound = c->config.Bind(host, "entity-overlay-settings", Schema());
         if (!Succeeded(bound))
@@ -647,7 +562,6 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (!Succeeded(status)) return status;
         status = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
         if (!Succeeded(status)) return status;
-        std::copy(c->settings.radarSearch.begin(), c->settings.radarSearch.end(), c->radarSearch.begin());
         c->display.store(std::make_shared<Settings>(c->settings));
         *output = c.release();
         return cabbird::sdk::Ok();
@@ -673,19 +587,8 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
             spec.default_open = 1;
             return c.windows->register_window(c.windows->user, &spec, &handle);
         };
-        auto status = registerWindow("entity-overlay", "window.title", "Entity Overlay",
+        return registerWindow("entity-overlay", "window.title", "Entity Overlay",
                                      c.settings.width, c.settings.height, c.window);
-        if (!Succeeded(status)) return status;
-        status = registerWindow("entity-radar", "radar.title", "Entity Radar",
-                                 c.settings.radarWidth, c.settings.radarHeight, c.radarWindow);
-        if (!Succeeded(status)) {
-            static_cast<void>(c.windows->release_window(c.windows->user, c.window));
-            c.window = {};
-            return status;
-        }
-        if (!c.settings.radar)
-            static_cast<void>(c.windows->set_open(c.windows->user, c.radarWindow, 0));
-        return cabbird::sdk::Ok();
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
@@ -693,11 +596,10 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        for (auto* handle : {&c.radarWindow, &c.window}) {
-            if (!handle->id) continue;
-            const auto status = c.windows->release_window(c.windows->user, *handle);
+        if (c.window.id) {
+            const auto status = c.windows->release_window(c.windows->user, c.window);
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
-            *handle = {};
+            c.window = {};
         }
         const bool hotkeysSaved = c.hotkeys.Stop();
         const bool saved = c.config.Stop();

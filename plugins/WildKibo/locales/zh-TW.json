@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "野生奇波屬性",
+    "plugin.description": "顯示已掃描野生奇波的個體資質、數值與天賦等級",
+    "range": "顯示距離（公尺）",
+    "scale": "卡片縮放",
+    "attributes": "六維資質",
+    "genes": "天賦與等級",
+    "nearest": "只顯示最近一隻",
+    "name": "野生奇波",
+    "scan.count": "視野內已辨識 {0} 隻",
+    "scan": "用遊戲掃描對準野生奇波，取得個體資質與天賦",
+    "distance": "{0} 公尺",
+    "label.gene_id": "遺傳詞條 #{0}",
+    "label.gene_level": "{0} {1} 級",
+    "label.attribute_id": "資質 #{0}",
+    "label.aptitude_rank": "{0} {1}",
+    "label.aptitude_value": "{0}：{1}"
+  }
+}

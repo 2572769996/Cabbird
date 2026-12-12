@@ -96,7 +96,8 @@ set_property(TARGET HomeKiboPlanner PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 cabbird_add_plugin(HomeAutomation
     SOURCES plugins/HomeAutomation/plugin.cpp
     MANIFEST plugins/HomeAutomation/manifest.json
-    PACKAGE_NAME HomeAutomation)
+    PACKAGE_NAME HomeAutomation
+    SHARED_ASSET plugins/shared/assets/names.json)
 target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomation PRIVATE /utf-8)
 
@@ -117,7 +118,8 @@ target_compile_options(DormOutfit PRIVATE /utf-8)
 cabbird_add_plugin(SpecialDormOutfit
     SOURCES plugins/SpecialDormOutfit/plugin.cpp
     MANIFEST plugins/SpecialDormOutfit/manifest.json
-    PACKAGE_NAME SpecialDormOutfit)
+    PACKAGE_NAME SpecialDormOutfit
+    SHARED_ASSET plugins/SpecialDormOutfit/NOTICE)
 target_link_libraries(SpecialDormOutfit PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(SpecialDormOutfit PRIVATE /utf-8)
 
@@ -189,6 +191,12 @@ if(WIN32)
     target_link_libraries(EntityOverlay PRIVATE bcrypt)
 endif()
 
+cabbird_add_plugin(WildKibo
+    SOURCES plugins/WildKibo/plugin.cpp
+    MANIFEST plugins/WildKibo/manifest.json
+    PACKAGE_NAME WildKibo)
+target_link_libraries(WildKibo PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(Radar
     SOURCES plugins/Radar/plugin.cpp
     MANIFEST plugins/Radar/manifest.json
@@ -229,10 +237,10 @@ cabbird_add_plugin(DamageReplay
 target_link_libraries(DamageReplay PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(DamageStats
-    SOURCES plugins/DamageStats/plugin.cpp plugins/DamageStats/encounter.cpp
+    SOURCES plugins/DamageStats/plugin.cpp plugins/DamageStats/encounter.cpp plugins/DamageStats/report_image.cpp
     MANIFEST plugins/DamageStats/manifest.json
     PACKAGE_NAME DamageStats)
-target_link_libraries(DamageStats PRIVATE nlohmann_json::nlohmann_json cabbird_miniz)
+target_link_libraries(DamageStats PRIVATE nlohmann_json::nlohmann_json cabbird_miniz gdiplus)
 target_compile_options(DamageStats PRIVATE /utf-8)
 
 cabbird_add_plugin(MoveSpeed
@@ -324,7 +332,14 @@ set_property(TARGET RarityScan PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 cabbird_add_plugin(Collectibles
     SOURCES plugins/Collectibles/plugin.cpp
     MANIFEST plugins/Collectibles/manifest.json
-    PACKAGE_NAME Collectibles)
+    PACKAGE_NAME Collectibles
+    SHARED_ASSET plugins/shared/assets/names.json)
+set(collectibles_manifest "${CMAKE_CURRENT_SOURCE_DIR}/plugins/Collectibles/manifest.json")
+file(READ "${collectibles_manifest}" collectibles_manifest_json)
+string(JSON collectibles_version GET "${collectibles_manifest_json}" version)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${collectibles_manifest}")
+target_compile_definitions(Collectibles PRIVATE
+    "CABBIRD_COLLECTIBLES_VERSION=\"${collectibles_version}\"")
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(BetterPose

@@ -85,7 +85,6 @@
     "ui",
     "ui-window",
     "ui-overlay",
-    "ui-overlay-persistent",
     "input",
     "memory-read",
     "unity-il2cpp",

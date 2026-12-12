@@ -14,7 +14,13 @@
 #include <nlohmann/json.hpp>
 
 namespace radar {
-enum class CategoryId { other, player, monster, npc, world, special, egg, daily, chest, astraxiom, puzzle, repair, wumi, challenge, book, tracked, count };
+enum class CategoryId { other, player, monster, npc, world, special, egg, daily, chest, astraxiom, puzzle, repair, wumi, challenge, book, tracked,
+    transfer, subTransfer, rebornDoor, crossing, areaLevel, buff, building,
+    elite, boss, monsterBoss, mythical, swarm, habitat, duelGroup,
+    duel, arena, dungeon, dynamicDungeon, dungeonBoss, task, taskNpc,
+    entrust, journey, photo, fishing, wood, ore, stone,
+    gem, fibre, berry, herb, flower, food, otherMaterial,
+    gather, ownPin, count };
 
 struct WorldTarget {
     CategoryId category{};
@@ -23,7 +29,23 @@ struct WorldTarget {
     double x{}, y{}, z{};
     std::string name;
     bool estimated{}, unplaced{};
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE(WorldTarget, category, id, member, x, y, z, name, estimated, unplaced)
+    std::uint32_t trait{};
+    std::uint32_t species{};
+    bool operator==(const WorldTarget&) const = default;
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_ONLY_SERIALIZE(WorldTarget, category, id, member, x, y, z, name, estimated, unplaced, trait, species)
+    friend void from_json(const nlohmann::json& row, WorldTarget& target) {
+        row.at("category").get_to(target.category);
+        row.at("id").get_to(target.id);
+        row.at("member").get_to(target.member);
+        row.at("x").get_to(target.x);
+        row.at("y").get_to(target.y);
+        row.at("z").get_to(target.z);
+        row.at("name").get_to(target.name);
+        row.at("estimated").get_to(target.estimated);
+        row.at("unplaced").get_to(target.unplaced);
+        target.trait = row.value("trait", std::uint32_t{});
+        target.species = row.value("species", std::uint32_t{});
+    }
 };
 
 // Map table parameters are separated by '|'; Handbook ID uses the exact key 30.
@@ -79,6 +101,8 @@ struct Frame {
     std::int32_t scene{};
     std::array<double, 3> origin{};
     std::vector<WorldTarget> targets;
+    bool origin_known{true};
+    std::uint32_t world_epoch{}; // In-memory packet replay boundary
     NLOHMANN_DEFINE_TYPE_INTRUSIVE(Frame, ms, scene, origin, targets)
 };
 
@@ -87,10 +111,14 @@ struct Recording {
     static constexpr std::size_t kTargetLimit = 600;
     static constexpr std::size_t kByteLimit = 4U * 1024U * 1024U;
     std::vector<Frame> frames;
+    bool incomplete{};
 
     void Add(Frame frame) {
         if (frames.size() >= kFrameLimit || (!frames.empty() && frame.ms <= frames.back().ms)) return;
-        if (frame.targets.size() > kTargetLimit) frame.targets.resize(kTargetLimit);
+        if (frame.targets.size() > kTargetLimit) {
+            incomplete = true;
+            frame.targets.resize(kTargetLimit);
+        }
         frames.push_back(std::move(frame));
     }
     [[nodiscard]] const Frame& At(std::uint32_t milliseconds) const {
@@ -99,31 +127,62 @@ struct Recording {
         return upper == frames.begin() ? frames.front() : *std::prev(upper);
     }
     std::string Encode() const {
-        auto json = nlohmann::json{{"schemaVersion", 1}, {"frames", frames}};
-        auto out = json.dump();
-        auto& rows = json["frames"];
-        while (out.size() > kByteLimit && rows.size() > 2) {
-            auto sparse = nlohmann::json::array();
-            for (std::size_t i = 0; i + 1 < rows.size(); i += 2) sparse.push_back(std::move(rows[i]));
-            sparse.push_back(std::move(rows.back()));
-            rows = std::move(sparse);
-            out = json.dump();
+        if (frames.empty()) throw std::runtime_error("Empty radar recording");
+        // Keep a single frame's JSON in memory. Null reuses the same slot of
+        // the preceding stored frame, never a slot from another scene.
+        for (std::size_t stride = 1; ; stride *= 2) {
+            std::string out = R"({"schemaVersion":2,"incomplete":)";
+            out += incomplete || stride > 1 ? "true" : "false";
+            out += R"(,"frames":[)";
+            const Frame* previous{};
+            for (std::size_t i = 0; i < frames.size(); ++i) {
+                if (i % stride && i + 1 != frames.size()) continue;
+                const auto& frame = frames[i];
+                auto targets = nlohmann::json::array();
+                for (std::size_t j = 0; j < frame.targets.size(); ++j) {
+                    if (previous && previous->scene == frame.scene && j < previous->targets.size() &&
+                        previous->targets[j] == frame.targets[j]) targets.push_back(nullptr);
+                    else targets.push_back(frame.targets[j]);
+                }
+                nlohmann::json row{{"ms",frame.ms},{"scene",frame.scene},{"origin",frame.origin},
+                                   {"origin_known",frame.origin_known}};
+                row["targets"] = std::move(targets);
+                if (previous) out.push_back(',');
+                out += row.dump();
+                if (out.size() + 2 > kByteLimit) break;
+                previous = &frame;
+            }
+            if (out.size() + 2 <= kByteLimit) { out += "]}"; return out; }
+            if (stride >= frames.size()) throw std::runtime_error("Radar recording exceeds storage limit");
         }
-        if (out.size() > kByteLimit) throw std::runtime_error("Radar recording exceeds storage limit");
-        return out;
     }
     static Recording Parse(std::string_view bytes) {
         if (bytes.size() > kByteLimit) throw std::runtime_error("Radar recording exceeds storage limit");
         const auto json = nlohmann::json::parse(bytes);
         const auto& rows = json.at("frames");
-        if (json.at("schemaVersion") != 1 || !rows.is_array() || rows.empty() || rows.size() > kFrameLimit)
+        const bool delta = json.at("schemaVersion") == 2;
+        if ((!delta && json.at("schemaVersion") != 1) || !rows.is_array() || rows.empty() || rows.size() > kFrameLimit)
             throw std::runtime_error("Radar recording header is invalid");
         Recording result;
+        result.incomplete = json.value("incomplete", false);
+        result.frames.reserve(rows.size());
         for (const auto& row : rows) {
             if (!row.at("ms").is_number_unsigned() || row.at("ms").get<std::uint64_t>() > 600000 ||
                 !row.at("targets").is_array() || row.at("targets").size() > kTargetLimit)
                 throw std::runtime_error("Radar frame is invalid");
-            auto frame = row.get<Frame>();
+            Frame frame;
+            row.at("ms").get_to(frame.ms);
+            row.at("scene").get_to(frame.scene);
+            row.at("origin").get_to(frame.origin);
+            frame.origin_known = row.value("origin_known", true);
+            frame.targets.reserve(row.at("targets").size());
+            for (const auto& value : row.at("targets")) {
+                if (delta && value.is_null()) {
+                    if (result.frames.empty() || frame.scene != result.frames.back().scene)
+                        throw std::runtime_error("Radar frame reference crosses scene boundary");
+                    frame.targets.push_back(result.frames.back().targets.at(frame.targets.size()));
+                } else frame.targets.push_back(value.get<WorldTarget>());
+            }
             const auto valid = [](double v) { return std::isfinite(v) && std::abs(v) <= 1e6; };
             if ((!result.frames.empty() && frame.ms <= result.frames.back().ms) ||
                 !std::all_of(frame.origin.begin(), frame.origin.end(), valid))

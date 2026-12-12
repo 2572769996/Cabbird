@@ -1,6 +1,7 @@
 #pragma once
 
 #include "radar_data.hpp"
+#include "radar_catalog.hpp"
 #include "cabbird/plugin_support/world_hud.hpp"
 
 #include <set>
@@ -36,8 +37,10 @@ class WorldReader {
 public:
     std::int32_t scene{};
     std::vector<WorldTarget> ready;
+    std::string ecology_error;
+    MapCatalog catalog;
 
-    void Step(const CabbirdIl2CppApiV2& api, Clock::time_point now) {
+    void Step(const CabbirdIl2CppApiV2& api, Clock::time_point now, std::uint64_t mask, const Watchlist* watch) {
         Runtime r(api, &metadata_);
         auto* world = managed::Static(r, managed::kWorld, "get_Instance", managed::kWorld);
         if (!world || !managed::Get<bool>(r, world, "get_inGame")) {
@@ -76,7 +79,10 @@ public:
             Reset(0);
         }
         if (current != scene) Reset(current);
-        if (now < next_) return;
+        if (now < next_) {
+            catalog.Step(r, Scene{scene, map, nullptr}, mask, watch);
+            return;
+        }
 
         const auto deadline = Clock::now() + std::chrono::microseconds(950);
         int budget = 20;
@@ -105,13 +111,18 @@ public:
                 const auto value = r.Enum(managed::kObjectKind, kind.name);
                 ids_ = managed::CopyIds(r, managed::MapIds(r, currentScene, value, dynamic_));
             }
-            while (cursor_ < ids_.size() && budget && Clock::now() < deadline) {
+            Object* plays{};
+            if (!dynamic_ && kind.group == CategoryId::challenge && !ids_.empty())
+                plays = FinishedPlays(r);
+            // If resolving the store used up this slice, advance one row anyway.
+            const auto first = cursor_;
+            while (cursor_ < ids_.size() && budget && (first == cursor_ || Clock::now() < deadline)) {
                 --budget;
                 const auto id = ids_[cursor_++];
                 if (id > 0) {
                     const auto group = dynamic_ && kind.group == CategoryId::chest && kind.name != "PuzzleChestItem"
                         ? CategoryId::daily : kind.group;
-                    ReadObject(r, currentScene, group, id, dynamic_);
+                    ReadObject(r, currentScene, group, id, dynamic_, plays);
                 }
             }
             if (cursor_ < ids_.size()) return;
@@ -121,14 +132,27 @@ public:
             else dynamic_ = true;
         }
         if (phase_ <= kinds.size()) return;
+        if (!budget || Clock::now() >= deadline) return;
+        try {
+            if (!ReadEcology(r, budget, deadline)) return;
+            ecology_error.clear();
+        } catch (const std::exception& error) {
+            ecology_error = error.what();
+        }
         ready.swap(pending_);
         pending_.clear();
         seen_.clear();
-        phase_ = 0;
+        phase_ = cursor_ = 0;
         next_ = now + std::chrono::seconds(3);
     }
 
+    std::string Progress() const {
+        return "Radar: phase=" + std::to_string(phase_) + " cursor=" + std::to_string(cursor_) +
+            "/" + std::to_string(ids_.size()) + " ready=" + std::to_string(ready.size()) + catalog.Progress();
+    }
+
     void Reset(std::int32_t current) {
+        if (scene != current) catalog = {};
         scene = current;
         ready = memory_.Restore(scene);
         pending_.clear();
@@ -140,6 +164,74 @@ public:
     }
 
 private:
+    struct EggReward {
+        std::int32_t id{};
+        std::string name;
+    };
+
+    EggReward ReadEggReward(Runtime& r, std::int32_t templateId) {
+        using namespace managed;
+        constexpr auto eventTemplate = "Azur.Gameplay.Table.TDWorldEepTemplate";
+        constexpr auto eventTable = "Azur.Gameplay.Table.TDWorldEepTemplateTable";
+        constexpr auto dropTable = "Azur.Gameplay.Table.TDDropTable";
+        constexpr auto dropRow = "Azur.Gameplay.Table.TDDrop";
+        constexpr auto eggTable = "Azur.Gameplay.Table.TDPetEggTable";
+        constexpr auto eggRow = "Azur.Gameplay.Table.TDPetEgg";
+        auto* data = TableRow(r, eventTable, eventTemplate, templateId);
+        if (!data || Get<std::int32_t>(r, data, "get_id") != templateId) return {};
+        auto* groups = Ref(r, data, "get_dropID", kIds);
+        if (!groups || Get<std::int32_t>(r, groups, "get_Count") != 1) return {};
+        auto zero = std::int32_t{};
+        auto group = Get<std::int32_t>(r, groups, "get_Item", kInt, {kInt}, {&zero});
+        if (group <= 0) return {};
+        const auto* listDropRows = r.Method(dropTable, "TryGetDropList", "System.Void", {kInt, kIds}, true);
+        auto* listClass = r.Api().il2cpp_class_from_type(r.Api().v1.il2cpp_method_get_param(listDropRows, 1));
+        auto* drops = r.New(listClass);
+        r.Invoke(listDropRows, nullptr, {&group, drops});
+        std::int32_t eggId{};
+        for (auto id : CopyIds(r, drops)) {
+            auto* row = TableRow(r, dropTable, dropRow, id);
+            if (!row || Get<std::int32_t>(r, row, "get_id") != id ||
+                Get<std::int32_t>(r, row, "get_dropId") != group) return {};
+            const auto item = Get<std::int32_t>(r, row, "get_itemId");
+            if (item <= 0 || (eggId && eggId != item)) return {};
+            eggId = item;
+        }
+        if (!eggId) return {};
+        auto* egg = TableRow(r, eggTable, eggRow, eggId);
+        return egg && Get<std::int32_t>(r, egg, "get_id") == eggId ? EggReward{eggId, Name(r, egg)} : EggReward{};
+    }
+
+    bool ReadEcology(Runtime& r, int& budget, Clock::time_point deadline) {
+        using namespace managed;
+        constexpr auto manager = "Azur.Gameplay.EEP.EEPManager";
+        constexpr auto unit = "Azur.Gameplay.EEP.EEPUnit";
+        constexpr auto units = "System.Collections.Generic.List<Azur.Gameplay.EEP.EEPUnit>";
+        constexpr auto dataType = "Azur.Gameplay.EEP.EEPCreateData";
+        constexpr auto points = "System.Collections.Generic.List<UnityEngine.Vector3>";
+        auto* eep = Static(r, kWorld, "get_EEPMgr", manager);
+        if (!eep) return true;
+        auto* running = Ref(r, eep, "GetRunningEEPUnits", units);
+        return !running || Visit(r, running, unit, budget, deadline, [&](Object* event) {
+            if (!Get<bool>(r, event, "get_isLoaded") || Get<bool>(r, event, "get_isEnded")) return;
+            auto* data = Ref(r, event, "get_createData", dataType);
+            if (!data) return;
+            const auto id = Get<std::int32_t>(r, data, "get_eepID");
+            const auto templateId = Get<std::int32_t>(r, data, "get_templateID");
+            if (id <= 0 || templateId <= 0) return;
+            auto* positions = Ref(r, data, "get_pointList", points);
+            if (!positions || Get<std::int32_t>(r, positions, "get_Count") != 3) return;
+            auto reward = egg_rewards_.find(templateId);
+            if (reward == egg_rewards_.end())
+                reward = egg_rewards_.emplace(templateId, ReadEggReward(r, templateId)).first;
+            if (!reward->second.id) return;
+            // Ecology egg templates place two parents before the egg.
+            auto eggIndex = std::int32_t{2};
+            const auto point = Get<Point>(r, positions, "get_Item", kVector, {kInt}, {&eggIndex});
+            Push(CategoryId::egg, id, point, reward->second.name, false, static_cast<std::uint32_t>(reward->second.id));
+        });
+    }
+
     template<class VisitRow>
     bool Visit(Runtime& r, Object* list, std::string_view element, int& budget, Clock::time_point deadline, VisitRow visit) {
         const auto count = managed::Get<std::int32_t>(r, list, "get_Count");
@@ -171,16 +263,38 @@ private:
             if (seen_.emplace(CategoryId::special, id, species).second)
                 pending_.push_back({CategoryId::special, static_cast<std::uint64_t>(id), species, 0, 0, 0,
                     std::move(name), false, true});
-        } else Push(CategoryId::special, id, point, std::move(name), false, species);
+        } else {
+            const auto before = pending_.size();
+            Push(CategoryId::special, id, point, std::move(name), false, species);
+            if (pending_.size() != before) pending_.back().species = species;
+        }
     }
 
-    void ReadObject(Runtime& r, const Scene& current, CategoryId category, std::int32_t id, bool dynamic) {
+    static Object* FinishedPlays(Runtime& r) {
+        using namespace managed;
+        constexpr auto manager = "Lens.Gameplay.UI.StoreManager";
+        constexpr auto store = "Lens.Gameplay.UI.PlayableStore";
+        const auto* instance = r.TryMethod(manager, "get_Instance", "@ref", {}, true);
+        if (!instance) return nullptr;
+        auto* owner = r.Invoke(instance, nullptr);
+        auto* dict = owner ? r.Ref(owner, "m_typeDict", "System.Collections.Generic.Dictionary<System.Type,Lens.Gameplay.UI.BaseStore>") : nullptr;
+        auto* type = r.SystemType(store);
+        if (!dict || !Get<bool>(r,dict,"ContainsKey",kBool,{"System.Type"},{type})) return nullptr;
+        auto* value = Ref(r,dict,"get_Item","Lens.Gameplay.UI.BaseStore",{"System.Type"},{type});
+        return value && r.TypeName(value) == store ? value : nullptr;
+    }
+
+    void ReadObject(Runtime& r, const Scene& current, CategoryId category, std::int32_t id, bool dynamic, Object* plays) {
         using namespace managed;
         auto* server = Ref(r, current.map, "GetServerData", kObjectData, {kInt}, {&id});
-        if (category != CategoryId::book && (server ? (!r.Read<bool>(server, "active", kBool) ||
-            r.Read<bool>(server, "complete", kBool)) : (dynamic ||
-                !Get<bool>(r, current.map, "IsObjectActive", kBool, {kInt}, {&id}) ||
-                 Get<bool>(r, current.map, "IsObjectComplete", kBool, {kInt}, {&id})))) return;
+        if (category != CategoryId::book) {
+            if (server) {
+                if (!r.Read<bool>(server,"active",kBool) || r.Read<bool>(server,"complete",kBool)) return;
+            } else if (dynamic || !Get<bool>(r,current.map,"IsObjectActive",kBool,{kInt},{&id})) return;
+            // A daily respawn has its own current server record. A completed
+            // static placement must not hide a newly created daily chest.
+            if (!dynamic && Get<bool>(r,current.map,"IsObjectComplete",kBool,{kInt},{&id})) return;
+        }
 
         Point point{};
         std::int32_t spawnerId{};
@@ -209,12 +323,23 @@ private:
                     static_cast<std::uint32_t>(book));
                 return;
             }
-            if (category == CategoryId::challenge || category == CategoryId::puzzle || category == CategoryId::repair ||
+            if (category == CategoryId::chest || category == CategoryId::challenge || category == CategoryId::puzzle || category == CategoryId::repair ||
                 category == CategoryId::wumi || category == CategoryId::astraxiom) {
                 bool currentMap = true;
                 constexpr auto owner = "Lens.Gameplay.UI.MiniMapTraceNodeOverlayFeature";
                 auto* complete = r.TryMethod(owner, "IsTraceWorldMapNodeComplete", kBool, {kMapRow, kInt, kBool}, true);
+                if (!complete) complete = r.TryMethod("Lens.Gameplay.UI.ModuleMainMiniMap",
+                    "IsTraceWorldMapNodeComplete", kBool, {kMapRow, kInt, kBool}, true);
                 if (complete && r.Value<bool>(r.Invoke(complete, nullptr, {r.Payload(row), &id, &currentMap}))) return;
+            }
+            if (category == CategoryId::challenge) {
+                const auto expand = Get<int>(r, row, "get_expandId");
+                if (expand > 0) {
+                    auto playId = static_cast<std::uint32_t>(expand);
+                    if (plays && Get<bool>(r, plays, "CheckIsCompleted", kBool, {"System.UInt32"}, {&playId})) return;
+                    auto* playable = TableRow(r, "Azur.Gameplay.Table.TDPlayableTable", "Azur.Gameplay.Table.TDPlayable", expand);
+                    if (playable && Get<int>(r, playable, "get_type") == 22) category = CategoryId::photo;
+                }
             }
             point = Get<Point>(r, row, "get_Position", kVector);
             spawnerId = Get<std::int32_t>(r, row, "get_spawnerId");
@@ -234,11 +359,84 @@ private:
     WorldIdentity identity_{};
     SceneMemory memory_;
     std::map<std::int32_t, std::string> names_;
+    std::map<std::int32_t, EggReward> egg_rewards_;
     std::set<std::tuple<CategoryId, std::int32_t, std::uint32_t>> seen_;
     std::vector<WorldTarget> pending_;
     std::vector<std::int32_t> ids_;
     std::size_t phase_{}, cursor_{};
     bool dynamic_{};
     Clock::time_point next_{};
+};
+
+class SpeciesReader {
+    static constexpr auto kPet = "Azur.Gameplay.Table.TDPet";
+    static constexpr auto kPetTable = "Azur.Gameplay.Table.TDPetTable";
+    static constexpr auto kEnemy = "Azur.Gameplay.Table.TDEnemy";
+public:
+    struct Live { std::uint32_t species{}, trait{}; };
+
+    Live Inspect(const CabbirdIl2CppApiV2& api, std::uint64_t address) {
+        using namespace managed;
+        Runtime r(api, &metadata_);
+        cabbird::plugins::native::Root data(r, reinterpret_cast<Object*>(static_cast<std::uintptr_t>(address)));
+        auto* object = data.Get();
+        if (!object) return {};
+        const auto type = r.TypeName(object);
+        const bool monster = type == "Lens.Gameplay.Modules.BigWorld.MonsterData";
+        if (!monster && type != "Lens.Gameplay.Modules.BigWorld.KiBoMonsterData") return {};
+        auto* enemy = Ref(r, object, "get_config", kEnemy);
+        if (!enemy || !Get<bool>(r, enemy, "CanCatchPet")) return {};
+        const auto id = Get<std::int32_t>(r, enemy, "GetBasePetId");
+        if (id <= 0) return {};
+        std::uint32_t trait{};
+        if (monster) {
+            constexpr auto special = "Lens.Gameplay.Modules.BigWorld.EMonsterSpecialType";
+            constexpr std::array names{"Color", "Flash", "FlashAndColor", "Colorful", "FlashAndColorful"};
+            auto* cls = r.Api().v1.il2cpp_object_get_class(object);
+            if (const auto* getSpecial = r.TryMethod(cls, "get_SpecialTypeParam", special)) {
+                if (!special_values_) {
+                    std::array<std::int32_t, names.size()> values{};
+                    for (std::size_t i = 0; i < names.size(); ++i) values[i] = r.Enum(special, names[i]);
+                    special_values_ = values;
+                }
+                const auto value = r.Value<std::int32_t>(r.Invoke(getSpecial, object), special);
+                const auto match = std::find(special_values_->begin(), special_values_->end(), value);
+                if (match != special_values_->end()) trait = static_cast<std::uint32_t>(match - special_values_->begin() + 1);
+            }
+        }
+        return {static_cast<std::uint32_t>(id), trait};
+    }
+
+    std::shared_ptr<const std::vector<Species>> ReadCatalog(const CabbirdIl2CppApiV2& api) {
+        using namespace managed;
+        Runtime r(api, &metadata_);
+        if (ids_.empty()) {
+            ids_ = TableIds(r, kPetTable);
+            std::erase_if(ids_, [](std::int32_t id) { return id <= 0; });
+            if (ids_.empty()) return {};
+            std::sort(ids_.begin(), ids_.end());
+            rows_.reserve(ids_.size());
+            return {};
+        }
+        const auto deadline = Clock::now() + std::chrono::microseconds(650);
+        for (unsigned n{}; n < 16 && cursor_ < ids_.size() && (n == 0 || Clock::now() < deadline); ++n) {
+            const auto id = ids_[cursor_++];
+            auto* row = TableRow(r, kPetTable, kPet, id);
+            if (!row || Get<std::int32_t>(r, row, "get_id") != id) continue;
+            auto name = Name(r, row);
+            if (name.empty()) continue;
+            auto elements = CopyIds(r, Ref(r, row, "get_element", kIds));
+            rows_.push_back({static_cast<std::uint32_t>(id), std::move(name), std::move(elements)});
+        }
+        if (cursor_ < ids_.size()) return {};
+        return std::make_shared<const std::vector<Species>>(std::move(rows_));
+    }
+
+private:
+    cabbird::plugins::native::Cache metadata_;
+    std::optional<std::array<std::int32_t, 5>> special_values_;
+    std::vector<std::int32_t> ids_;
+    std::vector<Species> rows_;
+    std::size_t cursor_{};
 };
 }  // namespace radar

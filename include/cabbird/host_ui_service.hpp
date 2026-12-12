@@ -24,6 +24,10 @@ void SetHostUiPluginDrawSuppressed(bool suppressed) noexcept;
 // Persistent overlays remain visible; saved window and menu states are unchanged.
 void SetHostUiAllHidden(bool hidden) noexcept;
 [[nodiscard]] bool HostUiAllHidden() noexcept;
+[[nodiscard]] bool ConsumeHostUiRestored() noexcept;
+// Internal begin_window option, consumed before forwarding flags to ImGui.
+inline constexpr std::uint32_t kPresentHostWindow = 1u << 30;
+[[nodiscard]] bool HostUiHasPresentedWindow() noexcept;
 void RequestHostUiManagementExpansion() noexcept;
 [[nodiscard]] bool ConsumeHostUiManagementExpansionRequest() noexcept;
 [[nodiscard]] bool HostUiMenusCaptureMouse() noexcept;

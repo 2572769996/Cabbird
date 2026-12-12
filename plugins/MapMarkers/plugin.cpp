@@ -628,10 +628,14 @@ void ReadNodeFields(void* raw) {
 // map, so the answer is the truth about the point.  Game domain only.
 bool NodeComplete(const Runtime& runtime, Object* row, std::int32_t worldMapId,
     bool currentScene) {
-    auto* klass = runtime.FindClassAnyImage("Lens.Gameplay.UI", "ModuleMainMiniMap");
-    if (!klass || !row) return false;
-    const auto* method = runtime.FindMethodBySignature(klass, "IsTraceWorldMapNodeComplete",
-        {"Azur.Gameplay.Table.TDWorldmap", "System.Int32", "System.Boolean"});
+    if (!row) return false;
+    const Method* method{};
+    for (const auto* owner : {"MiniMapTraceNodeOverlayFeature", "ModuleMainMiniMap"}) {
+        auto* klass = runtime.FindClassAnyImage("Lens.Gameplay.UI", owner);
+        if (klass) method = Static(runtime, klass, "IsTraceWorldMapNodeComplete",
+            {"Azur.Gameplay.Table.TDWorldmap", "System.Int32", "System.Boolean"}, "System.Boolean");
+        if (method) break;
+    }
     if (!method) return false;
     // The row is a value type, so it is given as its own data.
     auto* data = reinterpret_cast<void*>(runtime.Functions().il2cpp_object_unbox(row));
@@ -928,6 +932,7 @@ struct Context {
     std::atomic<std::int32_t> worldId_{0};
     // How long until the game is asked again which map the player is in.
     double worldPoll_{0.0};
+    std::size_t progressCursor_{};
     std::uint32_t mapId_{};
     // The lists whose system was not ready.
     bool mapNodeReadFailed_{};
@@ -3344,6 +3349,9 @@ void ReadViewpoints(const Runtime& runtime, Context& c) {
             const std::string name = c.text.Format("kind.photo_name", "Photo spot {0}", nameParts);
             Marker marker;
             marker.kind = kPhotoKind;
+            marker.expandId = expand;
+            marker.complete = NodeComplete(runtime, row, id, city == c.worldId_);
+            marker.hasProgress = marker.complete;
             marker.id = id;
             marker.worldMapId = id;
             marker.mapId = city;
@@ -4865,7 +4873,8 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
                     const auto found2 = c.progress_.find(id);
                     const bool done = found2 != c.progress_.end() && found2->second.second;
                     c.goalNode_[id] = nodeId;
-                    c.nodeDone_[nodeId] = done;
+                    auto& completed = c.nodeDone_[nodeId];
+                    completed = completed || done;
                 }
                 return true;
             });
@@ -4877,7 +4886,7 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
             const auto found = c.nodeDone_.find(marker.worldMapId);
             if (found == c.nodeDone_.end()) continue;
             marker.hasProgress = true;
-            marker.complete = found->second;
+            marker.complete = marker.complete || found->second;
         }
         // The goals that count by kind and by area.  Such a goal covers every
         // point of that kind in that area, so a goal that is done finishes all
@@ -5123,40 +5132,6 @@ void ReadPanel(const Runtime& runtime, Context& c) {
                 }
             }
         }
-    }
-}
-
-// The sprite of the icon of a marker.
-//
-// The map shows a goal that is finished with another picture, so the picture
-// of the icon tells the finished ones from the rest.
-
-// Which goals are finished.
-//
-// The map shows a goal that is finished with another picture, so within one
-// kind the goals that stand out are the finished ones.
-void MarkFinished(Context& c) {
-    std::map<std::int32_t, std::map<std::string, std::uint32_t>> counts;
-    std::map<std::int32_t, std::uint32_t> totals;
-    for (const auto& marker : c.markers_) {
-        ++counts[marker.kind][marker.icon];
-        ++totals[marker.kind];
-    }
-    for (auto& marker : c.markers_) {
-        const auto found = counts.find(marker.kind);
-        if (found == counts.end() || found->second.size() < 2) continue;
-        // The picture the kind shows by itself.
-        std::string usual;
-        std::uint32_t most = 0;
-        for (const auto& [icon, number] : found->second) {
-            if (number > most) { most = number; usual = icon; }
-        }
-        // Only when the kind shares one picture can the other one mean a
-        // finished goal.
-        if (most * 5 < totals[marker.kind] * 4) continue;
-        if (marker.icon == usual) continue;
-        marker.complete = true;
-        marker.hasProgress = true;
     }
 }
 
@@ -5838,6 +5813,11 @@ Walk Scan(const Runtime& runtime, Context& c) {
         if (worldId > 0) c.worldId_.store(worldId);
         c.markers_.clear();
         c.kinds_.clear();
+        c.progressCursor_ = 0;
+        c.finishedPlays_.clear();
+        c.progress_.clear();
+        c.nodeDone_.clear();
+        c.goalNode_.clear();
         c.scanSeenNodes_.clear();
         c.nodeCursorKind_ = kSievingFirst;
         c.nodeCursorIndex_ = 0;
@@ -5904,11 +5884,11 @@ Walk Scan(const Runtime& runtime, Context& c) {
         }
         c.markers_ = std::move(unique);
         AssignAreas(c);
-        MarkFinished(c);
         ReadProgress(runtime, c);
         ReadFinishedPlayables(runtime, c);
         for (auto& marker : c.markers_) {
-            if (marker.expandId && c.finishedPlays_.count(static_cast<std::uint32_t>(marker.expandId))) {
+            if ((marker.kind == 22 || marker.kind == kPhotoKind) &&
+                marker.expandId && c.finishedPlays_.count(static_cast<std::uint32_t>(marker.expandId))) {
                 marker.complete = true;
                 marker.hasProgress = true;
             }
@@ -5926,7 +5906,8 @@ Walk Scan(const Runtime& runtime, Context& c) {
         for (; c.scanCompleteIndex_ < c.markers_.size() && budget > 0;
              ++c.scanCompleteIndex_, --budget) {
             auto& marker = c.markers_[c.scanCompleteIndex_];
-            if (marker.complete || !map) continue;
+            // Object IDs are local to a map. A different map may reuse the same ID.
+            if (marker.complete || !map || marker.mapId != c.worldId_) continue;
             const auto done = [&](std::int32_t id) {
                 if (!id) return false;
                 if (ObjectComplete(runtime, map, id)) return true;
@@ -6690,24 +6671,56 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
     } catch (...) {}
 }
 
+struct ProgressPoll {
+    Context& context;
+    std::int32_t world{};
+    bool changed{};
+};
+
+// A normal scan populates the full list. Between scans only recheck outstanding
+// goals in the current map. Keep the original rows for the optional history view.
 CabbirdStatusV1 CABBIRD_CALL WorldWork(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     try {
-        *static_cast<std::int32_t*>(raw) = CurrentWorldId(Runtime(api->v1));
+        auto& poll = *static_cast<ProgressPoll*>(raw);
+        auto& c = poll.context;
+        const Runtime runtime(api->v1);
+        poll.world = CurrentWorldId(runtime);
+        if (poll.world <= 0 || c.phase_ != Phase::Ready || c.pickupRunActive.load() || c.markers_.empty()) return Ok();
+        auto* map = MapService(runtime);
+        if (!map) return Ok();
+        auto budget = static_cast<std::size_t>(kMarkerBudget);
+        for (auto left = c.markers_.size(); left && budget; --left) {
+            if (c.progressCursor_ >= c.markers_.size()) c.progressCursor_ = 0;
+            auto& marker = c.markers_[c.progressCursor_++];
+            if (marker.mapId != poll.world || marker.complete) continue;
+            switch (marker.kind) {
+            case 22: case 23: case 25: case 90: case kPhotoKind: case kChestKind: break;
+            default: continue;
+            }
+            auto id = marker.worldMapId > 0 ? marker.worldMapId : marker.id;
+            if (id <= 0) continue;
+            --budget;
+            bool done{}, active{};
+            const auto known = ServerState(runtime, map, id, done, active);
+            if (marker.daily && known) {
+                if (!done) continue;
+            } else if (!done && !ObjectComplete(runtime, map, id)) continue;
+            marker.complete = true;
+            marker.hasProgress = true;
+            poll.changed = true;
+        }
         return Ok();
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
 }
 
-// Asks the game which map the player is in, or zero when the game does not say.
-//
-// The scan reads the map once, and the player can change the map after it. The
-// list is made again when the map is another one.
 std::int32_t RefreshWorld(Context& c) {
-    std::int32_t world{};
-    if (!Succeeded(c.il2cppV2->with_runtime_v2(c.il2cppV2->user, WorldWork, &world))) return 0;
-    if (world > 0 && c.worldId_.exchange(world) != world && c.phase_ == Phase::Ready) Publish(c);
-    return world;
+    ProgressPoll poll{c};
+    if (!Succeeded(c.il2cppV2->with_runtime_v2(c.il2cppV2->user, WorldWork, &poll))) return 0;
+    if (poll.world > 0 && (c.worldId_.exchange(poll.world) != poll.world || poll.changed) &&
+        c.phase_ == Phase::Ready) Publish(c);
+    return poll.world;
 }
 
 // The player is moved to a place of the map the player is in. The host does it
@@ -6797,9 +6810,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         // A run of the pickups moves the player too, so it ends the way to a
         // marker of another map.
         if (c.pickupRunRequested.load()) CancelCrossMap(c);
-        // The map is read when the player asks for it with the refresh
-        // button, and once when the plugin starts. The traced targets are
-        // read when the player asks for them.
+        // Full scans run on startup and manual refresh. The world poll updates completion between scans.
         if (c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning || c.tracedRequested.load() ||
             c.crossMapBusy.load() || c.crossMapRequested.load() ||
             c.pickupRunActive.load() || c.pickupRunRequested.load()) {

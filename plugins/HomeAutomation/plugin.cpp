@@ -2,6 +2,7 @@
 // The host owns scheduling, configuration, windows and the game-thread runtime
 #include "cabbird/plugin_support/automation.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
+#include "cabbird/plugin_support/home_names.hpp"
 #include "home_native.hpp"
 #include "reward_mute.hpp"
 #include "mill_panel.hpp"
@@ -30,7 +31,7 @@ struct Context {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
     Localizer text;
     ConfigStore config;
-    ConfigStore muteConfig;  // a schema of its own: the one above requires every key, so a new key would drop the saved settings
+    ConfigStore muteConfig;  // its own file: an older version would reject a new key in the settings above
     FeatureHotkeys hotkeys;
     cabbird::plugins::native::Cache metadata;
     cabbird::plugins::home::State native;
@@ -50,6 +51,7 @@ struct Context {
     std::chrono::steady_clock::time_point next;
     bool initialized{};
     std::string lastError, muteError;
+    std::chrono::steady_clock::time_point muteCheck{};  // when the hooks are looked at again
 };
 
 void SetToggle(Context& c, bool Settings::* member, bool value, bool transient) {
@@ -63,9 +65,10 @@ void SetToggle(Context& c, bool Settings::* member, bool value, bool transient) 
 
 void SetMute(Context& c, bool value, bool transient) {
     c.muteRewards.store(value);
+    if (!value) cabbird::plugins::home::MuteWindow::Close();  // also while a hotkey holds it off
     if (transient) return;
     c.muteSetting.store(value);
-    if (!value) cabbird::plugins::home::MuteWindow::Close();
+    if (!value) c.muteFailed.store(false);
     c.muteConfig.Queue(Json{{"mute", value}});
 }
 
@@ -109,13 +112,24 @@ void Failure(Context& c, std::string_view detail) noexcept {
 }
 
 // A hook that cannot be set only costs the windows; the claiming goes on.
-void MuteRewards(Context& c, cabbird::plugins::native::Runtime& runtime) noexcept {
+// The hooks are set before anything is claimed, and released again once the setting is off.
+void PrepareMute(Context& c, cabbird::plugins::native::Runtime& runtime, bool mute) noexcept {
     try {
+        if (!mute) {
+            if (c.mute.Live()) static_cast<void>(c.mute.Stop());
+            c.muteCheck = {};
+            return;
+        }
+        // Not every tick: a method missing on this client is looked up again after a while only.
+        const auto now = std::chrono::steady_clock::now();
+        if (now < c.muteCheck) return;
+        c.muteCheck = now + std::chrono::seconds(5);
         try {
-            c.mute.Arm(runtime);
+            c.mute.Install(runtime);
             c.muteFailed.store(false);
             c.muteError.clear();
         } catch (const std::exception& e) {
+            c.muteCheck = now + std::chrono::seconds(30);
             c.muteFailed.store(true);
             if (c.muteError == e.what()) return;
             c.muteError = e.what();
@@ -137,9 +151,14 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         const bool inventory = c.inventoryRequested.exchange(false);
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+        const bool mute = c.muteRewards.load();
+        PrepareMute(c, runtime, mute);
         const auto reading = cabbird::plugins::home::Tick(runtime, c.native, settings,
-            static_cast<std::uint64_t>(now), farm, collect, inventory, c.visible.load(), c.muteRewards.load(),
-            [&] { MuteRewards(c, runtime); });
+            static_cast<std::uint64_t>(now), farm, collect, inventory, c.visible.load(), mute);
+        if (!reading.notice.empty()) {
+            const auto message = "HomeAutomation: " + reading.notice;
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
+        }
         c.initialized = c.native.owner != 0;
         c.lastError.clear();
         { std::scoped_lock lock(c.mutex); c.reading = reading; }
@@ -169,7 +188,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         c.hotkeys.Update();
         bool active;
         { std::scoped_lock lock(c.mutex); active = c.effective.Active(); }
-        if (!active && !c.visible.load() && !c.collectRequested.load() && !c.farmRequested.load() && !c.inventoryRequested.load()) return;
+        if (!active && !c.visible.load() && !c.collectRequested.load() && !c.farmRequested.load() &&
+            !c.inventoryRequested.load() && !(c.mute.Live() && !c.muteRewards.load())) return;
         const auto now = std::chrono::steady_clock::now();
         if (now < c.next) return;
         c.next = now + std::chrono::milliseconds(400);
@@ -181,14 +201,17 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.running.store(false);
-        if (!c.hotkeys.ReleaseHolds()) return Status(CABBIRD_STATUS_V1_FAILED);
+        // Every part is cleaned up, even after one of them failed.
+        const bool holds = c.hotkeys.ReleaseHolds();
         c.collectRequested.store(false); c.farmRequested.store(false); c.inventoryRequested.store(false);
-        if (!c.mute.Stop()) return Status(CABBIRD_STATUS_V1_FAILED);
-        c.native.Clear();
-        c.mill.Cleanup();
-        c.workshop.Cleanup();
+        const bool hooks = c.mute.Stop();
+        bool parts = true;
+        const auto clean = [&](auto&& step) { try { step(); } catch (...) { parts = false; } };
+        clean([&] { c.native.Clear(); });
+        clean([&] { c.mill.Cleanup(); });
+        clean([&] { c.workshop.Cleanup(); });
         c.initialized = false;
-        return Ok();
+        return holds && hooks && parts ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 
@@ -217,8 +240,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             std::int32_t mute = c.muteSetting.load();
             if (ui->checkbox(ui->user, StringView(c.text.Text("settings.mute", "No reward windows when claiming")), &mute))
                 SetMute(c, mute != 0, false);
-            if (mute && c.muteFailed.load())
+            if (mute && c.muteFailed.load()) {
                 ui->text(ui->user, StringView(c.text.Text("mute.failed", "Reward windows cannot be muted; check the log")));
+            } else if (mute) {
+                const auto blocked = std::to_string(cabbird::plugins::home::MuteWindow::Blocked());
+                const std::string_view argument[]{blocked};
+                ui->text(ui->user, StringView(c.text.Format("mute.count", "Reward windows muted: {0}", argument)));
+            }
             if (ui->button_enabled(ui->user, StringView(c.text.Text("action.farm", "Water, harvest and replant")), 0, 0, reading.valid))
                 c.farmRequested.store(true);
             if (ui->button_enabled(ui->user, StringView(c.text.Text("action.collect", "Collect home rewards")), 0, 0, reading.valid))
@@ -364,6 +392,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation"), StringView("Home Automation"),
-        StringView("Cabbird / Sakuya / CarolBicsi"), StringView("1.3.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Cabbird / Sakuya / Compeador / CarolBicsi"), StringView("1.3.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

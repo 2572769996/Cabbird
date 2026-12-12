@@ -252,7 +252,7 @@ bool MatchesTarget(const Context& c, const Json& row, const Settings& settings, 
             if (settings.rareOnly && !row.value("rare", false)) return false;
         } else if (settings.hideDone) {
             const auto done = row.find("completed");
-            if (done == row.end() || !done->is_boolean() || done->get<bool>()) return false;
+            if (done == row.end() || !done->is_boolean() || !Available(row)) return false;
         }
     }
     if (foldedFilter.empty()) return true;
@@ -321,12 +321,13 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
         const auto* settings=&c.effective;
         const auto selection = settings->Selection();
         const auto player=ReadPlayer(c.player);
+        const bool playerReady=PlayerValid(player);
+        const bool dungeonFarmTicked=playerReady&&
+            access.Boolean(access.StaticCall("Lens.Gameplay.UI.Util.GameUtil","IsInDungeon"));
         const auto intent=c.intent.exchange(nullptr);
-        const bool dungeon=access.Boolean(access.StaticCall("Lens.Gameplay.UI.Util.GameUtil","IsInDungeon"));
-        const bool dungeonFarmTicked=dungeon&&PlayerValid(player);
         // Keep native dungeon rewards active without skipping the shared puzzle/minigame tick.
         if(dungeonFarmTicked)c.farm.TickDungeon(access);
-        auto* map = PlayerValid(player) ? access.Map() : nullptr;
+        auto* map = playerReady ? access.Map() : nullptr;
         if (!map || !access.Boolean(access.Get(map, "IsScenePrepared"))) {
             // Either stop control counts here: the explorer intent, or the collection panel's Stop, which
             // Farm::Tick never sees while the scene is unavailable.
@@ -476,7 +477,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui = sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        // Only the prefix through button_selected is used here.
+        if (ui && ui->struct_size >= offsetof(CabbirdUiServiceV1, item_hover_fraction)) c->ui = ui.get();
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         const auto extended = sdk::Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
         c->il2cpp2 = extended && extended->struct_size >= sizeof(*extended.get()) ? extended.get() : nullptr;

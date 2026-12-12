@@ -1,6 +1,6 @@
 #pragma once
 
-// Chinese names for home items, eggs and recipes, keyed by game id. The game's own names follow the
+// Shared Chinese names for home items, eggs and recipes, keyed by game id. The game's own names follow the
 // client language, so a Japanese client shows Japanese names; when the plugin UI is Chinese these
 // names replace them. assets/names.json: {"zh-CN"|"zh-TW": {"item"|"egg"|"recipe": {id: name}}}.
 #include <nlohmann/json.hpp>

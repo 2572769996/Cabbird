@@ -11,6 +11,7 @@
     "tab.home": "家園",
     "tab.uni": "尤尼商店",
     "settings.keep": "保留至少",
-    "settings.balance": "{0}，剩餘 {1}"
+    "settings.balance": "{0}，剩餘 {1}",
+    "settings.balance_only": "剩餘 {0}"
   }
 }

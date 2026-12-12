@@ -20,6 +20,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LookSettings,enabled,skinTone,op
 struct Settings{bool enabled{true},interfaceModels{true},inertiaEnabled{true};std::map<std::string,LookSettings> looks;};
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings,enabled,interfaceModels,inertiaEnabled,looks)
 struct Outfit{std::string key,characterKey,character,outfitKey,outfit;int hero{},unit{};std::vector<int> groups;};
+struct ProfileJob {int unit{};std::filesystem::path garment,partition,skin;std::atomic<int> phase{};special_dorm::GarmentProfile garmentData;special_dorm::PartitionProfile partitionData;special_dorm::SkinProfile skinData;std::string error;};
+struct InterfaceSource {special_dorm::ManagedRef object;special_dorm::RetargetSpec spec;};
 struct HeroRow{int hero{},worldUnit{},dormUnit{};};
 struct UiLabels {
  std::array<std::string,2> section;
@@ -37,13 +39,16 @@ struct UiStatus {std::array<char,4096> error{},detail{};};
 struct Context{
  explicit Context(const CabbirdHostApiV1* host):text(host){}Localizer text;ConfigStore config;
  std::vector<Outfit> outfits;special_dorm::DisplayRetarget retarget;special_dorm::MeshPartitions partitions;special_dorm::OpacitySupport opacity;
- std::map<int,std::unique_ptr<special_dorm::SkinToneSupport>> skins;native::Cache metadata;
+ std::map<int,std::unique_ptr<special_dorm::SkinToneSupport>> skins;std::map<int,std::unique_ptr<ProfileJob>> profiles;native::Cache metadata;
+ std::vector<InterfaceSource> interfaces;Clock::time_point nextInterfaceScan{};const CabbirdSchedulerServiceV1* scheduler{};
  const CabbirdCoreServiceV1* core{};const CabbirdIl2CppServiceV2* il2cpp{};const CabbirdUnityPlayerServiceV1* player{};const CabbirdWindowServiceV1* windows{};const CabbirdGameLifecycleServiceV1* lifecycle{};
  CabbirdGenerationHandleV1 window{},cleanup{};std::atomic_bool running{},armed{},dirty{},rebuild{},appearanceDirty{};bool worldReady{};
  // settings / labels / expansion belong to Render; requested / applied belong to Game.
  Settings settings,requested,applied;
  std::vector<UiLabels> labels;std::vector<unsigned char> expanded;
- std::array<std::string,2> globalTitles;
+ std::array<std::string,2> globalTitles,troubleshootingTitles;
+ std::string troubleshootingText;
+ bool troubleshootingExpanded{};
  std::array<std::string,4> globalLabels;
  bool globalExpanded{true};
  special_dorm::UiMailbox<UiEdits> edits;
@@ -87,7 +92,7 @@ std::string UnitPath(special_dorm::Runtime& r,int unit,bool preview) {
     native::Require(!path.empty(),"Model path is empty");
     if(!path.starts_with("Assets/"))path="Assets/ResourcesAssets/"+path;
     if(preview) {
-        const auto leaf=path.substr(path.find_last_of('/')+1);
+        const auto leaf=special_dorm::LeafName(path);
         const auto pv="Assets/Program/Avatar/PV/Prefab/"+leaf;
         auto* symbol=r.Invoke(r.Method("Azur.Core.MMap.VString","AssetPathToExistedVString","Azur.Core.MMap.VString",{"System.String"},true),nullptr,{r.String(pv)});
         if(r.Read<int>(symbol,"<key>k__BackingField","System.Int32")>0)path=pv;
@@ -95,10 +100,11 @@ std::string UnitPath(special_dorm::Runtime& r,int unit,bool preview) {
     return path;
 }
 std::string PrefabName(const std::string& path) {
-    const auto start=path.find_last_of('/')+1;
-    return path.substr(start,path.size()-start-7);
+    auto name=special_dorm::LeafName(path);
+    native::Require(name.ends_with(".prefab")&&name.size()>7,"Unexpected model prefab path");
+    name.resize(name.size()-7);return name;
 }
-std::vector<special_dorm::RetargetSpec> FindSources(special_dorm::Runtime& r,const Settings& settings,const std::vector<HeroRow>& rows,const std::set<Object*>& owned) {
+std::vector<special_dorm::RetargetSpec> FindSources(special_dorm::Runtime& r,Context& c,const Settings& settings,const std::vector<HeroRow>& rows,const std::set<Object*>& owned) {
     std::vector<special_dorm::RetargetSpec> result;
     if(!settings.enabled)return result;
     std::map<int,const HeroRow*> selected;
@@ -132,6 +138,16 @@ std::vector<special_dorm::RetargetSpec> FindSources(special_dorm::Runtime& r,con
         }
     }
     if(settings.interfaceModels) {
+        const auto now=Clock::now();
+        if(now<c.nextInterfaceScan){
+            for(auto& cached:c.interfaces){auto spec=cached.spec;spec.source=cached.object.Get(r);
+                if(!special_dorm::Alive(r,spec.source)||owned.contains(spec.source)||!selected.contains(spec.hero))continue;
+                auto* go=Call(r,spec.source,"get_gameObject","UnityEngine.GameObject");
+                if(r.Value<bool>(Call(r,go,"get_activeInHierarchy","System.Boolean")))result.push_back(std::move(spec));
+            }
+            return result;
+        }
+        c.nextInterfaceScan=now+std::chrono::milliseconds(1500);c.interfaces.clear();
         bool inactive=false;
         auto* avatars=r.Invoke(r.Method("UnityEngine.Object","FindObjectsOfType","UnityEngine.Object[]",{"System.Type","System.Boolean"},true),nullptr,
             {r.SystemType("Lens.Gameplay.Managers.CostumeChangeManager.BiologyAvatar"),&inactive});
@@ -143,7 +159,8 @@ std::vector<special_dorm::RetargetSpec> FindSources(special_dorm::Runtime& r,con
             for(const auto& [hero,row]:selected) {
                 const auto source=UnitPath(r,row->worldUnit,true),name=PrefabName(source);
                 if(actual!=name && actual!=name+"(Clone)")continue;
-                result.push_back({-std::abs(Int(r,avatar,"GetInstanceID"))-32,hero,row->dormUnit,avatar,source,UnitPath(r,row->dormUnit,true)});break;
+                special_dorm::RetargetSpec spec{-std::abs(Int(r,avatar,"GetInstanceID"))-32,hero,row->dormUnit,avatar,source,UnitPath(r,row->dormUnit,true)};
+                c.interfaces.push_back({special_dorm::ManagedRef(r,avatar),spec});result.push_back(std::move(spec));break;
             }
         }
     }
@@ -173,28 +190,64 @@ void ConsumeEdits(Context& c){
   c.processedApplyRevision=edit.applyRevision;
   c.applied.enabled=edit.activateEnabled;c.applied.interfaceModels=edit.activateInterfaces;c.applied.inertiaEnabled=edit.activateInertia;
   for(std::size_t i=0;i<c.outfits.size();++i)c.applied.looks[c.outfits[i].key]=edit.activateLooks[i];
+  for(auto& [unit,job]:c.profiles)if(job->phase.load(std::memory_order_acquire)==3){job->error.clear();job->phase.store(0,std::memory_order_release);}
   c.armed.store(true);c.rebuild.store(true);c.dirty.store(true);
  }
  // Appearance edits remain live; a selection changed after Apply waits for the next click.
  for(const auto& [key,look]:c.requested.looks){c.applied.looks[key].opacity=look.opacity;c.applied.looks[key].skinTone=look.skinTone;}
  c.appearanceDirty.store(true);
 }
-void ClearAppearance(Context& c,special_dorm::Runtime& r){for(auto& [unit,skin]:c.skins)skin->Clear(r);c.opacity.Clear(r);c.partitions.Clear(r);}
+void ClearAppearance(Context& c,special_dorm::Runtime& r){special_dorm::CleanupBatch cleanup;for(auto& [unit,skin]:c.skins)cleanup.Step([&]{skin->Clear(r);});cleanup.Step([&]{c.opacity.Clear(r);});cleanup.Step([&]{c.partitions.Clear(r);});cleanup.Finish();}
 void ApplyAppearance(Context& c,special_dorm::Runtime& r,const Settings& settings){
- auto displays=c.retarget.Displays(r);c.partitions.Update(r,displays,[&]{c.opacity.Clear(r);});std::map<int,std::array<float,4>> levels;
- for(const auto& outfit:c.outfits){auto it=settings.looks.find(outfit.key);if(it==settings.looks.end())continue;levels[outfit.unit]=it->second.opacity;auto skin=c.skins.find(outfit.unit);if(skin!=c.skins.end())skin->second->Update(r,displays,it->second.skinTone,it->second.opacity[1],it->second.opacity[2]);}
+ try{auto displays=c.retarget.Displays(r);c.partitions.Update(r,displays,[&]{c.opacity.Clear(r);});std::map<int,std::array<float,4>> levels;
+ for(const auto& outfit:c.outfits){auto it=settings.looks.find(outfit.key);if(it==settings.looks.end())continue;levels[outfit.unit]=it->second.opacity;auto skin=c.skins.find(outfit.unit);if(skin!=c.skins.end())skin->second->Update(r,displays,it->second.skinTone);}
  c.opacity.Update(r,displays,levels);
+ }catch(...){auto failure=std::current_exception();special_dorm::CleanupBatch cleanup;cleanup.Step([&]{ClearAppearance(c,r);});cleanup.Step([&]{c.retarget.Clear(r);});try{cleanup.Finish();}catch(...){Log(c,CABBIRD_CORE_LOG_LEVEL_V1_WARNING,"Appearance rollback requires cleanup retry");}c.armed.store(false);std::rethrow_exception(failure);}
+}
+// Worker owns parsing; a release/acquire phase publishes only compact C++ data.
+// Host scheduler leases are drained before Stop/Unload, as for ConfigSaveQueue.
+void CABBIRD_CALL LoadOutfitRules(void* raw,CabbirdGenerationHandleV1)noexcept{
+ auto& job=*static_cast<ProfileJob*>(raw);
+ try{auto read=[&](const std::filesystem::path& path){std::ifstream file(path,std::ios::binary);native::Require(bool(file),"Outfit rule file unavailable: "+path.filename().string());auto data=Json::from_cbor(file);native::Require(data.value("schemaVersion",0)==1&&data.at("unit").get<int>()==job.unit,"Outfit rule schema/unit differs from selected outfit");return data;};
+  job.garmentData=special_dorm::GarmentProfile::Parse(read(job.garment));
+  job.partitionData=special_dorm::PartitionProfile::Parse(read(job.partition));
+  job.skinData=special_dorm::SkinProfile::Parse(read(job.skin));job.phase.store(2,std::memory_order_release);
+ }catch(const std::exception& e){job.error=e.what();job.phase.store(3,std::memory_order_release);}catch(...){job.error="Outfit rules could not be loaded";job.phase.store(3,std::memory_order_release);}
+}
+bool EnsureProfiles(Context& c){bool ready=true;if(!c.applied.enabled)return true;
+ for(const auto& outfit:c.outfits){auto look=c.applied.looks.find(outfit.key);if(look==c.applied.looks.end()||!look->second.enabled)continue;auto& job=*c.profiles.at(outfit.unit);int phase=job.phase.load(std::memory_order_acquire);
+  if(phase==0){job.phase.store(1,std::memory_order_release);CabbirdGenerationHandleV1 task{};auto status=c.scheduler->schedule(c.scheduler->user,0,LoadOutfitRules,&job,&task);if(!Succeeded(status)||!task.id){job.phase.store(0,std::memory_order_release);Fail(c,"Could not schedule outfit rule loading");}ready=false;}
+  else if(phase==1)ready=false;
+  else if(phase==3){Fail(c,job.error);ready=false;}
+  else if(phase==2){c.retarget.garmentProfiles[outfit.unit]=std::move(job.garmentData);c.partitions.profiles[outfit.unit]=std::move(job.partitionData);auto skin=std::make_unique<special_dorm::SkinToneSupport>();skin->profile=std::move(job.skinData);c.skins[outfit.unit]=std::move(skin);job.phase.store(4,std::memory_order_release);}
+ }
+ return ready;
+}
+void DropInactiveProfiles(Context& c){
+ if(c.retarget.Count()||c.partitions.Count()||c.opacity.Count())return;for(const auto& [id,skin]:c.skins)if(skin->Count())return;
+ c.retarget.garmentProfiles.clear();c.partitions.profiles.clear();c.skins.clear();
+ for(auto& [id,ptr]:c.profiles){auto& job=*ptr;int phase=job.phase.load(std::memory_order_acquire);if(phase==2||phase==4){job.garmentData={};job.partitionData={};job.skinData={};job.phase.store(0,std::memory_order_release);}}
+ c.interfaces.clear();c.nextInterfaceScan={};
 }
 CabbirdStatusV1 CABBIRD_CALL AppearanceWork(void* raw,const CabbirdIl2CppApiV2* api)noexcept{
  auto& c=*static_cast<Context*>(raw);try{native::Require(api,"Game runtime unavailable");special_dorm::Runtime r(*api,&c.metadata,c.il2cpp);const auto& settings=c.applied;ApplyAppearance(c,r,settings);Snapshot(c);return Ok();}catch(const std::exception& e){Fail(c,e.what());return Status(CABBIRD_STATUS_V1_FAILED);}catch(...){return Status(CABBIRD_STATUS_V1_FAILED);}
 }
 CabbirdStatusV1 CABBIRD_CALL Work(void* raw,const CabbirdIl2CppApiV2* api)noexcept{auto& c=*static_cast<Context*>(raw);try{
  native::Require(api,"Game runtime unavailable");special_dorm::Runtime r(*api,&c.metadata,c.il2cpp);const auto& settings=c.applied;
- if(c.rebuild.exchange(false)){ClearAppearance(c,r);c.retarget.Clear(r);}
- auto rows=ReadSelected(r,c,settings);auto wanted=FindSources(r,settings,rows,c.retarget.OwnedAvatars(r));c.retarget.inertiaEnabled=settings.inertiaEnabled;c.retarget.Reconcile(r,wanted);c.retarget.Tick(r);
- ApplyAppearance(c,r,settings);if(!c.error.empty()){c.error.clear();PublishStatus(c);}Snapshot(c);return Ok();
+ if(c.rebuild.exchange(false)){special_dorm::CleanupBatch cleanup;cleanup.Step([&]{ClearAppearance(c,r);});cleanup.Step([&]{c.retarget.Clear(r);});cleanup.Finish();c.interfaces.clear();c.nextInterfaceScan={};}
+ auto rows=ReadSelected(r,c,settings);auto wanted=FindSources(r,c,settings,rows,c.retarget.OwnedAvatars(r));c.retarget.inertiaEnabled=settings.inertiaEnabled;c.retarget.Reconcile(r,wanted);c.retarget.Tick(r);
+ ApplyAppearance(c,r,settings);if(!settings.enabled)DropInactiveProfiles(c);if(!c.error.empty()){c.error.clear();PublishStatus(c);}Snapshot(c);return Ok();
  }catch(const std::exception& ex){Fail(c,ex.what());return Status(CABBIRD_STATUS_V1_UNAVAILABLE);}catch(...){Fail(c,"Special dorm display update failed");return Status(CABBIRD_STATUS_V1_FAILED);}}
-void CABBIRD_CALL Update(void* raw,double)noexcept{auto& c=*static_cast<Context*>(raw);try{if(!c.running.load())return;ConsumeEdits(c);if(!c.armed.load())return;if(!c.worldReady){if(!PlayerValid(ReadPlayer(c.player)))return;c.worldReady=true;}if(c.appearanceDirty.exchange(false)&&!(c.rebuild.load()&&c.dirty.load()))static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user,AppearanceWork,&c));auto now=Clock::now();if(!c.dirty.exchange(false)&&now<c.next)return;c.next=now+std::chrono::milliseconds(c.retarget.Pending()?100:1500);static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user,Work,&c));}catch(...){}}
+void CABBIRD_CALL Update(void* raw,double)noexcept{auto& c=*static_cast<Context*>(raw);try{
+ if(!c.running.load())return;ConsumeEdits(c);if(!c.armed.load())return;
+ const bool selected=c.applied.enabled&&std::any_of(c.applied.looks.begin(),c.applied.looks.end(),[](const auto& look){return look.second.enabled;});
+ if(!selected&&!c.rebuild.load()&&!c.retarget.Count()){c.appearanceDirty.store(false);DropInactiveProfiles(c);return;}
+ if(!c.worldReady){if(!PlayerValid(ReadPlayer(c.player)))return;c.worldReady=true;}
+ if(!EnsureProfiles(c))return;
+ if(c.appearanceDirty.exchange(false)&&!(c.rebuild.load()&&c.dirty.load())&&c.retarget.Count())static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user,AppearanceWork,&c));
+ auto now=Clock::now();if(!c.dirty.exchange(false)&&now<c.next)return;c.next=now+std::chrono::milliseconds(c.retarget.Pending()?100:1500);
+ static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user,Work,&c));
+ }catch(const std::exception& e){Fail(c,e.what());}catch(...){}}
 bool Section(const CabbirdUiServiceV1* ui,const std::array<std::string,2>& titles,bool open){
  if(ui->button(ui->user,cabbird::sdk::StringView(titles[open?1:0]),-1,0))open=!open;
  return open;
@@ -208,6 +261,11 @@ void CABBIRD_CALL Draw(void* raw,const CabbirdUiServiceV1* ui)noexcept{auto& c=*
  c.status.Receive();const auto& status=c.status.Read();
  if(status.error[0])ui->text(ui->user,StringView(status.error.data()));
  if(status.detail[0])ui->text(ui->user,StringView(status.detail.data()));
+ c.troubleshootingExpanded=Section(ui,c.troubleshootingTitles,c.troubleshootingExpanded);
+ if(c.troubleshootingExpanded){
+  if(ui->struct_size>=offsetof(CabbirdUiServiceV1,text_wrapped)+sizeof(ui->text_wrapped)&&ui->text_wrapped)ui->text_wrapped(ui->user,StringView(c.troubleshootingText));
+  else ui->text(ui->user,StringView(c.troubleshootingText));
+ }
  c.globalExpanded=Section(ui,c.globalTitles,c.globalExpanded);
  if(c.globalExpanded){
   int enabled=settings.enabled,interfaces=settings.interfaceModels,inertia=settings.inertiaEnabled;
@@ -240,12 +298,14 @@ void CABBIRD_CALL Draw(void* raw,const CabbirdUiServiceV1* ui)noexcept{auto& c=*
 void PrepareUi(Context& c){
  auto titles=[](const std::string& label,const std::string& id){return std::array<std::string,2>{label+"  \xE2\x96\xB8###"+id,label+"  \xE2\x96\xBE###"+id};};
  c.globalTitles=titles(c.text.Text("global.title","Global settings"),"special-global");
+ c.troubleshootingTitles=titles(c.text.Text("troubleshooting.title","Troubleshooting"),"special-troubleshooting");
+ c.troubleshootingText=c.text.Text("troubleshooting.help","If models appear distorted or abnormal, first try disabling DormOutfit. If the issue persists or an unknown error occurs, contact DC/@1yuz3._ in the Cabbird Discord server and attach Cabbird\\logs\\cabbird-runtime.jsonl from the launcher directory.");
  c.globalLabels={c.text.Text("action.apply","Apply / rebuild selected outfits"),c.text.Text("global.enabled","Enable special dorm outfits"),c.text.Text("global.interfaces","Include character UI / PV models"),c.text.Text("global.inertia","Garment inertia and external motion")};
  const char* keys[]{"opacity.sleeves","opacity.coat","opacity.underwear","opacity.stockings"};
  const char* labels[]{"Lace sleeves opacity","Outer outfit and decorations opacity","Underwear opacity","Stockings opacity"};
  for(const auto& outfit:c.outfits){UiLabels ui;auto character=c.text.Text(outfit.characterKey,outfit.character),look=c.text.Text(outfit.outfitKey,outfit.outfit);std::string_view args[]{character,look};ui.section=titles(c.text.Format("outfit.section","{0} - {1}",args),"outfit-"+outfit.key);
   ui.enabled=c.text.Text("outfit.enabled","Apply this outfit")+"###enabled-"+outfit.key;
-  ui.tone=c.text.Text("outfit.skin","Blend baked garment colors")+"###skin-"+outfit.key;
+  ui.tone=c.text.Text("outfit.skin","Local skin tone override")+"###skin-"+outfit.key;
   for(int group:outfit.groups)ui.opacity[group]=c.text.Text(keys[group],labels[group])+"###opacity-"+outfit.key+"-"+std::to_string(group);
   c.labels.push_back(std::move(ui));
  }
@@ -253,16 +313,18 @@ void PrepareUi(Context& c){
  c.activation.looks.resize(c.outfits.size());
  c.edits.Initialize([&](UiEdits& edit){edit.looks.resize(c.outfits.size());edit.activateLooks.resize(c.outfits.size());});
 }
-CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw,const CabbirdIl2CppApiV2* api)noexcept{auto& c=*static_cast<Context*>(raw);try{native::Require(api,"Cleanup runtime unavailable");special_dorm::Runtime r(*api,&c.metadata,c.il2cpp);ClearAppearance(c,r);c.retarget.Shutdown(r);return Ok();}catch(...){return Status(CABBIRD_STATUS_V1_FAILED);}}
+CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw,const CabbirdIl2CppApiV2* api)noexcept{auto& c=*static_cast<Context*>(raw);try{native::Require(api,"Cleanup runtime unavailable");special_dorm::Runtime r(*api,&c.metadata,c.il2cpp);special_dorm::CleanupBatch cleanup;cleanup.Step([&]{ClearAppearance(c,r);});cleanup.Step([&]{c.retarget.Shutdown(r);});cleanup.Finish();return Ok();}catch(...){return Status(CABBIRD_STATUS_V1_FAILED);}}
 CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw)noexcept{auto& c=*static_cast<Context*>(raw);bool skins=false;for(const auto& [id,skin]:c.skins)skins|=skin->Count()!=0;if(!c.retarget.RequiresCleanup()&&!c.partitions.Count()&&!c.opacity.Count()&&!skins)return Ok();return c.il2cpp->with_runtime_v2(c.il2cpp->user,CleanupRuntime,&c);}
 CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host,void** output)noexcept{if(!host||!output)return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);*output=nullptr;try{
  auto c=std::make_unique<Context>(host);c->core=Query<CabbirdCoreServiceV1>(host,CABBIRD_CORE_SERVICE_V1_ID);auto invocation=cabbird::sdk::Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID,2);c->il2cpp=invocation&&invocation.get()->struct_size>=sizeof(CabbirdIl2CppServiceV2)?invocation.get():nullptr;c->player=Query<CabbirdUnityPlayerServiceV1>(host,CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);c->windows=Query<CabbirdWindowServiceV1>(host,CABBIRD_WINDOW_SERVICE_V1_ID);c->lifecycle=Query<CabbirdGameLifecycleServiceV1>(host,CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);auto* hooks=Query<CabbirdUnityMethodHookServiceV1>(host,CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
  if(!c->core||!c->core->log||!c->core->plugin_directory||!c->il2cpp||!c->il2cpp->with_runtime_v2||!c->il2cpp->release_handles||!c->player||!c->player->snapshot||!c->windows||!c->windows->register_window||!c->windows->release_window||!c->windows->begin||!c->windows->end||!c->lifecycle||!c->lifecycle->register_stop_cleanup||!c->lifecycle->unregister_stop_cleanup||!hooks||!hooks->create||!hooks->refresh||!hooks->release||!hooks->begin_callback||!hooks->end_callback||!hooks->with_runtime)return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
- c->retarget.Bind(hooks,c->il2cpp);auto* context=c.get();auto logger=[context](const std::string& line){Log(*context,CABBIRD_CORE_LOG_LEVEL_V1_INFO,"SpecialDormOutfit: "+line);};c->retarget.activeEntity=[context](){const auto player=ReadPlayer(context->player);return PlayerValid(player)?player.entity_id:std::uint64_t{0};};c->retarget.log=logger;c->partitions.log=logger;c->retarget.afterPose=[context](special_dorm::Runtime& r){for(auto& [id,skin]:context->skins)skin->Refresh(r);context->partitions.Verify(r);Snapshot(*context);};
+ c->scheduler=Query<CabbirdSchedulerServiceV1>(host,CABBIRD_SCHEDULER_SERVICE_V1_ID);if(!c->scheduler||!c->scheduler->schedule)return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+ c->retarget.Bind(hooks,c->il2cpp);auto* context=c.get();auto logger=[context](const std::string& line){Log(*context,CABBIRD_CORE_LOG_LEVEL_V1_INFO,"SpecialDormOutfit: "+line);};c->retarget.activeEntity=[context](){const auto player=ReadPlayer(context->player);return PlayerValid(player)?player.entity_id:std::uint64_t{0};};c->retarget.log=logger;c->partitions.log=logger;c->retarget.afterPose=[context](special_dorm::Runtime& r){for(auto& [id,skin]:context->skins)skin->Refresh(r);context->partitions.AfterPose(r);Snapshot(*context);};
  std::size_t size{};auto status=c->core->plugin_directory(c->core->user,nullptr,&size);if(!Succeeded(status)&&status.code!=CABBIRD_STATUS_V1_BUFFER_TOO_SMALL)return status;std::string directory(size,'\0');status=c->core->plugin_directory(c->core->user,directory.data(),&size);if(!Succeeded(status))return status;while(!directory.empty()&&directory.back()=='\0')directory.pop_back();auto assets=std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(directory.data()),directory.size()))/"assets";
  auto read=[&](const std::string& file){std::ifstream input(assets/file);native::Require(bool(input),"Outfit data unavailable: "+file);return Json::parse(input);};auto roster=read("outfits.json");std::set<int> heroes,units;
  for(const auto& row:roster.at("outfits")){Outfit outfit{row.at("key"),row.at("characterKey"),row.at("character"),row.at("outfitKey"),row.at("outfit"),row.at("hero"),row.at("unit"),row.at("groups").get<std::vector<int>>()};native::Require(heroes.insert(outfit.hero).second&&units.insert(outfit.unit).second,"Duplicate special outfit entry");for(int group:outfit.groups)native::Require(group>=0&&group<4,"Invalid outfit opacity group");
-  c->retarget.garmentProfiles[outfit.unit]=read(row.at("garment"));auto partition=read(row.at("partition"));for(auto& rule:partition.at("rules")){rule["mesh"]=read(rule.at("meshData"));for(auto& part:rule.at("parts"))if(part.contains("meshData"))part["mesh"]=read(part.at("meshData"));}c->partitions.profiles[outfit.unit]=std::move(partition);c->opacity.rendererGroups[outfit.unit]=row.at("opacityGroups").get<std::map<std::string,int>>();auto skin=std::make_unique<special_dorm::SkinToneSupport>();skin->profile=read(row.at("skin"));c->skins.emplace(outfit.unit,std::move(skin));c->outfits.push_back(std::move(outfit));
+  auto job=std::make_unique<ProfileJob>();job->unit=outfit.unit;job->garment=assets/row.at("garment").get<std::string>();job->partition=assets/row.at("partition").get<std::string>();job->skin=assets/row.at("skin").get<std::string>();c->profiles.emplace(outfit.unit,std::move(job));
+  c->opacity.rendererGroups[outfit.unit]=row.at("opacityGroups").get<std::map<std::string,int>>();c->outfits.push_back(std::move(outfit));
  }
  c->retarget.tailProfile=read("tail-motion.json");
  Json lookSchema={{"type","object"},{"properties",{{"enabled",{{"type","boolean"}}},{"skinTone",{{"type","boolean"}}},{"opacity",{{"type","array"},{"minItems",4},{"maxItems",4},{"items",{{"type","number"},{"minimum",0},{"maximum",100}}}}}}}};

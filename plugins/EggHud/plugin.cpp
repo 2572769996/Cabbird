@@ -8,11 +8,73 @@ constexpr auto kEggRow = "Azur.Gameplay.Table.TDPetEgg";
 constexpr auto kEggTable = "Azur.Gameplay.Table.TDPetEggTable";
 constexpr auto kSpawnerRow = "Azur.Gameplay.Table.TDWorldSpawner";
 constexpr auto kDynamicRow = "Azur.Gameplay.Table.WorldMapObjCfgData";
+constexpr auto kPetRow = "Azur.Gameplay.Table.TDPet";
 
-struct Style { std::string name; int quality{}; bool special{}; };
+struct Style { std::string name; int quality{}; bool special{}; std::string icon; };
+struct EggTemplate { int quality{}, element{}, pet{}; std::string icon; };
+
+void MergeLoadedEgg(std::vector<Mark>& marks, std::int32_t id, Point point, const Style& style) {
+    const auto match = std::find_if(marks.begin(), marks.end(), [id](const auto& mark) { return mark.id == id; });
+    if (match == marks.end()) {
+        marks.push_back({id, point, style.name, 0, 0, style.quality, false, style.special, style.icon});
+        return;
+    }
+    match->position = point;
+    match->estimated = false;
+    if (!style.name.empty()) match->name = style.name;
+    if (style.quality) match->quality = style.quality;
+    if (!style.icon.empty()) match->icon = style.icon;
+    match->special |= style.special;
+}
+
+std::optional<Point> EggPosition(std::optional<Point> loaded, std::optional<Point> born,
+                                 std::optional<Point> configured) {
+    if (loaded && Valid(*loaded)) return loaded;
+    if (born && Valid(*born)) return born;
+    return configured && Valid(*configured) ? configured : std::nullopt;
+}
+
+// Localized spawn labels in world_spawner, including the JP separator and notes.
+std::string_view TrimEgg(std::string_view value) {
+    const auto first = value.find_first_not_of(" \t\r\n");
+    return first == value.npos ? std::string_view{} :
+        value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+struct EggLabel {
+    std::string_view suffix, shortName;
+    bool element{};
+};
+
+EggLabel ParseEggLabel(std::string_view name) {
+    using namespace std::string_view_literals;
+    for (auto word : {"\u5947\u6ce2\u86cb"sv, "\u30ad\u30dc\u306e\u30bf\u30de\u30b4"sv}) {
+        const auto marker = name.find(word);
+        if (marker == name.npos) continue;
+        auto tail = TrimEgg(name.substr(marker + word.size()));
+        for (auto sep : {"-"sv, "\uff0d"sv, "\u2014"sv, "\u30fb"sv}) {
+            if (!tail.starts_with(sep)) continue;
+            tail.remove_prefix(sep.size());
+            tail = TrimEgg(tail.substr(0, std::min(tail.find('('), tail.find("\uff08"))));
+            auto shortName = tail;
+            for (auto end : {"\u7684\u86cb"sv, "\u86cb"sv}) {
+                if (shortName.ends_with(end)) { shortName.remove_suffix(end.size()); break; }
+            }
+            auto attribute = shortName;
+            for (auto end : {"\u5c5e\u6027"sv, "\u5c6c\u6027"sv}) {
+                if (attribute.ends_with(end)) { attribute.remove_suffix(end.size()); break; }
+            }
+            constexpr std::array elements{"\u6c34"sv,"\u706b"sv,"\u6697"sv,"\u51b0"sv,"\u98ce"sv,"\u98a8"sv,
+                "\u6728"sv,"\u8349"sv,"\u5730"sv,"\u571f"sv,"\u96f7"sv,"\u5149"sv,"\u95c7"sv,"\u6c37"sv};
+            return {tail, shortName, std::find(elements.begin(), elements.end(), attribute) != elements.end()};
+        }
+    }
+    return {};
+}
 
 // These are game strings, not UI labels: only the prefix before the egg name counts.
 bool IsSpecial(std::string_view name) {
+    name = TrimEgg(name);
     constexpr std::string_view prefixes[]{
         "\u72EC\u7279\u306A", "\u8F1D\u304F", "\u8B0E\u306E",
         "\u5947\u7279", "\u7A00\u6709", "\u73CD\u7A00", "\u7F55\u89C1", "\u7F55\u898B",
@@ -33,97 +95,167 @@ public:
 
     static std::string Title(const cabbird::sdk::Localizer& text) { return text.Text("window.title", "Wild Egg HUD"); }
     static std::string RangeLabel(const cabbird::sdk::Localizer& text) { return text.Text("range.label", "Range (m)"); }
+    static std::string FontLabel(const cabbird::sdk::Localizer& text) { return text.Text("font.label", "Label size (%)"); }
+    static std::string IconLabel(const cabbird::sdk::Localizer& text) { return text.Text("icons.label", "Show portraits and egg icons"); }
     static std::string DebugLabel(const cabbird::sdk::Localizer& text) { return text.Text("debug.label", "Log scan results"); }
+    static std::string Summary(const cabbird::sdk::Localizer& text, const Display& display) {
+        return Format(text, "scan.visible", "In range: {0} / Available: {1} / Completed points: {2}",
+            {std::to_string(display.rows.size()), std::to_string(display.records), std::to_string(display.completedPoints)});
+    }
     static std::uint32_t Color(const Mark& mark) {
         constexpr std::array<std::uint32_t, 7> color{0xffc2b5abu, 0xfff5f2f0u, 0xff94ed7au, 0xffffc46bu,
             0xffff94c7u, 0xff4dc4ffu, 0xff6b78ffu};
         return color[static_cast<std::size_t>(std::clamp(mark.quality, 0, 6))];
     }
-    static std::string Caption(const cabbird::sdk::Localizer& text, const Mark& mark, double distance) {
-        const auto label = mark.name.empty() ? text.Text("mark.egg", "Wild Kibo Egg") : mark.name;
-        const auto metres = Number(distance, 0);
-        if (mark.estimated) return Format(text, "mark.estimated", "{0}  ~{1} m", {label, metres});
-        return Format(text, "mark.live", "{0}  {1} m", {label, metres});
+    static std::string Caption(const cabbird::sdk::Localizer& text, const Mark&, double distance) {
+        return Format(text, "mark.live", "{0}m", {Number(std::floor(distance + 0.5), 0)});
     }
 
-    void OnSceneChange() {}
-    void OnScanComplete() {}
+    void OnSceneChange() { nextUnits_ = {}; loaded_.clear(); current_ = last_ = {}; }
+    void OnScanComplete() { last_ = std::exchange(current_, {}); }
+    std::size_t CompletedPoints() const { return static_cast<std::size_t>(last_.complete + last_.mapComplete); }
+    std::string Statistics() const {
+        return " inactive=" + std::to_string(last_.inactive) + " complete=" + std::to_string(last_.complete) +
+            " map_complete=" + std::to_string(last_.mapComplete) +
+            " missing=" + std::to_string(last_.missing) + " other_scene=" + std::to_string(last_.otherScene) +
+            " no_position=" + std::to_string(last_.noPosition) +
+            " resolved=" + std::to_string(last_.resolved) + " loaded_eggs=" + std::to_string(last_.eggs) +
+            " dormant=" + std::to_string(last_.dormant) + " invalid_live_position=" + std::to_string(last_.invalidPosition);
+    }
 
     // Loaded units may reach the scene before their map record is published.
     // The loaded-unit scan shares the same per-frame budget as the map lists.
-    static Object* LoadedIds(Runtime& r, const Scene& scene) {
-        if (!scene.manager) return nullptr;
-        auto* units = r.Ref(scene.manager, "m_AllWorldMapUnits",
-            "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.Units.World.WorldUnit>");
-        if (!units) return nullptr;
+    std::vector<std::int32_t> LoadedIds(Runtime& r, const Scene& scene, Clock::time_point now) {
+        if (!scene.manager) return {};
+        if (now < nextUnits_) return std::exchange(loaded_, {});
+        nextUnits_ = now + std::chrono::milliseconds(2700);
+        loaded_.clear();
+        if (!scene.units) return {};
         // Dictionary keys are read from a stable snapshot per scan. This only
         // copies native integer IDs; engine objects never survive the callback.
-        return Ref(r, units, "get_Keys", "@ref");
+        return CopyIds(r, Ref(r, scene.units, "get_Keys", "@ref"));
     }
-    static bool MatchesLoaded(Runtime& r, const Scene& scene, std::int32_t id, std::int32_t kind) {
+    bool ReadLoaded(Runtime& r, const Scene& scene, std::vector<Mark>& pending, std::int32_t id, std::int32_t kind) {
         auto* unit = Unit(r, scene, id);
-        return unit && r.Read<std::int32_t>(unit, "ObjectType", kObjectKind) == kind &&
-            Get<bool>(r, unit, "get_LogicActive");
+        if (!unit) return false;
+        ++current_.resolved;
+        if (r.Read<std::int32_t>(unit, "ObjectType", kObjectKind) != kind) return false;
+        ++current_.eggs;
+        loaded_.push_back(id);
+        if (!Get<bool>(r, unit, "get_LogicActive")) { ++current_.dormant; return false; }
+        const auto point = Get<Point>(r, unit, "get_logicPosition", kVector);
+        if (!Valid(point)) { ++current_.invalidPosition; return false; }
+        const auto spawner = Get<std::int32_t>(r, unit, "get_SpawnerId");
+        MergeLoadedEgg(pending, id, point, SpawnStyle(r, spawner));
+        return true;
     }
 
     bool Prepare(Runtime& r) {
-        if (qualityReady_) return true;
-        bool optional{};
-        auto* table = Static(r, kEggTable, "GetInstance", kEggTable, {kBool}, {&optional});
-        if (!table) return false;
-        auto* enumerator = Ref(r, table, "GetKeysEnumerator", "@value");
-        if (!enumerator) return false;
-        for (int skip{}; skip < qualityRows_; ++skip)
-            if (!Get<bool>(r, enumerator, "MoveNext")) return FinishQuality();
-        for (int rows{}; rows < 12; ++rows) {
-            if (!Get<bool>(r, enumerator, "MoveNext")) return FinishQuality();
-            ++qualityRows_;
-            const auto id = Get<std::int32_t>(r, enumerator, "get_Current");
+        if (portraitsReady_) return true;
+        constexpr auto petTable = "Azur.Gameplay.Table.TDPetTable";
+        if (keys_.empty()) {
+            const auto type = qualityReady_ ? petTable : kEggTable;
+            keys_ = TableIds(r, type);
+            if (keys_.empty()) return true;
+        }
+        const auto deadline = Clock::now() + std::chrono::microseconds(650);
+        for (int rows{}; rows < 12 && cursor_ < keys_.size() && (!rows || Clock::now() < deadline); ++rows) {
+            const auto id = keys_[cursor_++];
+            if (qualityReady_) {
+                auto* pet = TableRow(r, petTable, kPetRow, id);
+                if (!pet || Get<int>(r, pet, "get_id") != id) continue;
+                const auto name = Name(r, pet);
+                const auto icon = IconPath(r, pet, "get_petIcon", "UI/Icon/Pet/");
+                if (name.empty() || icon.empty()) continue;
+                auto [found, inserted] = portraits_.try_emplace(name, icon);
+                if (!inserted && found->second != icon) found->second.clear();
+                continue;
+            }
             auto* row = TableRow(r, kEggTable, kEggRow, id);
             if (!row || Get<std::int32_t>(r, row, "get_id") != id) continue;
             const auto item = Get<std::int32_t>(r, row, "get_worldItemId");
-            const auto quality = Get<std::int32_t>(r, row, "get_rarity");
             if (item <= 0) continue;
-            const auto [q, inserted] = quality_.try_emplace(item, quality);
-            if (!inserted && q->second != quality) q->second = 0;
+            auto* possibilities = Ref(r, row, "get_petProb", "System.Collections.Generic.Dictionary<System.Int32,System.Int32>");
+            int pet{};
+            if (possibilities && Get<int>(r, possibilities, "get_Count") == 1) {
+                const auto keys = r.Keys(possibilities, 1);
+                if (!keys.empty()) pet = r.Value<int>(keys.front());
+            }
+            const auto rarity = Get<int>(r, row, "get_rarity");
+            EggTemplate next{rarity >= 1 && rarity <= 6 ? rarity : 0, Get<int>(r, row, "get_element"), pet,
+                IconPath(r, row, "get_eggImg", "UI/Icon/PetEgg/")};
+            if (next.element > 0 && !next.icon.empty()) {
+                auto [best, added] = elementIcons_.try_emplace(next.element, next);
+                if (!added && std::tie(next.quality, next.icon) < std::tie(best->second.quality, best->second.icon))
+                    best->second = next;
+            }
+            const auto [match, inserted] = templates_.try_emplace(item, next);
+            if (!inserted) {
+                auto& known = match->second;
+                if (known.quality != next.quality) known.quality = 0;
+                if (known.element != next.element) known.element = 0;
+                if (known.pet != next.pet) known.pet = 0;
+                if (known.icon != next.icon) known.icon.clear();
+            }
         }
-        return false;
+        if (cursor_ == keys_.size()) {
+            keys_.clear();
+            cursor_ = 0;
+            if (qualityReady_) portraitsReady_ = true;
+            else qualityReady_ = true;
+            styles_.clear();
+        }
+        return qualityReady_;
     }
 
-    void Read(Runtime& r, const Scene& scene, std::vector<Mark>& pending, std::int32_t id, std::int32_t kind) {
-        auto* unit = Unit(r, scene, id);
-        if (unit && r.Read<std::int32_t>(unit, "ObjectType", kObjectKind) == kind &&
-            Get<bool>(r, unit, "get_LogicActive")) {
-            Append(r, pending, id, Get<Point>(r, unit, "get_logicPosition", kVector),
-                Get<std::int32_t>(r, unit, "get_SpawnerId"), false);
+    void Read(Runtime& r, const Scene& scene, std::vector<Mark>& pending, std::int32_t id, std::int32_t) {
+        std::optional<Point> born, configured;
+        std::int32_t spawner{};
+        auto* server = Ref(r, scene.map, "GetServerData", kObjectData, {kInt}, {&id});
+        if (server && r.Read<bool>(server, "complete", kBool)) {
+            ++current_.complete;
             return;
         }
-        auto* server = ActiveServerRecord(r, scene, id);
-        if (!server) return;
-        Point position{};
-        std::int32_t spawner{};
+        if (!server && Get<bool>(r, scene.map, "IsObjectComplete", kBool, {kInt}, {&id})) {
+            ++current_.mapComplete;
+            return;
+        }
+        if ((!server || !r.Read<bool>(server, "active", kBool)) &&
+            !Get<bool>(r, scene.map, "IsObjectActive", kBool, {kInt}, {&id})) {
+            if (server) ++current_.inactive;
+            else ++current_.missing;
+            return;
+        }
+        if (server && r.Read<bool>(server, "hasBornPositionSet", kBool))
+            born = r.Read<Point>(server, "bornPosition", kVector);
         auto* dynamic = Ref(r, scene.map, "GetDynamicData", kDynamicRow, {kInt}, {&id});
         if (dynamic && r.Read<std::int32_t>(dynamic, "worldMapId", kInt) == id) {
             const auto map = r.Read<std::int32_t>(dynamic, "mapId", kInt);
-            if (map > 0 && map != scene.id) return;
+            if (map > 0 && map != scene.id) { ++current_.otherScene; return; }
             spawner = r.Read<std::int32_t>(dynamic, "spawnerId", kInt);
-            position = r.Read<Point>(dynamic, "pos", kVector);
-        } else {
-            auto* row = MapRow(r, scene, id);
-            if (!row) return;
+            configured = r.Read<Point>(dynamic, "pos", kVector);
+        } else if (auto* row = MapRow(r, scene, id)) {
             spawner = Get<std::int32_t>(r, row, "get_spawnerId");
-            position = Get<Point>(r, row, "get_Position", kVector);
+            configured = Get<Point>(r, row, "get_Position", kVector);
         }
-        if (r.Read<bool>(server, "hasBornPositionSet", kBool))
-            position = r.Read<Point>(server, "bornPosition", kVector);
-        Append(r, pending, id, position, spawner, true);
+        if (!born && scene.manager) {
+            Point spawn{};
+            if (Get<bool>(r, scene.manager, "GetWorldMapCreatePos", kBool,
+                {kInt, "UnityEngine.Vector3&"}, {&id, &spawn}) &&
+                (spawn.x != 0 || spawn.y != 0 || spawn.z != 0)) born = spawn;
+        }
+        if (const auto position = EggPosition({}, born, configured)) {
+            const auto& style = SpawnStyle(r, spawner);
+            pending.push_back({id, *position, style.name, 0, 0, style.quality, true, style.special, style.icon});
+        } else ++current_.noPosition;
     }
 
 private:
-    bool FinishQuality() { qualityReady_ = true; return true; }
-
-    void Append(Runtime& r, std::vector<Mark>& pending, std::int32_t id, Point point, std::int32_t spawnerId, bool estimated) {
-        if (!Valid(point)) return;
+    struct ScanCounts {
+        int inactive{}, complete{}, mapComplete{}, missing{}, otherScene{}, noPosition{};
+        int resolved{}, eggs{}, dormant{}, invalidPosition{};
+    } current_, last_;
+    const Style& SpawnStyle(Runtime& r, std::int32_t spawnerId) {
         auto style = styles_.find(spawnerId);
         if (style == styles_.end()) {
             Style next{};
@@ -136,16 +268,38 @@ private:
                     resourceId = Get<std::int32_t>(r, row, "get_resourceId");
                 }
             }
-            if (const auto found = quality_.find(resourceId); found != quality_.end()) next.quality = found->second;
+            const auto label = ParseEggLabel(next.name);
+            if (!label.element && !label.suffix.empty() && portraitsReady_) {
+                auto portrait = portraits_.find(label.suffix);
+                if (portrait == portraits_.end()) portrait = portraits_.find(label.shortName);
+                if (portrait != portraits_.end()) next.icon = portrait->second;
+            }
+            if (const auto found = templates_.find(resourceId); found != templates_.end()) {
+                const auto& item = found->second;
+                next.quality = item.quality;
+                if (label.suffix.empty() && item.pet > 0) {
+                    auto* pet = TableRow(r, "Azur.Gameplay.Table.TDPetTable", kPetRow, item.pet);
+                    if (pet && Get<std::int32_t>(r, pet, "get_id") == item.pet)
+                        next.icon = IconPath(r, pet, "get_petIcon", "UI/Icon/Pet/");
+                }
+                if (next.icon.empty() && item.element > 0) next.icon = item.icon;
+                if (const auto element = elementIcons_.find(item.element); next.icon.empty() && element != elementIcons_.end())
+                    next.icon = element->second.icon;
+            }
             style = styles_.emplace(spawnerId, std::move(next)).first;
         }
-        pending.push_back({id, point, style->second.name, 0, 0, style->second.quality, estimated, style->second.special});
+        return style->second;
     }
 
+
     std::unordered_map<std::int32_t, Style> styles_;
-    std::unordered_map<std::int32_t, int> quality_;
-    int qualityRows_{};
-    bool qualityReady_{};
+    std::unordered_map<std::int32_t, EggTemplate> templates_, elementIcons_;
+    std::vector<int> keys_;
+    std::vector<std::int32_t> loaded_;
+    Clock::time_point nextUnits_{};
+    std::size_t cursor_{};
+    std::map<std::string, std::string, std::less<>> portraits_;
+    bool qualityReady_{}, portraitsReady_{};
 };
 } // namespace
 

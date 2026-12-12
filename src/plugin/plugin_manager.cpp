@@ -1,5 +1,6 @@
 #include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/plugin_manager.hpp"
+#include "cabbird/host_ui_service.hpp"
 
 #include "cabbird/json.hpp"
 #include "cabbird/adapter_service_registry.hpp"
@@ -463,6 +464,8 @@ struct PluginUiProxyContext {
     // on_draw runs for the overlay alone: the plugin's windows are closed, so
     // begin_window opens nothing and the matching end_window draws nothing.
     bool overlay_only{};
+    bool persistent_only{};
+    cabbird::UiResourceHandle presented{}, focus_next{};
     UiStackEntryKind window_begin_kind{UiStackEntryKind::Window};
     UiStackEntryKind window_end_kind{UiStackEntryKind::Window};
     cabbird::UiResourceHandle window_resource{};
@@ -1228,6 +1231,37 @@ int CABBIRD_CALL ProxyButtonSelected(
         : 0;
 }
 
+int CABBIRD_CALL ProxyItemHoverFraction(void* user, float* fraction) {
+    const auto* context = UiProxyContext(user);
+    auto callback = AcquireUiCallback(context);
+    if (!context || (context->scope && !callback) ||
+        !HasUiField<decltype(CabbirdUiServiceV1::item_hover_fraction)>(
+            context->service, offsetof(CabbirdUiServiceV1, item_hover_fraction)) ||
+        !context->service->item_hover_fraction) return 0;
+    return context->service->item_hover_fraction(context->service->user, fraction);
+}
+
+int CABBIRD_CALL ProxyDrawItemPrimitives(
+    void* user, const CabbirdUiScreenPrimitiveV1* primitives, std::size_t count) {
+    const auto* context = UiProxyContext(user);
+    auto callback = AcquireUiCallback(context);
+    if (!context || (context->scope && !callback) ||
+        !HasUiField<decltype(CabbirdUiServiceV1::draw_item_primitives)>(
+            context->service, offsetof(CabbirdUiServiceV1, draw_item_primitives)) ||
+        !context->service->draw_item_primitives) return 0;
+    return context->service->draw_item_primitives(context->service->user, primitives, count);
+}
+
+int CABBIRD_CALL ProxyItemPointer(void* user, float* x, float* y, std::int32_t* pressed) {
+    const auto* context = UiProxyContext(user);
+    auto callback = AcquireUiCallback(context);
+    if (!context || (context->scope && !callback) ||
+        !HasUiField<decltype(CabbirdUiServiceV1::item_pointer)>(
+            context->service, offsetof(CabbirdUiServiceV1, item_pointer)) ||
+        !context->service->item_pointer) return 0;
+    return context->service->item_pointer(context->service->user, x, y, pressed);
+}
+
 void CABBIRD_CALL ProxySetNextItemWidth(void* user, const float width) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
@@ -1393,6 +1427,9 @@ CabbirdUiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
     proxy.draw_screen_primitives = ProxyDrawScreenPrimitives;
     proxy.checkbox_square = ProxyCheckboxSquare;
     proxy.button_selected = ProxyButtonSelected;
+    proxy.item_hover_fraction = ProxyItemHoverFraction;
+    proxy.draw_item_primitives = ProxyDrawItemPrimitives;
+    proxy.item_pointer = ProxyItemPointer;
 
     if (context == nullptr || context->service == nullptr) {
         proxy.struct_size = offsetof(CabbirdUiServiceV1, user) + sizeof(proxy.user);
@@ -1522,6 +1559,21 @@ CabbirdUiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
             context->service, offsetof(CabbirdUiServiceV1, button_selected)) ||
         context->service->button_selected == nullptr) {
         advertised_size = (std::min)(advertised_size, offsetof(CabbirdUiServiceV1, button_selected));
+    }
+    if (!HasUiField<decltype(CabbirdUiServiceV1::item_hover_fraction)>(
+            context->service, offsetof(CabbirdUiServiceV1, item_hover_fraction)) ||
+        !context->service->item_hover_fraction) {
+        advertised_size = (std::min)(advertised_size, offsetof(CabbirdUiServiceV1, item_hover_fraction));
+    }
+    if (!HasUiField<decltype(CabbirdUiServiceV1::draw_item_primitives)>(
+            context->service, offsetof(CabbirdUiServiceV1, draw_item_primitives)) ||
+        !context->service->draw_item_primitives) {
+        advertised_size = (std::min)(advertised_size, offsetof(CabbirdUiServiceV1, draw_item_primitives));
+    }
+    if (!HasUiField<decltype(CabbirdUiServiceV1::item_pointer)>(
+            context->service, offsetof(CabbirdUiServiceV1, item_pointer)) ||
+        !context->service->item_pointer) {
+        advertised_size = (std::min)(advertised_size, offsetof(CabbirdUiServiceV1, item_pointer));
     }
     proxy.struct_size = static_cast<std::uint32_t>(advertised_size);
     return proxy;
@@ -3135,6 +3187,15 @@ CabbirdStatusV1 CABBIRD_CALL SetWindowOpenV1(
                 : context.ui_resources->OpenWindow(context.scope, UiHandle(handle)))) {
             return StatusV1(CABBIRD_STATUS_V1_NOT_FOUND, "window handle is not live");
         }
+        // A persistent HUD can explicitly open its own single report from on_draw.
+        // Registration, startup and restored settings must not make hidden windows visible.
+        if (IsActiveDrawResourceCallback(context) && context.ui_proxy_context &&
+            context.capabilities.HasCapability("ui-overlay-persistent") &&
+            context.ui_resources->WindowGroupState(context.scope).window_count == 1) {
+            auto& proxy = *context.ui_proxy_context;
+            proxy.focus_next = open ? UiHandle(handle) : cabbird::UiResourceHandle{};
+            if (proxy.persistent_only) proxy.presented = proxy.focus_next;
+        }
         return StatusV1(CABBIRD_STATUS_V1_OK);
     });
 }
@@ -3216,9 +3277,15 @@ CabbirdStatusV1 CABBIRD_CALL BeginWindowV1(
         {
             ScopedUiProxyWindowKind scoped_kind(
                 *context.ui_proxy_context, UiStackEntryKind::ScopedWindow, UiHandle(handle));
+            auto host_flags = ToHostUiWindowFlags(window->flags | flags);
+            auto& proxy = *context.ui_proxy_context;
+            if (!proxy.overlay_only && proxy.focus_next == UiHandle(handle)) {
+                host_flags |= cabbird::kPresentHostWindow;
+                proxy.focus_next = {};
+            }
             result = ui->begin_window(
                 ui->user, {title.data(), title.size()}, &open,
-                ToHostUiWindowFlags(window->flags | flags));
+                host_flags);
         }
         if (context.ui_stack->entries.size() != stack_size + 1U ||
             !context.ui_stack->HasTop(UiStackEntryKind::ScopedWindow, UiHandle(handle))) {
@@ -6342,7 +6409,10 @@ void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_onl
         ReconcileWindowVisibility(*plugin);
         if (persistent_overlays_only &&
             !plugin->service_context.capabilities.HasCapability("ui-overlay-persistent")) continue;
-        const bool overlay_only = persistent_overlays_only || !plugin->view.visible;
+        auto& proxy = plugin->ui_proxy_context;
+        proxy.persistent_only = persistent_overlays_only;
+        if (!persistent_overlays_only || !plugin->view.visible) proxy.presented = {};
+        const bool overlay_only = (persistent_overlays_only && !proxy.presented.id) || !plugin->view.visible;
         const bool draw_hidden_overlay = overlay_only &&
             plugin->service_context.capabilities.HasCapability("ui-overlay");
         if (plugin->faulted || (overlay_only && !draw_hidden_overlay)) continue;

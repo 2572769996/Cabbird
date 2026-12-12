@@ -83,8 +83,9 @@ bool EndsWith(std::string_view text, std::string_view suffix) {
     return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 bool Accept(const Settings& s, std::string_view action) {
+    // Loose item entities are filtered by ItemPickup; interactive collections have their own switch.
+    if (action == kCollectionAction) return s.categories[1] != 0;
     // A gathering node answers a hit rather than a button, but it is collected all the same.
-    if (action == kCollectionAction) return s.items && s.categories[1] != 0;
     if (action.ends_with(".HitCollectionAction")) return s.breakable && s.categories[1] != 0;
     if (action == kAstraxiomAction) return s.categories[2] != 0;
     // The default class carries the world chests as well as the plain interactions, so both the
@@ -375,7 +376,6 @@ struct Context {
     Hook update;
     std::atomic<bool> running{}, updated{};
     ULONGLONG next{};
-    ULONGLONG reportNext{};
     std::mutex logMutex;
     std::string lastFailure;
 };
@@ -466,19 +466,12 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
 
         }
 
-        std::int32_t sid{};
-
-        if (c.interactions.Run(c.methods, runtime, player, std::clamp(options->distance, 1.f, kMaximumDistance),
-            [&](std::string_view action) { return Accept(*options, action); }, true, &sid,
+        c.interactions.Run(c.methods, runtime, player, std::clamp(options->distance, 1.f, kMaximumDistance),
+            [&](std::string_view action) { return Accept(*options, action); }, true, nullptr,
             options->categories[3] != 0 ? 2 : 1,
             [&](CabbirdIl2CppObjectV1* object, std::string_view) {
                 return c.chests.MatchesAny(c.methods, runtime, object);
-            }, options->categories[1] != 0 && options->breakable != 0, options->gatherDistance)) {
-            const auto message = "Auto Loot: native interaction dispatched sid=" + std::to_string(sid);
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                StringView(message));
-        }
-
+            }, options->categories[1] != 0 && options->breakable != 0, options->gatherDistance);
         return Ok();
     } catch (const std::exception& e) { Failure(c, e.what()); }
       catch (...) { Failure(c, "Unexpected Game callback failure"); }

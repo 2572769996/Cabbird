@@ -16,7 +16,12 @@ constexpr auto kRandomSync = "Azur.Gameplay.World.Service.Map.RandomEnemyGroupSy
 
 struct Pet {
     std::string name;
-    std::int32_t limit{};
+    std::string icon;
+};
+
+struct Progress {
+    std::int32_t have{}, limit{};
+    bool Incomplete() const { return limit == 5 && have >= 0 && have < limit; }
 };
 
 class CaptureBook final {
@@ -30,35 +35,52 @@ public:
 
     static std::string Title(const cabbird::sdk::Localizer& text) { return text.Text("window.title", "Capture Book"); }
     static std::string RangeLabel(const cabbird::sdk::Localizer& text) { return text.Text("range.label", "Range (m)"); }
+    static std::string IconLabel(const cabbird::sdk::Localizer& text) { return text.Text("icons.label", "Show Kibo portraits"); }
     static std::string DebugLabel(const cabbird::sdk::Localizer& text) { return text.Text("debug.label", "Log scan results"); }
-    static std::uint32_t Color(const Mark& mark) { return mark.estimated ? 0xffd3c8a9u : 0xff92eeb3u; }
+    static std::uint32_t Color(const Mark&) { return 0xfff0ffdbu; }
+    static std::string NearestLabel(const cabbird::sdk::Localizer& text) {
+        return text.Text("scan.nearest", "Only mark the nearest 8 species");
+    }
+    static std::string Summary(const cabbird::sdk::Localizer& text, const Display& display) {
+        std::string result = Format(text, "scan.visible", "Marked: {0} / Incomplete species in range: {1}",
+            {std::to_string(display.rows.size()), std::to_string(display.inRange)});
+        for (std::size_t i{}; i < std::min<std::size_t>(5, display.rows.size()); ++i)
+            result += "\n" + display.rows[i].caption;
+        return result;
+    }
     static std::string Caption(const cabbird::sdk::Localizer& text, const Mark& mark, double distance) {
         const auto have = std::to_string(mark.have), limit = std::to_string(mark.limit);
-        const auto metres = Number(distance, 0);
+        const auto metres = Number(std::floor(distance + 0.5), 0);
         if (mark.estimated)
-            return Format(text, "mark.estimated", "{0}  {1}/{2}  ~{3} m", {mark.name, have, limit, metres});
-        return Format(text, "mark.live", "{0}  {1}/{2}  {3} m", {mark.name, have, limit, metres});
+            return Format(text, "mark.estimated", "{0} {1}/{2} · ~{3}m", {mark.name, have, limit, metres});
+        return Format(text, "mark.live", "{0} {1}/{2} · {3}m", {mark.name, have, limit, metres});
     }
 
-    void OnSceneChange() { progress_.clear(); }
-    void OnScanComplete() { progress_.clear(); }
+    void OnSceneChange() { progress_.clear(); current_ = last_ = {}; }
+    void OnScanComplete() { progress_.clear(); last_ = std::exchange(current_, {}); }
+    std::string Statistics() const {
+        return " resolved=" + std::to_string(last_.resolved) + " live_groups=" + std::to_string(last_.live);
+    }
 
     void Read(Runtime& r, const Scene& scene, std::vector<Mark>& pending, std::int32_t id, std::int32_t kind) {
         auto* unit = Unit(r, scene, id);
+        if (unit) ++current_.resolved;
         if (unit && r.TypeName(unit) == "Azur.Gameplay.Units.World.WorldEnemyGroup" &&
-            Get<bool>(r, unit, "get_LogicActive")) {
-            ReadLoaded(r, pending, unit);
+            Get<bool>(r, unit, "get_LogicActive") && ReadLoaded(r, pending, unit)) {
+            ++current_.live;
             return;
         }
         ReadEstimated(r, scene, pending, id, kind);
     }
 
 private:
-    void ReadLoaded(Runtime& r, std::vector<Mark>& pending, Object* unit) {
+    struct ScanCounts { int resolved{}, live{}; } current_, last_;
+
+    bool ReadLoaded(Runtime& r, std::vector<Mark>& pending, Object* unit) {
         auto* group = Ref(r, unit, "get_Group", kGroupUnit);
-        if (!group) return;
+        if (!group) return false;
         auto* members = Ref(r, group, "GetEnemyUnitList", "System.Collections.Generic.List<Lens.Gameplay.Modules.Azur.EnemyUnit>");
-        if (!members) return;
+        if (!members) return false;
         const auto loaded = r.Enum(kEnemyState, "Loaded");
         const auto finding = r.Enum(kEnemyState, "FindPoint");
         const auto loading = r.Enum(kEnemyState, "Loading");
@@ -73,6 +95,7 @@ private:
             const auto point = state == loaded ? Get<Point>(r, enemy, "GetPosition", kVector) : center;
             Append(r, pending, Get<std::int32_t>(r, enemy, "GetConfigId"), point, state != loaded);
         }
+        return true;
     }
 
     void ReadEstimated(Runtime& r, const Scene& scene, std::vector<Mark>& pending, std::int32_t id, std::int32_t kind) {
@@ -114,7 +137,7 @@ private:
     }
 
     Object* Store(Runtime& r) {
-        auto* manager = Static(r, kStoreManager, "get_Instance", kStoreManager);
+        auto* manager = r.Static<Object*>(r.Field(kStoreManager, "p_instance", kStoreManager, true));
         if (!manager) return nullptr;
         auto* registry = r.Ref(manager, "m_typeDict", "System.Collections.Generic.Dictionary<System.Type,Lens.Gameplay.UI.BaseStore>");
         if (!registry) return nullptr;
@@ -135,26 +158,30 @@ private:
         }
         auto petId = enemy->second;
         if (petId <= 0) return;
-        auto pet = pets_.find(petId);
-        if (pet == pets_.end()) {
-            auto* row = TableRow(r, "Azur.Gameplay.Table.TDPetTable", kPetRow, petId);
-            if (!row || Get<std::int32_t>(r, row, "get_id") != petId) return;
-            pet = pets_.emplace(petId, Pet{Name(r, row), Get<std::int32_t>(r, row, "get_iconographyreporttimes")}).first;
-        }
-        if (pet->second.name.empty() || pet->second.limit <= 0) return;
         auto have = progress_.find(petId);
         if (have == progress_.end()) {
             auto* store = Store(r);
             if (!store) return;
             auto* info = Ref(r, store, "GetPetCatalogInfo", "System.ValueTuple<System.Int32,System.Int32>", {kInt}, {&petId});
             if (!info) return;
-            have = progress_.emplace(petId, std::max(0, r.Read<std::int32_t>(info, "Item1", kInt))).first;
+            have = progress_.emplace(petId, Progress{r.Read<std::int32_t>(info, "Item1", kInt),
+                r.Read<std::int32_t>(info, "Item2", kInt)}).first;
         }
-        if (have->second < pet->second.limit)
-            pending.push_back({petId, p, pet->second.name, have->second, pet->second.limit, 0, estimated, false});
+        if (!have->second.Incomplete()) return;
+        auto pet = pets_.find(petId);
+        if (pet == pets_.end()) {
+            auto* row = TableRow(r, "Azur.Gameplay.Table.TDPetTable", kPetRow, petId);
+            if (!row || Get<std::int32_t>(r, row, "get_id") != petId) return;
+            auto name = Name(r, row);
+            if (name.empty()) return;
+            pet = pets_.emplace(petId, Pet{std::move(name), IconPath(r, row, "get_petIcon", "UI/Icon/Pet/")}).first;
+        }
+        pending.push_back({petId, p, pet->second.name, have->second.have, have->second.limit, 0, estimated, false,
+            pet->second.icon});
     }
 
-    std::unordered_map<std::int32_t, std::int32_t> species_, progress_;
+    std::unordered_map<std::int32_t, std::int32_t> species_;
+    std::unordered_map<std::int32_t, Progress> progress_;
     std::unordered_map<std::int32_t, Pet> pets_;
 };
 } // namespace

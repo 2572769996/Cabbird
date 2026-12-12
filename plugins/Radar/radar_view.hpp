@@ -3,6 +3,8 @@
 #include <cmath>
 
 namespace radar {
+inline int Elevation(double y) { return y >= 10 ? 1 : y <= -10 ? -1 : 0; }
+
 struct Point {
     float x{}, y{};
     bool edge{};

@@ -9,6 +9,7 @@
 // - Goods: the goods page of the workbench and the studio. Outputs of the goods item type are goods; boards,
 //   ingots and flours on that page are raw materials and are left out. ReqNormalProductStart orders them.
 // Cooking and goods orders go out one at a time and are confirmed against the destination's product queue.
+#include "cabbird/plugin_support/home_names.hpp"
 #include "mill_native.hpp"
 
 #include <algorithm>
@@ -171,8 +172,14 @@ public:
         return result;
     }
 
-    // kinds: egg kinds to hatch, in priority order. Returns the eggs queued and hatches collected.
-    std::pair<int, int> Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait) {
+    struct TickResult {
+        int sent{}, collected{};
+        int skipped{};      // wanted eggs whose catch card the bag lacks
+        int missingCard{};  // one such card, 0 for none
+        std::string cardError;  // why catch cards could not be read; eggs then go out without the card check
+    };
+    // kinds: egg kinds to hatch, in priority order.
+    TickResult Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait) {
         auto* module = Products(r, Store(r));
         const auto now = ServerNow(r);
         const auto stakes = Find(r);
@@ -195,31 +202,62 @@ public:
                 }
             std::erase_if(collecting_, [&](const auto& entry) { return !active.contains(entry.first); });
         }
+        // No stake: the home is not loaded yet, so the bag is not read for cards either.
+        if (kinds.empty() || stakes.empty()) return {sent, collected};
+        std::vector<Egg> eggs;
+        // Hatching uses the egg's catch card. With none left the game refuses the egg with a message, and
+        // every following egg would show it again, so eggs whose card is used up are skipped. The bag is
+        // read again every check, so they go out once the player adds cards.
+        Object* bag{};
+        std::map<int, int> cards;
+        const auto stocked = [&](int card) {
+            if (card == 0) return true;
+            const auto [it, added] = cards.try_emplace(card);
+            if (added) {
+                if (!bag) bag = Bag(r);
+                it->second = Have(r, bag, card);
+            }
+            return it->second > 0;
+        };
+        const auto wanted = [&](const Egg& egg) {
+            return egg.free && !refused_.contains(egg.guid) && std::find(kinds.begin(), kinds.end(), egg.kind) != kinds.end();
+        };
+        TickResult result{sent, collected};
+        // Keep bag reads lazy. Failure after collecting must not lose the confirmed request count.
+        try {
+            eggs = Eggs(r, &result.cardError);
+            for (const auto& egg : eggs) {
+                if (!wanted(egg) || stocked(egg.card)) continue;
+                ++result.skipped;
+                if (!result.missingCard) result.missingCard = egg.card;
+            }
+        } catch (...) {
+            if (!collected) throw;
+            return {sent, collected};
+        }
         // One egg at a time, sent once the last one shows on its stake (in the egg list or the stake queue;
         // the egg list syncs first). An egg still not on the stake after confirmWait was refused.
-        auto eggs = Eggs(r);
         if (pending_) {
             const auto stake = std::find_if(stakes.begin(), stakes.end(), [&](const Building& b) { return b.guid == pending_->stake; });
             const bool queued = (stake != stakes.end() && static_cast<int>(QueueItems(r, stake->data).size()) > pending_->queued) ||
                 std::any_of(eggs.begin(), eggs.end(), [&](const Egg& e) { return e.guid == pending_->egg && e.stake == pending_->stake; });
             if (queued) pending_.reset();
-            else if (Seconds(pending_->sent) < confirmWait) return {sent, collected};
+            else if (Seconds(pending_->sent) < confirmWait) return result;
             else {
                 refused_.insert(pending_->egg);
                 pending_.reset();
             }
         }
-        if (kinds.empty()) return {sent, collected};
         const Egg* chosen{};
         for (const auto kind : kinds) {
             for (const auto& egg : eggs)
-                if (egg.kind == kind && egg.free && !refused_.contains(egg.guid)) {
+                if (egg.kind == kind && egg.free && !refused_.contains(egg.guid) && stocked(egg.card)) {
                     chosen = &egg;
                     break;
                 }
             if (chosen) break;
         }
-        if (!chosen) return {sent, collected};
+        if (!chosen) return result;
         for (const auto& stake : stakes) {
             // Eggs already given to the stake hold a place even before its queue shows them.
             const auto queued = static_cast<int>(QueueItems(r, stake.data).size());
@@ -234,10 +272,10 @@ public:
             r.Invoke(r.Method("Azur.Gameplay.PlayerModule.PetManager", "ReqHatchPetEgg", "System.Void",
                 {"System.UInt32", "System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}), manager, {&building, &guid, nullptr});
             pending_ = Pending{guid, stake.guid, queued, Clock::now()};
-            ++sent;
+            ++result.sent;
             break;
         }
-        return {sent, collected};
+        return result;
     }
     [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
 
@@ -247,6 +285,7 @@ private:
         int kind{};
         bool free{};
         std::uint32_t stake{};  // the hatch stake holding it, 0 for none
+        int card{};             // the catch card item it hatches with: its own, else the default, 0 for none
     };
     struct Pending {
         std::uint32_t egg{}, stake{};
@@ -272,7 +311,10 @@ private:
         const auto finish = r.Read<std::uint32_t>(entry, "finishTime", "System.UInt32");
         return finish > 0 && finish <= now;
     }
-    static std::vector<Egg> Eggs(Runtime& r) {
+    // cardError: read each egg's catch card, for hatching only; null leaves cards 0. The egg list is also read
+    // every check for the kinds on the page, which runs ahead of cooking and goods, so a client without the
+    // card members must not stop it: the reason goes to cardError and every card stays 0 (no card check).
+    static std::vector<Egg> Eggs(Runtime& r, std::string* cardError = nullptr) {
         auto* players = r.Invoke(r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_playerMgr",
             "Azur.Gameplay.PlayerModule.PlayerManager", {}, true));
         native::Require(players != nullptr, "Player manager is not active");
@@ -281,17 +323,32 @@ private:
         auto* store = Call(r, data, "get_petData", "Lens.Gameplay.UI.PetStore");
         native::Require(store != nullptr, "Kibo store is not active");
         const auto normal = r.Enum("Protocal.Cs.PetEggHatchState", "PehsNormal");
+        bool cards = cardError != nullptr;
+        const auto readCard = [&](auto&& read) -> std::uint32_t {
+            if (!cards) return 0;
+            try {
+                return read();
+            } catch (const std::exception& error) {
+                *cardError = error.what();
+                cards = false;
+                return 0;
+            }
+        };
+        const auto fallback = readCard([&] { return r.Value<std::uint32_t>(Call(r, store, "GetDefaultCatchCardId", "System.UInt32")); });
         std::vector<Egg> result;
         for (auto* egg : r.Items(Call(r, store, "GetAllEgg",
                  "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.PetEggData>"), 100000)) {
             if (!egg) continue;
             const auto stake = r.Read<std::uint32_t>(egg, "hatchBuildGuid", "System.UInt32");
+            const auto card = readCard([&] { return r.Read<std::uint32_t>(egg, "cardId", "System.UInt32"); });
             result.push_back({r.Read<std::uint32_t>(egg, "guid", "System.UInt32"),
                               static_cast<int>(r.Read<std::uint32_t>(egg, "configId", "System.UInt32")),
                               r.Read<std::int32_t>(egg, "hatchState", "@enum32") == normal &&
                                   !r.Read<bool>(egg, "lockState", "System.Boolean") && stake == 0,
-                              stake});
+                              stake, static_cast<int>(card ? card : fallback)});
         }
+        if (cardError && !cards)
+            for (auto& egg : result) egg.card = 0;
         return result;
     }
     static std::string EggName(Runtime& r, int id) {

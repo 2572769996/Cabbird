@@ -1,7 +1,10 @@
 #pragma once
 #include "cabbird/plugin_support/native_runtime.hpp"
+#include "cabbird/sdk/cpp.hpp"
 #include <nlohmann/json.hpp>
 #include <map>
+#include <exception>
+#include <utility>
 #include <set>
 #include <string>
 #include <vector>
@@ -30,9 +33,9 @@ class ManagedRef {
 public:
     CabbirdIl2CppGCHandleV1 h{};
     ManagedRef()=default;
-    ManagedRef(Runtime& r,Object* object):service_(r.Service()) {
+    ManagedRef(Runtime& r,Object* object,bool pinned=false):service_(r.Service()) {
         Require(object!=nullptr,"Cannot retain a null display object");
-        h=r.Api().v1.il2cpp_gchandle_new(object,false);
+        h=r.Api().v1.il2cpp_gchandle_new(object,pinned);
         Require(h!=nullptr,"Display object handle unavailable");
     }
     ManagedRef(const ManagedRef&)=delete;
@@ -54,6 +57,22 @@ inline Object* Invoke(Runtime& r,Object* object,const char* name,const char* res
 }
 inline bool Alive(Runtime& r,Object* object) {
     return object&&r.Value<bool>(r.Invoke(r.Method("UnityEngine.Object","op_Implicit","System.Boolean",{"UnityEngine.Object"},true),nullptr,{object}));
+}
+// Run independent teardown operations even when a previous resource throws.
+// Retain the first failure so the host can quarantine/retry the generation.
+class CleanupBatch {
+    std::exception_ptr failure_;
+public:
+    template<class F> void Step(F&& action) { try { action(); } catch (...) { if(!failure_)failure_=std::current_exception(); } }
+    void Finish() const { if(failure_)std::rethrow_exception(failure_); }
+};
+inline std::string LeafName(std::string_view path) {
+    const auto slash=path.find_last_of('/');
+    return std::string(slash==std::string_view::npos?path:path.substr(slash+1));
+}
+inline std::string ParentName(std::string_view path) {
+    const auto slash=path.find_last_of('/');
+    return slash==std::string_view::npos?std::string{}:LeafName(path.substr(0,slash));
 }
 struct Vec3{float x{},y{},z{};};
 struct Quat{float x{},y{},z{},w{1};};

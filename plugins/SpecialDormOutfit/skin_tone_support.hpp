@@ -1,5 +1,7 @@
 #pragma once
 #include "runtime_helpers.hpp"
+#include "outfit_profiles.hpp"
+#include <cmath>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -9,28 +11,31 @@ class SkinToneSupport {
     using Ref=ManagedRef;
     struct Entry{
         Ref renderer,original,material,texture,block,originalTexture;
-        std::string property;int width{},height{};
+        std::string property;int propertyId{},fadeAlphaId{},fadeClipId{},width{},height{};
         std::vector<std::uint8_t> pixels;std::array<std::vector<std::uint8_t>,2> masks;
         std::array<float,3> tone{};std::uint8_t skinClass{255};std::array<float,2> opacity{{-1,-1}};
     };
     std::map<int,Entry> entries_;
     static void Destroy(Runtime& r,Object* o){if(Alive(r,o))r.Invoke(r.Method("UnityEngine.Object","Destroy","System.Void",{"UnityEngine.Object"},true),nullptr,{o});}
     static void Release(Runtime& r,Entry& e){
-        auto* renderer=e.renderer.Get(r);
-        if(Alive(r,renderer)&&Invoke(r,renderer,"get_sharedMaterial","UnityEngine.Material")==e.material.Get(r))
-            Invoke(r,renderer,"set_sharedMaterial","System.Void",{"UnityEngine.Material"},{e.original.Get(r)});
-        if(Alive(r,renderer)&&e.block.h&&e.originalTexture.h){
+        CleanupBatch cleanup;bool materialDetached=false,textureDetached=false;
+        cleanup.Step([&]{auto* renderer=e.renderer.Get(r);
+            if(Alive(r,renderer)&&Invoke(r,renderer,"get_sharedMaterial","UnityEngine.Material")==e.material.Get(r))
+                Invoke(r,renderer,"set_sharedMaterial","System.Void",{"UnityEngine.Material"},{e.original.Get(r)});
+            materialDetached=true;
+        });
+        cleanup.Step([&]{auto* renderer=e.renderer.Get(r);if(Alive(r,renderer)&&e.block&&e.originalTexture){
             auto* block=e.block.Get(r);Invoke(r,renderer,"GetPropertyBlock","System.Void",{"UnityEngine.MaterialPropertyBlock"},{block});
-            Invoke(r,block,"SetTexture","System.Void",{"System.String","UnityEngine.Texture"},{r.String(e.property),e.originalTexture.Get(r)});
+            Invoke(r,block,"SetTexture","System.Void",{"System.Int32","UnityEngine.Texture"},{&e.propertyId,e.originalTexture.Get(r)});
             Invoke(r,renderer,"SetPropertyBlock","System.Void",{"UnityEngine.MaterialPropertyBlock"},{block});
-        }
-        Destroy(r,e.material.Get(r));Destroy(r,e.texture.Get(r));
+        }textureDetached=true;});
+        cleanup.Step([&]{if(materialDetached)Destroy(r,e.material.Get(r));});cleanup.Step([&]{if(textureDetached)Destroy(r,e.texture.Get(r));});cleanup.Finish();
     }
     Object* Texture(Runtime& r,Object* source,Entry& e){
         auto width=r.Value<int>(Invoke(r,source,"get_width","System.Int32")),height=r.Value<int>(Invoke(r,source,"get_height","System.Int32"));
         Require(width>0&&height>0&&width<=8192&&height<=8192,"Unsupported source texture size");
         auto format=r.Enum("UnityEngine.TextureFormat","RGBA32");bool mip=false,linear=false;
-        auto* copy=r.New("UnityEngine.Texture2D",false);
+        auto* copy=r.New("UnityEngine.Texture2D",false);e.texture=Ref(r,copy);
         r.Invoke(r.Method("UnityEngine.Texture2D",".ctor","System.Void",{"System.Int32","System.Int32","UnityEngine.TextureFormat","System.Boolean","System.Boolean"}),copy,{&width,&height,&format,&mip,&linear});
         Object* temporary{};auto* previous=r.Invoke(r.Method("UnityEngine.RenderTexture","get_active","UnityEngine.RenderTexture",{},true));
         try {
@@ -49,9 +54,9 @@ class SkinToneSupport {
             r.Invoke(r.Method("System.Runtime.InteropServices.Marshal","Copy","System.Void",{"System.Byte[]","System.Int32","System.IntPtr","System.Int32"},true),nullptr,{raw,&zero,&address,&length});
             e.width=width;e.height=height;
             for(auto& mask:e.masks)mask.resize(static_cast<std::size_t>(width)*height);
-            for(const auto& triangle:profile.at("triangles")){
-                auto& mask=e.masks[triangle.size()>9?triangle.at(9).get<int>():0];
-                float x[3],y[3];for(int i=0;i<3;++i){x[i]=triangle.at(i*2).get<float>()*width;y[i]=triangle.at(i*2+1).get<float>()*height;}
+            for(const auto& triangle:profile.triangles){
+                const int group=static_cast<int>(triangle[9]);Require(group>=0&&group<2,"Tone mask group must be 0 or 1");auto& mask=e.masks[static_cast<std::size_t>(group)];
+                float x[3],y[3];for(int i=0;i<3;++i){x[i]=triangle.at(i*2)*width;y[i]=triangle.at(i*2+1)*height;}
                 const float determinant=(y[1]-y[2])*(x[0]-x[2])+(x[2]-x[1])*(y[0]-y[2]);if(std::abs(determinant)<1e-5f)continue;
                 int x0=std::clamp(int(std::floor(std::min({x[0],x[1],x[2]})))-1,0,width-1),x1=std::clamp(int(std::ceil(std::max({x[0],x[1],x[2]})))+1,0,width-1);
                 int y0=std::clamp(int(std::floor(std::min({y[0],y[1],y[2]})))-1,0,height-1),y1=std::clamp(int(std::ceil(std::max({y[0],y[1],y[2]})))+1,0,height-1);
@@ -59,15 +64,15 @@ class SkinToneSupport {
                     float a=((y[1]-y[2])*(xx+.5f-x[2])+(x[2]-x[1])*(yy+.5f-y[2]))/determinant;
                     float b=((y[2]-y[0])*(xx+.5f-x[2])+(x[0]-x[2])*(yy+.5f-y[2]))/determinant;
                     if(a>=-.005f&&b>=-.005f&&a+b<=1.005f){
-                        float alpha=triangle.size()>=9?a*triangle.at(6).get<float>()+b*triangle.at(7).get<float>()+(1-a-b)*triangle.at(8).get<float>():1;
+                        float alpha=a*triangle.at(6)+b*triangle.at(7)+(1-a-b)*triangle.at(8);
                         auto& old=mask[static_cast<std::size_t>(yy)*width+xx];old=std::max(old,static_cast<std::uint8_t>(std::clamp(alpha,0.f,1.f)*255));
                     }
                 }
             }
-            auto tone=profile.at("tone").get<std::array<float,3>>();
+            auto tone=profile.tone;
             std::array<std::vector<float>,3> samples;std::vector<std::uint8_t> classifications;
-            for(const auto& uv:profile.at("skinSamples")){
-                int x=std::clamp(int(uv.at(0).get<float>()*width),0,width-1),y=std::clamp(int(uv.at(1).get<float>()*height),0,height-1);
+            for(const auto& uv:profile.samples){
+                int x=std::clamp(int(uv.at(0)*width),0,width-1),y=std::clamp(int(uv.at(1)*height),0,height-1);
                 auto* p=pixels.data()+(static_cast<std::size_t>(y)*width+x)*4;
                 if(*std::min_element(p,p+3)>90){for(int c=0;c<3;++c)samples[c].push_back(p[c]/255.f);classifications.push_back(p[3]);}
             }
@@ -78,9 +83,10 @@ class SkinToneSupport {
             e.tone=tone;e.pixels=std::move(pixels);
             return copy;
         }catch(...){
-            r.Invoke(r.Method("UnityEngine.RenderTexture","set_active","System.Void",{"UnityEngine.RenderTexture"},true),nullptr,{previous});
-            if(temporary)r.Invoke(r.Method("UnityEngine.RenderTexture","ReleaseTemporary","System.Void",{"UnityEngine.RenderTexture"},true),nullptr,{temporary});
-            Destroy(r,copy);throw;
+            auto failure=std::current_exception();CleanupBatch cleanup;
+            cleanup.Step([&]{r.Invoke(r.Method("UnityEngine.RenderTexture","set_active","System.Void",{"UnityEngine.RenderTexture"},true),nullptr,{previous});});
+            cleanup.Step([&]{if(temporary)r.Invoke(r.Method("UnityEngine.RenderTexture","ReleaseTemporary","System.Void",{"UnityEngine.RenderTexture"},true),nullptr,{temporary});});
+            cleanup.Step([&]{Destroy(r,copy);});std::rethrow_exception(failure);
         }
     }
     static void Paint(Runtime& r,Entry& e,bool enabled){
@@ -99,22 +105,22 @@ class SkinToneSupport {
         Invoke(r,e.texture.Get(r),"Apply","System.Void",{"System.Boolean","System.Boolean"},{&no,&no});e.opacity=opacity;
     }
 public:
-    Json profile;std::string error;
+    SkinProfile profile;std::string error;
     std::size_t Count()const{return entries_.size();}
     void Refresh(Runtime& r){
         for(auto& [id,e]:entries_)try{
             auto* renderer=e.renderer.Get(r);if(!Alive(r,renderer))continue;auto* block=e.block.Get(r);
             Invoke(r,renderer,"GetPropertyBlock","System.Void",{"UnityEngine.MaterialPropertyBlock"},{block});
-            Invoke(r,block,"SetTexture","System.Void",{"System.String","UnityEngine.Texture"},{r.String(e.property),e.texture.Get(r)});
-            for(const auto* property:{"_FadeAlpha","_FadeClip"}){float opaque=1;Invoke(r,block,"SetFloat","System.Void",{"System.String","System.Single"},{r.String(property),&opaque});}
+            Invoke(r,block,"SetTexture","System.Void",{"System.Int32","UnityEngine.Texture"},{&e.propertyId,e.texture.Get(r)});
+            for(int property:{e.fadeAlphaId,e.fadeClipId}){float opaque=1;Invoke(r,block,"SetFloat","System.Void",{"System.Int32","System.Single"},{&property,&opaque});}
             Invoke(r,renderer,"SetPropertyBlock","System.Void",{"UnityEngine.MaterialPropertyBlock"},{block});
         }catch(const std::exception& ex){error=ex.what();}
     }
-    void Clear(Runtime& r){for(auto& [id,e]:entries_)Release(r,e);entries_.clear();error.clear();}
-    void Update(Runtime& r,const std::map<int,std::pair<Object*,int>>& displays,bool enabled,float,float){
+    void Clear(Runtime& r){CleanupBatch cleanup;for(auto it=entries_.begin();it!=entries_.end();){bool done=false;cleanup.Step([&]{Release(r,it->second);done=true;});if(done)it=entries_.erase(it);else ++it;}cleanup.Finish();error.clear();}
+    void Update(Runtime& r,const std::map<int,std::pair<Object*,int>>& displays,bool enabled){
         if(displays.empty()){Clear(r);return;}
         error.clear();std::map<int,Object*> wanted;bool inactive=true;
-        for(const auto& [slot,target]:displays)if(target.second==profile.at("unit").get<int>()&&Alive(r,target.first)){
+        for(const auto& [slot,target]:displays)if(target.second==profile.unit&&Alive(r,target.first)){
             auto* go=Invoke(r,target.first,"get_gameObject","UnityEngine.GameObject");
             auto* list=Invoke(r,go,"GetComponentsInChildren","UnityEngine.Component[]",{"System.Type","System.Boolean"},{r.SystemType("UnityEngine.SkinnedMeshRenderer"),&inactive});
             for(auto* renderer:r.Items(list,128))if(r.View().ReadString(Invoke(r,renderer,"get_name","System.String")).value_or("")=="mesh_cloth")
@@ -126,7 +132,7 @@ public:
             Release(r,it->second);it=entries_.erase(it);
         }
         for(auto [id,renderer]:wanted)if(!entries_.contains(id)){
-            Entry e;e.renderer=Ref(r,renderer);
+            auto& e=entries_.try_emplace(id).first->second;e.renderer=Ref(r,renderer);
             try{
                 auto* original=Invoke(r,renderer,"get_sharedMaterial","UnityEngine.Material");Require(Alive(r,original),"Native body material is not loaded");
                 const auto name=r.View().ReadString(Invoke(r,original,"get_name","System.String")).value_or("");
@@ -145,12 +151,14 @@ public:
                     source=nullptr;
                 }
                 Require(source!=nullptr,"Body material has no supported albedo texture: "+name);
+                auto propertyId=[&](const char* name){return r.Value<int>(r.Invoke(r.Method("UnityEngine.Shader","PropertyToID","System.Int32",{"System.String"},true),nullptr,{r.String(name)}));};
+                e.propertyId=propertyId(e.property.c_str());e.fadeAlphaId=propertyId("_FadeAlpha");e.fadeClipId=propertyId("_FadeClip");
                 auto* property=r.String(e.property);e.originalTexture=Ref(r,source);
                 auto* texture=Texture(r,source,e);e.texture=Ref(r,texture);Paint(r,e,enabled);
                 Invoke(r,material,"SetTexture","System.Void",{"System.String","UnityEngine.Texture"},{property,texture});
                 Invoke(r,renderer,"set_sharedMaterial","System.Void",{"UnityEngine.Material"},{material});
-                entries_.emplace(id,std::move(e));error.clear();
-            }catch(const std::exception& ex){Release(r,e);error=ex.what();}
+                error.clear();
+            }catch(const std::exception& ex){error=ex.what();try{Release(r,e);entries_.erase(id);}catch(...){error+="; skin cleanup pending";}throw;}
         }
     }
 };

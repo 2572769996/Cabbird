@@ -12,6 +12,7 @@
   "builds": ["ap-*"],
   "loadPhase": "game-ready",
   "services": [
+    { "id": "cabbird.input", "minVersion": 1, "optional": true },
     { "id": "cabbird.core", "minVersion": 1 },
     { "id": "cabbird.ui", "minVersion": 1 },
     { "id": "cabbird.window", "minVersion": 1 },
@@ -24,7 +25,7 @@
     { "id": "cabbird.storage", "minVersion": 1, "optional": true }
   ],
   "capabilities": [
-    "ui", "ui-window", "ui-overlay", "ui-overlay-persistent", "configuration",
+    "input", "ui", "ui-window", "ui-overlay", "ui-overlay-persistent", "configuration",
     "scheduler", "unity-player-snapshot", "unity-entities", "unity-il2cpp", "memory-read", "storage"
   ]
 }

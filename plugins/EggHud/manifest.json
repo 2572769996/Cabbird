@@ -32,6 +32,8 @@
       "id": "cabbird.window",
       "minVersion": 1
     },
+    { "id": "cabbird.texture", "minVersion": 1, "optional": true },
+    { "id": "cabbird.game-lifecycle", "minVersion": 1, "optional": true },
     {
       "id": "cabbird.localization",
       "minVersion": 1
@@ -56,6 +58,7 @@
   "capabilities": [
     "ui",
     "ui-window",
+    "ui-texture",
     "ui-overlay",
     "ui-overlay-persistent",
     "configuration",
