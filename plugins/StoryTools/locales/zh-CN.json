@@ -65,6 +65,9 @@
     "hotkeys.key-code": "按键 {0}",
     "hotkeys.mouse": "鼠标 {0}",
     "action.close-tutorial": "关闭当前教程",
-    "action.skip-guide": "跳过当前引导"
+    "action.skip-guide": "跳过当前引导",
+    "settings.safe-guard": "安全跳过防护",
+    "guard.story-protected": "安全防护：剧情受保护节点，已暂停自动跳过",
+    "guard.task-protected": "安全防护：任务或机关同步中，已暂停自动跳过"
   }
 }

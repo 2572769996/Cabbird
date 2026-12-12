@@ -93,6 +93,7 @@ struct Settings {
     int dexLimit{5}, verifyCapture{1}, spotAttempts{10}, spotBatch{1}, groupKill{};
     float spotStagger{0.5f};
     int hideDamageText{1};      // hide damage numbers while capturing
+    int skipMonthCard{1};       // close the month card's daily reward page while capturing
     float spotLandSeconds{2.f}; // stops: kill and capture only kibo seen by a scan begun this long after landing
     float scanGapSeconds{2.f};  // pause between two full scans
     int scanBatch{4};           // creatures read per frame while scanning
@@ -233,6 +234,7 @@ void VisitSettings(Self& settings, Visitor&& field) {
     field("ballList", settings.ballList);
     field("catalogPetId", settings.catalogPetId);
     field("hideDamageText", settings.hideDamageText);
+    field("skipMonthCard", settings.skipMonthCard);
     field("spotLandSeconds", settings.spotLandSeconds);
     field("scanGapSeconds", settings.scanGapSeconds);
     field("scanBatch", settings.scanBatch);

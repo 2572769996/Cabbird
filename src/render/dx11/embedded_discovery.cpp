@@ -5,6 +5,8 @@
 namespace cabbird::embedded {
 namespace {
 
+constexpr UINT kProbeSize = 64;
+
 LRESULT CALLBACK DummyWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     return DefWindowProcW(window, message, wparam, lparam);
 }
@@ -28,6 +30,11 @@ LRESULT CALLBACK DummyWindowProc(HWND window, UINT message, WPARAM wparam, LPARA
 // ResizeBuffers1 at 39 and needs QueryInterface because CreateSwapChain returns the base
 // interface.
 //
+// The size has to stay below 100: OptiScaler passes a smaller chain straight to DXGI as
+// another overlay's probe, but adopts anything from 100x100 up as the game's own chain.
+// Its frame generation context is shared, so the probe would replace the game's chain and
+// releasing the probe would destroy it, which hangs or crashes the game.
+//
 // The window class and window exist only to satisfy CreateSwapChain; both are torn down
 // before returning.
 HookTargets DiscoverD3D11HookTargets() {
@@ -40,11 +47,11 @@ HookTargets DiscoverD3D11HookTargets() {
     const ATOM atom = RegisterClassExW(&window_class);
     HWND window = CreateWindowExW(
         0, class_name.c_str(), L"", WS_OVERLAPPEDWINDOW,
-        0, 0, 100, 100, nullptr, nullptr, instance, nullptr);
+        0, 0, kProbeSize, kProbeSize, nullptr, nullptr, instance, nullptr);
 
     DXGI_SWAP_CHAIN_DESC description{};
-    description.BufferDesc.Width = 100;
-    description.BufferDesc.Height = 100;
+    description.BufferDesc.Width = kProbeSize;
+    description.BufferDesc.Height = kProbeSize;
     description.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     description.SampleDesc.Count = 1;
     description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;

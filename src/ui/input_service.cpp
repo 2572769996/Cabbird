@@ -2,7 +2,9 @@
 
 #include "cabbird/plugin_scope.hpp"
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -21,6 +23,17 @@ constexpr InputCaptureFlags kKnownCaptureFlags =
     ToFlags(InputCaptureFlag::Mouse) |
     ToFlags(InputCaptureFlag::Keyboard) |
     ToFlags(InputCaptureFlag::Text);
+
+constexpr std::array<InputKey, 11> kModifierKeys{
+    0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+};
+
+constexpr std::int64_t kSnapshotDemandWindowMs = 2000;
+
+[[nodiscard]] std::int64_t NowMilliseconds() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 void IncrementMonotonic(std::uint64_t& value) noexcept {
     if (value != (std::numeric_limits<std::uint64_t>::max)()) ++value;
@@ -169,7 +182,6 @@ public:
             next.mouse_buttons = state.mouse_buttons;
 
             std::vector<InputTransition> transitions;
-            transitions.reserve(kInputKeyCount + kInputMouseButtonCount);
             const bool regained_focus = state.window_focused && !window_focused_;
             window_focused_ = state.window_focused;
             // Treat held controls as current state after focus returns, not fresh presses.
@@ -183,7 +195,7 @@ public:
             result.snapshot = snapshot_;
             result.ui_capture = capture_;
             result.transitions = transitions_;
-            if (state.window_focused)
+            if (state.window_focused && !result.transitions.empty())
                 CollectDispatchesLocked(*capture_, result.transitions, pending);
         }
         Dispatch(std::move(pending));
@@ -207,7 +219,6 @@ public:
         next.mouse_buttons.fill(false);
 
         std::vector<InputTransition> transitions;
-        transitions.reserve(kInputKeyCount + kInputMouseButtonCount);
         AppendTransitions(snapshot_, next, transitions);
         snapshot_ = next;
         transitions_ = transitions;
@@ -228,11 +239,13 @@ public:
     }
 
     [[nodiscard]] InputSnapshot Snapshot() const {
+        RecordSnapshotQuery();
         std::scoped_lock lock(mutex_);
         return snapshot_;
     }
 
     [[nodiscard]] std::vector<InputTransition> Transitions() const {
+        RecordSnapshotQuery();
         std::scoped_lock lock(mutex_);
         return transitions_;
     }
@@ -243,11 +256,13 @@ public:
     }
 
     [[nodiscard]] bool WasPressed(const InputControl control) const {
+        RecordSnapshotQuery();
         std::scoped_lock lock(mutex_);
         return snapshot_.WasPressed(control);
     }
 
     [[nodiscard]] bool WasReleased(const InputControl control) const {
+        RecordSnapshotQuery();
         std::scoped_lock lock(mutex_);
         return snapshot_.WasReleased(control);
     }
@@ -322,14 +337,25 @@ public:
         }
 
         entry->resource_token.store(token, std::memory_order_release);
-        if (!entry->active.load(std::memory_order_acquire)) {
-            Deactivate(entry->handle);
-            return {HotkeyRegistrationStatus::ScopeUnavailable, {}, std::nullopt};
-        }
-        entry->registered.store(true, std::memory_order_release);
-        if (!entry->active.load(std::memory_order_acquire)) {
-            Deactivate(entry->handle);
-            return {HotkeyRegistrationStatus::ScopeUnavailable, {}, std::nullopt};
+        {
+            std::scoped_lock lock(mutex_);
+            const auto found = hotkeys_.find(entry->handle.value);
+            if (found == hotkeys_.end() || found->second.get() != entry.get() ||
+                !entry->active.load(std::memory_order_acquire)) {
+                if (found != hotkeys_.end() && found->second.get() == entry.get()) {
+                    entry->active.store(false, std::memory_order_release);
+                    entry->registered.store(false, std::memory_order_release);
+                    if (entry->counted_as_active.exchange(false, std::memory_order_acq_rel)) {
+                        active_hotkey_count_.fetch_sub(1, std::memory_order_release);
+                    }
+                    hotkeys_.erase(found);
+                }
+                return {HotkeyRegistrationStatus::ScopeUnavailable, {}, std::nullopt};
+            }
+            entry->registered.store(true, std::memory_order_release);
+            if (!entry->counted_as_active.exchange(true, std::memory_order_acq_rel)) {
+                active_hotkey_count_.fetch_add(1, std::memory_order_release);
+            }
         }
 
         return {HotkeyRegistrationStatus::Registered, entry->handle, std::nullopt};
@@ -372,6 +398,44 @@ public:
         return count;
     }
 
+    [[nodiscard]] InputPollingInterest PollingInterest() const {
+        InputPollingInterest interest;
+        const std::int64_t deadline =
+            snapshot_poll_deadline_ms_.load(std::memory_order_acquire);
+        if (deadline != 0 && NowMilliseconds() <= deadline) {
+            interest.full_key_snapshot = true;
+            return interest;
+        }
+        if (active_hotkey_count_.load(std::memory_order_acquire) == 0) {
+            return interest;
+        }
+        bool need_modifiers{};
+        std::scoped_lock lock(mutex_);
+        for (const auto& [unused_handle, entry] : hotkeys_) {
+            static_cast<void>(unused_handle);
+            if (!entry->active.load(std::memory_order_acquire) ||
+                !entry->registered.load(std::memory_order_acquire)) {
+                continue;
+            }
+            const InputControl trigger = entry->spec.trigger;
+            if (trigger.kind == InputControlKind::Key && trigger.code < kInputKeyCount) {
+                interest.watched_keys[trigger.code] = true;
+            } else if (trigger.kind == InputControlKind::MouseButton &&
+                       trigger.code < kInputMouseButtonCount) {
+                interest.watched_mouse_buttons[trigger.code] = true;
+            }
+            if (entry->spec.exact_modifiers || entry->spec.modifiers != 0) {
+                need_modifiers = true;
+            }
+        }
+        if (need_modifiers) {
+            for (const InputKey key : kModifierKeys) {
+                interest.watched_keys[key] = true;
+            }
+        }
+        return interest;
+    }
+
     void DeactivateAll() noexcept {
         std::unordered_map<std::uint64_t, std::shared_ptr<Entry>> entries;
         {
@@ -380,7 +444,9 @@ public:
                 static_cast<void>(unused_handle);
                 entry->active.store(false, std::memory_order_release);
                 entry->registered.store(false, std::memory_order_release);
+                entry->counted_as_active.store(false, std::memory_order_release);
             }
+            active_hotkey_count_.store(0, std::memory_order_release);
             entries.swap(hotkeys_);
         }
     }
@@ -395,8 +461,16 @@ private:
         HotkeyCallback callback;
         std::atomic_bool active{true};
         std::atomic_bool registered{};
+        std::atomic_bool counted_as_active{};
         std::atomic<std::uint64_t> resource_token{};
     };
+
+    // Opens the full-key polling window for subsequent frames; a cold one-shot
+    // call after idle returns the latest published snapshot without blocking.
+    void RecordSnapshotQuery() const noexcept {
+        snapshot_poll_deadline_ms_.store(
+            NowMilliseconds() + kSnapshotDemandWindowMs, std::memory_order_release);
+    }
 
     struct PendingDispatch final {
         std::string owner;
@@ -479,6 +553,9 @@ private:
             entry = std::move(found->second);
             entry->active.store(false, std::memory_order_release);
             entry->registered.store(false, std::memory_order_release);
+            if (entry->counted_as_active.exchange(false, std::memory_order_acq_rel)) {
+                active_hotkey_count_.fetch_sub(1, std::memory_order_release);
+            }
             hotkeys_.erase(found);
         }
     }
@@ -492,6 +569,8 @@ private:
     std::uint64_t capture_sequence_{};
     std::unordered_map<std::uint64_t, std::shared_ptr<Entry>> hotkeys_;
     std::uint64_t next_hotkey_{1};
+    std::atomic_size_t active_hotkey_count_{0};
+    mutable std::atomic_int64_t snapshot_poll_deadline_ms_{0};
 };
 
 InputService::InputService(HotkeyDispatcher dispatcher)
@@ -553,6 +632,10 @@ bool InputService::ReleaseHotkey(
 
 std::size_t InputService::HotkeyCount() const {
     return impl_->HotkeyCount();
+}
+
+InputPollingInterest InputService::PollingInterest() const {
+    return impl_->PollingInterest();
 }
 
 }  // namespace cabbird

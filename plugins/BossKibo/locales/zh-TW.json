@@ -267,6 +267,8 @@
     "error.runtime": "捕捉暫不可用，請看「記錄」分頁的錯誤日誌",
     "status.round_finished": "本輪已結束，等待重生",
     "set.hide_damage_text": "捕捉時隱藏傷害數字",
+    "set.skip_month_card": "捕捉時跳過月卡動畫和獎勵彈窗",
+    "note.month_card": "已關閉月卡獎勵頁面",
     "set.release_caught": "放生本次捕捉的普通奇波",
     "set.spot_land_seconds": "落地後開始擊殺的等待（秒）",
     "set.scan_gap": "兩次掃描的間隔（秒）",

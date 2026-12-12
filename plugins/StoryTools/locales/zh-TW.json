@@ -65,6 +65,9 @@
     "hotkeys.key-code": "按鍵 {0}",
     "hotkeys.mouse": "滑鼠 {0}",
     "action.close-tutorial": "關閉目前教學",
-    "action.skip-guide": "跳過目前引導"
+    "action.skip-guide": "跳過目前引導",
+    "settings.safe-guard": "安全跳過防護",
+    "guard.story-protected": "安全防護：劇情受保護節點，已暫停自動跳過",
+    "guard.task-protected": "安全防護：任務或機關同步中，已暫停自動跳過"
   }
 }

@@ -97,6 +97,7 @@
     "metric.gatherables": "採集物",
     "metric.kibo-eggs": "奇波蛋",
     "target.id": "地圖對象 {0}",
+    "target.with-category": "{0}（{1}）",
     "guide.target": "{0} · {1} 公尺",
     "settings.waypoints": "傳送點",
     "settings.oculi": "星瞳與奇波蛋",
