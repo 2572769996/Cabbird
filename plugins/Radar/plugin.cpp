@@ -227,6 +227,8 @@ struct Context {
     std::array<char, 128> species_search{};
     std::optional<std::set<std::uint32_t>> editing_species;
     radar::SpeciesPicker picker;
+    std::string map_query;
+    std::set<std::uint32_t> matching_species;
     std::size_t category_page{};
     std::atomic<std::uint64_t> catalog_mask{};
     std::size_t species_page{};
@@ -599,11 +601,34 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
     }
 }
 
+void UpdateMapQuery(Context& c) {
+    std::string_view query = c.settings.search;
+    constexpr std::string_view space = "\xe3\x80\x80"; // U+3000
+    constexpr std::string_view ascii = " \t\r\n";
+    while (!query.empty()) {
+        if (query.starts_with(space)) query.remove_prefix(space.size());
+        else if (ascii.find(query.front()) != ascii.npos) query.remove_prefix(1);
+        else if (query.ends_with(space)) query.remove_suffix(space.size());
+        else if (ascii.find(query.back()) != ascii.npos) query.remove_suffix(1);
+        else break;
+    }
+    if (c.map_query == query) return;
+    c.map_query = query;
+    c.matching_species.clear();
+    if (query.empty() || !c.bundled_species) return;
+    // Apply the picker's bilingual and kana matching once per edit, never
+    // once per map marker. Leave an open picker's selection and results alone.
+    radar::SpeciesPicker matches;
+    matches.Filter(c.bundled_species, query, -1, false, {}, [](const auto&) { return false; });
+    for (const auto* item : matches.results) c.matching_species.insert(item->id);
+}
+
 bool Match(const Context& c, const CabbirdUiServiceV1& ui, const Target& target) {
     if (!c.settings.categories[target.category]) return false;
     if (!c.settings.interests && Interest(target.category)) return false;
-    const auto& search = c.settings.search;
-    if (!search.empty() && target.species && radar::Species{target.species, {}, {}}.MatchesName(search)) return true;
+    const auto& search = c.map_query;
+    if (!search.empty() && target.species && (c.matching_species.contains(target.species) ||
+        (!radar::Aliases(target.species) && std::to_string(target.species).find(search) != search.npos))) return true;
     return search.empty() || (!target.name.empty() &&
         (ui.filter_match ? ui.filter_match(ui.user, StringView(search), StringView(target.name)) != 0
                          : target.name.find(search) != std::string::npos));
@@ -629,6 +654,7 @@ void RefreshFilter(Context& c, const CabbirdUiServiceV1& ui, std::shared_ptr<con
     c.highlighted = nullptr;
     c.filtered_source = std::move(snapshot);
     if (!c.filtered_source) return;
+    UpdateMapQuery(c);
     const bool replay = c.replay.load() != nullptr;
     for (const auto& target : c.filtered_source->targets) {
         if (!Match(c, ui, target)) continue;

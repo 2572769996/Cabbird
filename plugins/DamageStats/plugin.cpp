@@ -2416,13 +2416,13 @@ void CABBIRD_CALL PaintLiveBoard(void* raw,CabbirdGenerationHandleV1) noexcept {
             player.hits=row.hits;
             e.hits+=row.hits;
             for(const auto& [key,d]:row.sources){
-                const auto& [actor,skill,target]=key;
+                const auto skill=key.skill;
                 auto& detail=e.details.emplace_back();
                 detail.player=player.id;
                 detail.player_name=row.name;
                 detail.attributed=true;
-                detail.source=actor;
-                detail.target=target;
+                detail.source=key.actor;
+                detail.target=d.target;
                 detail.damage=static_cast<std::uint64_t>(std::round(d.damage));
                 detail.hits=d.hits;
                 if (skill > 0) {
@@ -2556,10 +2556,9 @@ void DrawMeter(Context& c) {
     Header(c, {{"column.source", "Source"}, {"column.action", "Action"}, {"column.target", "Target"},
                {"column.damage", "Damage"}, {"column.hits", "Hits"}});
     for (const auto& [key, detail] : player.sources) {
-        const auto& [actor, skill, target] = key;
         c.ui->table_next_row(c.ui->user);
-        Cell(c, actor); Cell(c, CatalogLabel(c, "skill", std::to_string(skill)));
-        Cell(c, target.empty() ? "-" : target); Cell(c, Whole(detail.damage)); Cell(c, std::to_string(detail.hits));
+        Cell(c, key.actor); Cell(c, CatalogLabel(c, "skill", std::to_string(key.skill)));
+        Cell(c, detail.target.empty() ? "-" : detail.target); Cell(c, Whole(detail.damage)); Cell(c, std::to_string(detail.hits));
     }
     c.ui->end_table(c.ui->user);
 }
@@ -2907,14 +2906,16 @@ void CABBIRD_CALL RestoreLatest(void* raw, CabbirdGenerationHandleV1) noexcept {
             if (id <= 0) continue;
             auto& row = rows[id];
             row.player = id;
-            auto& detail = row.sources[{event.source, integer(event.skill_id), event.target}];
+            const auto kind = event.actor_kind == "hero" ? damage_stats::SourceKind::Hero :
+                              event.actor_kind == "pet" ? damage_stats::SourceKind::Pet : damage_stats::SourceKind::Unknown;
+            const auto skill = integer(event.skill_id);
+            auto& detail = row.sources[{event.source, skill, event.target_id, kind}];
+            detail.target = event.target;
             const auto amount = static_cast<double>(*event.amount);
             detail.damage += amount;
             ++detail.hits;
             if (event.player_name != event.player) row.name = event.player_name;
-            row.Credit(event.actor_kind == "hero" ? damage_stats::SourceKind::Hero :
-                       event.actor_kind == "pet" ? damage_stats::SourceKind::Pet : damage_stats::SourceKind::Unknown,
-                       integer(event.skill_id), amount);
+            row.Credit(kind, skill, amount);
             fight->total += amount;
         }
         if (rows.empty()) return;

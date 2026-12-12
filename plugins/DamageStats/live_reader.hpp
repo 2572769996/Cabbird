@@ -22,29 +22,33 @@ class LiveReader {
     int scene{};
     Clock::time_point next{};
     Meter meter;
-    std::map<int, std::string> names;
+    struct PlayerLabel {
+        std::string name;
+        Clock::time_point nextLookup{};
+    };
+    std::map<int, PlayerLabel> names;
     std::string PlayerName(const Runtime& r, int player) {
-        if (auto found = names.find(player); found != names.end()) return found->second;
         constexpr auto world = "Lens.Gameplay.Modules.Azur.AzurWorld";
         Root manager(r, m.Invoke(r, m.Resolve(r, m.Find(r, world), "get_playerMgr",
             "Azur.Gameplay.PlayerModule.PlayerManager", {}, true)));
         if (!manager.get()) return {};
         auto id = static_cast<std::uint32_t>(player);
         if (id == m.Value<std::uint32_t>(r, manager.get(), "get_myPlayerId", "System.UInt32"))
-            return names.emplace(player, selfLabel).first->second;
+            return selfLabel;
         void* args[]{&id};
         Root peer(r, m.Invoke(r, m.Member(r, manager.get(), "GetOtherPlayerData",
             "Azur.Gameplay.PlayerModule.OtherPlayerData", {"System.UInt32"}), manager.get(), args));
         if (!peer.get()) return {};
         auto name = Get(r, peer.get(), "get_playerName", "System.String");
-        return names.emplace(player, r.ReadString(name.get(), 256).value_or("")).first->second;
+        return r.ReadString(name.get(), 256).value_or("");
     }
     unsigned passTargets{}, passProps{}, passSlots{}, newHits{}, owned{};
 
     Root Get(const Runtime& r, Object* obj, const char* method, const char* type) {
         return Root(r, m.Invoke(r, m.Member(r, obj, method, type), obj));
     }
-    void Add(const Runtime& r, Object* rec, Clock::time_point now, const std::string& target) {
+    void Add(const Runtime& r, Object* rec, Clock::time_point now, const std::string& target,
+             std::uint64_t targetId) {
         constexpr auto unit = "Lens.Framework.Utility.ICombatNumericalUnit";
         constexpr auto playerId = "Lens.Framework.Utility.ICombatNumericalUnit.get_playerId";
         auto actor = Get(r, rec, "Lens.Framework.Utility.IDamageRecord.get_attacker", unit);
@@ -64,11 +68,16 @@ class LiveReader {
         auto damage = m.Field<float>(r, rec, "RealDamage", "System.Single");
         if (damage <= 0) damage = m.Field<float>(r, rec, "damage", "System.Single");
         if (std::isfinite(damage) && damage > 0) ++owned;
-        std::string label;
-        try { label = PlayerName(r, player); }
-        catch (...) { names.try_emplace(player); }
+        auto& label = names[player];
+        if (label.name.empty() && now >= label.nextLookup) {
+            // Peer information can arrive after the first hit. Do not query
+            // the same unavailable name on every hit in a burst.
+            label.nextLookup = now + std::chrono::seconds(1);
+            try { label.name = PlayerName(r, player); }
+            catch (...) { /* A missing peer label must not drop the hit. */ }
+        }
         meter.Record(now, player, name.get() ? r.ReadString(name.get()).value_or("") : "",
-                     m.Field<int>(r, rec, "dmgSkillId", "System.Int32"), damage, target, kind, label);
+                     m.Field<int>(r, rec, "dmgSkillId", "System.Int32"), damage, target, kind, label.name, targetId);
     }
     void Inspect(const Runtime& r, const CabbirdUnityEntityV1& row, Clock::time_point now) {
         ++passTargets;
@@ -107,7 +116,7 @@ class LiveReader {
         target.tail = tail;
         if (!fresh.empty()) {
             const auto label = row.label && row.label_size ? std::string(row.label, row.label_size) : std::string{};
-            for (auto i : fresh) Add(r, records[i].get(), now, label);
+            for (auto i : fresh) Add(r, records[i].get(), now, label, row.entity_id);
         }
         dirty |= !fresh.empty();
     }

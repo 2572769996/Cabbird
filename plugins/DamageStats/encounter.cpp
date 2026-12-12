@@ -1437,10 +1437,10 @@ Error SaveRecording(const Recording& recording, const std::filesystem::path& fol
         const auto start = std::to_string(recording.hits.front().time);
         Archive archive;
         auto actors = Json::object();
-        std::map<std::tuple<int, std::string, SourceKind>, std::string> units;
+        std::map<std::tuple<int, std::string, SourceKind, std::uint64_t>, std::string> units;
         std::map<int, std::string> names;
-        const auto unit = [&](int player, const std::string& name, SourceKind kind = SourceKind::Unknown) {
-            auto& key = units[{player, name, kind}];
+        const auto unit = [&](int player, const std::string& name, SourceKind kind, std::uint64_t targetId = 0) {
+            auto& key = units[{player, name, kind, targetId}];
             if (key.empty()) {
                 key = std::to_string(units.size());
                 actors[key] = {{"name", name}};
@@ -1456,7 +1456,10 @@ Error SaveRecording(const Recording& recording, const std::filesystem::path& fol
             if (!hit.playerName.empty()) names[hit.player] = hit.playerName;
             Json row{{"kind", "hit"}, {"time_ns", std::to_string(hit.time)}, {"source", source},
                      {"skill", std::to_string(hit.skill)}, {"damage", damage}};
-            if (!hit.target.empty()) row["target"] = unit(0, hit.target);
+            if (hit.targetId || !hit.target.empty()) {
+                const auto& label = hit.targetId ? recording.targetLabels.at(hit.targetId) : hit.target;
+                row["target"] = unit(0, label, SourceKind::Unknown, hit.targetId);
+            }
             archive.events += row.dump() + '\n';
             total += damage;
         }

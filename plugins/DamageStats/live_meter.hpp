@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <tuple>
+#include <compare>
 #include <string>
 #include <vector>
 #include <utility>
@@ -41,8 +41,17 @@ public:
 struct LiveDetail {
     double damage{};
     unsigned hits{};
+    std::string target;
 };
 enum class SourceKind { Unknown, Hero, Pet };
+struct LiveSource {
+    std::string actor;
+    int skill{};
+    std::string target;
+    SourceKind kind{};
+    std::uint64_t targetId{};
+    auto operator<=>(const LiveSource&) const = default;
+};
 struct LiveRow {
     int player{};
     std::string name;
@@ -57,7 +66,7 @@ struct LiveRow {
     }
     double total{};
     unsigned hits{};
-    std::map<std::tuple<std::string, int, std::string>, LiveDetail> sources;
+    std::map<LiveSource, LiveDetail> sources;
 };
 
 inline constexpr std::size_t kDamageBins = 40;
@@ -80,11 +89,13 @@ struct LiveHit {
     double amount;
     SourceKind kind{};
     std::string playerName;
+    std::uint64_t targetId{};
 };
 struct Recording {
     std::vector<LiveHit> hits;
     std::string reason;
     int map{};
+    std::map<std::uint64_t, std::string> targetLabels;
 };
 
 class Meter {
@@ -98,7 +109,7 @@ public:
     }
     void Record(Clock::time_point now, int player, const std::string& actor, int skill, double damage,
                 const std::string& target = {}, SourceKind kind = SourceKind::Unknown,
-                const std::string& playerName = {}) {
+                const std::string& playerName = {}, std::uint64_t targetId = 0) {
         // The archive stores whole points per hit. Use the same unit for
         // rankings, source totals and the live graph before aggregating.
         damage = std::round(damage);
@@ -110,20 +121,35 @@ public:
             started = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
         }
+        // Entity labels can arrive after the first hit and several monsters
+        // can have the same name. Keep identity separate from display text.
+        if (targetId) {
+            auto& label = targets[targetId];
+            if (!label.ordinal) label.ordinal = targets.size();
+            if (label.name.empty() && !target.empty()) {
+                label.name = target;
+                ++targetCounts[target];
+            }
+        }
+        const auto fallback = targetId ? std::string{} : target;
         hits.push_back({started + std::chrono::duration_cast<std::chrono::nanoseconds>(now - first).count(),
-                        player, skill, actor, target, damage, kind, playerName});
+                        player, skill, actor, fallback, damage, kind, playerName, targetId});
         last = now;
         auto& row = players[player];
         row.player = player;
-        row.name = playerName;
+        if (!playerName.empty()) row.name = playerName;
         row.Credit(kind, skill, damage);
-        auto& detail = row.sources[{actor, skill, target}];
+        auto& detail = row.sources[{actor, skill, fallback, kind, targetId}];
         detail.damage += damage;
         ++detail.hits;
     }
     std::vector<LiveRow> Snapshot() const {
         std::vector<LiveRow> rows;
-        for (const auto& pair : players) rows.push_back(pair.second);
+        for (const auto& pair : players) {
+            auto& row = rows.emplace_back(pair.second);
+            for (auto& [key, detail] : row.sources)
+                detail.target = key.targetId ? TargetLabel(key.targetId) : key.target;
+        }
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
             return a.total != b.total ? a.total > b.total : a.player < b.player;
         });
@@ -135,6 +161,12 @@ public:
         return result;
     }
 private:
+    std::string TargetLabel(std::uint64_t id) const {
+        const auto& label = targets.at(id);
+        if (label.name.empty()) return "#" + std::to_string(label.ordinal);
+        if (targetCounts.at(label.name) == 1) return label.name;
+        return label.name + " #" + std::to_string(label.ordinal);
+    }
     std::shared_ptr<const Fight> Current() const {
         Fight fight{number, std::chrono::duration<double>(last - first).count(), 0, Snapshot()};
         fight.started = started;
@@ -163,8 +195,13 @@ public:
         if (players.empty()) return;
         if (history.size() == 32) history.erase(history.begin());
         history.push_back(Current());
-        completed.push_back({std::exchange(hits, {}), reason, world});
+        // Resolve each name once. The archive worker joins it to the hits.
+        auto& recording = completed.emplace_back(Recording{std::exchange(hits, {}), reason, world, {}});
+        for (const auto& entry : targets)
+            recording.targetLabels.emplace(entry.first, TargetLabel(entry.first));
         players.clear();
+        targets.clear();
+        targetCounts.clear();
     }
 private:
     std::int64_t started{};
@@ -176,5 +213,8 @@ private:
     int world{};
     Clock::time_point last{};
     std::map<int, LiveRow> players;
+    struct Target { std::string name; std::size_t ordinal{}; };
+    std::map<std::uint64_t, Target> targets;
+    std::map<std::string, std::size_t> targetCounts;
 };
 } // namespace damage_stats
