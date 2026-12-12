@@ -441,7 +441,15 @@ inline std::uintptr_t Native(const CabbirdUnityMetadataServiceV1* metadata, cons
         StringView("GameAssembly.dll"), StringView(owner), StringView(method), StringView(result), types.data(), types.size()};
     CabbirdUnityMethodResultV1 output{sizeof(output)};
     const auto status = metadata->resolve_method(metadata->user, &request, &output);
-    Require(Succeeded(status) && output.address, std::string(owner) + '.' + method + " native entry unavailable");
+    if (!Succeeded(status) || !output.address) {
+        auto message = std::string(owner) + '.' + method + " native entry unavailable (resolve_method code=" +
+            std::to_string(status.code) + ')';
+        if (status.message.data && status.message.size) {
+            message += ": ";
+            message.append(status.message.data, status.message.size);
+        }
+        throw std::runtime_error(message);
+    }
     return output.address;
 }
 inline void Install(const CabbirdHookServiceV1* hooks, Hook& slot, std::uintptr_t target, void* detour, const char* label) {
