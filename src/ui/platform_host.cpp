@@ -11,6 +11,7 @@
 #include "cabbird/platform_ui_layout.hpp"
 #include "cabbird/platform_ui_input_policy.hpp"
 #include "platform_window_region.hpp"
+#include "standalone_ui_resource_render_backend.hpp"
 #include "cabbird/cabbird_ui_theme.hpp"
 #include "cabbird/liquid_glass.hpp"
 #include "cabbird/plugin_scope.hpp"
@@ -8563,6 +8564,7 @@ void RunPlatform(
     bool imgui_dx11_initialized{};
     bool plugin_context_published{};
     bool plugin_service_published{};
+    std::shared_ptr<cabbird::UiResourceRenderBackend> plugin_texture_backend;
     bool tick_callback_installed{};
     bool ui_initialized{};
     bool cleanup_finished{};
@@ -8632,6 +8634,13 @@ void RunPlatform(
                 can_release = false;
             } else {
                 try {
+                    if (plugin_texture_backend != nullptr) {
+                        // Withdraw the plugin textures while the device that
+                        // created them is still alive.
+                        plugins.SetUiResourceRenderBackend({});
+                        static_cast<void>(plugins.UiResources().InvalidateDeviceResources());
+                        plugin_texture_backend.reset();
+                    }
                     if (plugin_service_published) {
                         plugins.SetUiService(nullptr);
                         plugin_service_published = false;
@@ -8826,6 +8835,18 @@ void RunPlatform(
         plugins.SetImGuiContext(ImGui::GetCurrentContext());
         plugin_service_published = true;
         plugins.SetUiService(cabbird::HostUiServiceTable());
+        // The embedded overlay publishes a texture backend of its own; without
+        // one here plugin pictures stay queued and never draw in this window.
+        plugin_texture_backend = cabbird::CreateStandaloneUiResourceRenderBackend(
+            host.device, ImGui::GetCurrentContext());
+        if (plugin_texture_backend != nullptr) {
+            static_cast<void>(plugins.UiResources().InvalidateDeviceResources());
+            plugins.SetUiResourceRenderBackend(plugin_texture_backend);
+            if (!plugins.OnUiDeviceRebuilt()) {
+                plugins.SetUiResourceRenderBackend({});
+                plugin_texture_backend.reset();
+            }
+        }
     }
     // Match the embedded renderer: `Visible` starts the management menu
     // collapsed, never hidden; the overlay keeps drawing behind it.
@@ -8936,6 +8957,7 @@ void RunPlatform(
         ImGui_ImplWin32_NewFrame();
         {
             std::scoped_lock lock(*plugin_mutex);
+            if (plugin_texture_backend != nullptr) plugins.PrepareUiResources();
             PreparePlatformUiResources();
         }
         ImGui::NewFrame();
