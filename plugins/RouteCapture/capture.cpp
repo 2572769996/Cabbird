@@ -168,7 +168,7 @@ Json Schema() {
         {"routeFamilies", {{"type", "array"}, {"maxItems", kMaximumRouteFamilies}, {"items", IntegerSchema(0, 100000)}}},
         {"routeElement", IntegerSchema(0, 9)}, {"routeKinds", IntegerSchema(1, 15)}, {"routeLine", ToggleSchema()},
         {"routeTargets", ToggleSchema()}, {"routeAction", IntegerSchema(0, 1)},
-        {"hideDamageText", ToggleSchema()}, {"spotLandSeconds", NumberSchema(0, 15)},
+        {"hideDamageText", ToggleSchema()}, {"skipMonthCard", ToggleSchema()}, {"spotLandSeconds", NumberSchema(0, 15)},
         {"scanGapSeconds", NumberSchema(0.2, 10)}, {"scanBatch", IntegerSchema(1, 32)},
         {"captureLimit", IntegerSchema(0, 9999)}, {"releaseCaught", ToggleSchema()},
         {"craftQuick", ToggleSchema()}, {"craftItem", IntegerSchema(0, 99999999)},
@@ -202,7 +202,7 @@ Json Schema() {
         "releaseThreshold", "craftThreshold", "releaseCommand", "craftCommand", "releaseTalents", "dexLimit",
         "verifyCapture", "spotAttempts", "spotBatch", "groupKill", "spotStagger", "waitPoints", "targetFilter",
         "routeFilter", "addToKill", "skipSpecialTypes", "specialMask", "mapRadius", "dexRadius", "mapWait",
-        "dexWait", "spotKillRadius", "spotKillHits", "ballList", "catalogPetId", "hideDamageText", "spotLandSeconds",
+        "dexWait", "spotKillRadius", "spotKillHits", "ballList", "catalogPetId", "hideDamageText", "skipMonthCard", "spotLandSeconds",
         "scanGapSeconds", "scanBatch", "captureLimit", "releaseCaught", "craftQuick", "craftItem", "tpLoadSeconds", "shinyPrismatic",
         "tpRetries", "tpRetryGap", "smallWindow", "dualMap", "mineMap", "mineOres",
         "minePause", "mapTrip", "mapSettle", "mapTimeout", "mapArrive",
@@ -220,7 +220,7 @@ bool Valid(const Settings& s) {
                           s.killOthers, s.killSkipUnfilled, s.skipSpecial, s.killOnFull, s.resumeTimer,
                           s.routeLine, s.routeTargets, s.autoEnter, s.autoRelease, s.autoCraft,
                           s.idleMine, s.verifyCapture, s.spotBatch, s.groupKill, s.addToKill, s.skipSpecialTypes,
-                          s.hideDamageText, s.releaseCaught, s.craftQuick, s.dualMap, s.mapArrive, s.mineArrive, s.workRelease,
+                          s.hideDamageText, s.skipMonthCard, s.releaseCaught, s.craftQuick, s.dualMap, s.mapArrive, s.mineArrive, s.workRelease,
                           s.bossKill, s.bossDaily, s.bossGod};
     if (!std::all_of(toggles.begin(), toggles.end(), Toggle)) return false;
     if (std::find(kModes.begin(), kModes.end(), s.mode) == kModes.end()) return false;
@@ -303,6 +303,7 @@ constexpr HotkeyToggle kToggleHotkeys[] = {
     {&Settings::groupKill, "group-kill", "set.group_kill", "Kill all listed targets at the stop"},
     {&Settings::skipSpecialTypes, "skip-special-types", "set.skip_special_types", "Record selected special types only"},
     {&Settings::hideDamageText, "hide-damage-text", "set.hide_damage_text", "Hide damage numbers while capturing"},
+    {&Settings::skipMonthCard, "skip-month-card", "set.skip_month_card", "Skip the month card animation and reward window while capturing"},
     {&Settings::releaseCaught, "release-caught", "set.release_caught", "Release this run's ordinary captures"},
 };
 
@@ -505,6 +506,7 @@ struct Context {
     azur::Vec3 wait_position{};
     std::int32_t wait_world{};
     Clock::time_point next_mine{}, mine_timeout{};
+    Clock::time_point next_month_card{};
     Clock::time_point next_bind{}, next_tick{}, next_retry{}, next_points{}, next_snapshot{}, next_position{};
     Clock::time_point pending_since{}, goto_deadline{};
     bool goto_pending{}, arrived{}, kill_switch{}, hold_lost{};
@@ -962,6 +964,26 @@ void DamageNumbers(Context& c, native::Runtime& r, bool hide) {
     }
     if (*c.damage_shown && !current) { bool value = true; r.Invoke(set, nullptr, {&value}); }
     c.damage_shown.reset();
+}
+
+// The month card's daily page sends its reward claim as it opens; closing it once shown skips the
+// card animation and the reward window that follow its continue button.
+// A side setting: a failure is logged and retried on its own, it does not hold up capturing.
+void SkipMonthCard(Context& c, native::Runtime& r, Clock::time_point now) {
+    if (now < c.next_month_card) return;
+    c.next_month_card = now + 1s;
+    try {
+        constexpr std::string_view ui = "Azur.Gameplay.UI.UIManager";
+        auto* page = r.String("pageMonthCardDailyReward");  // game page name: data
+        if (!r.Value<bool>(r.Invoke(r.Method(ui, "IsPageShowed", "System.Boolean", {"System.String"}, true), nullptr, {page}))) return;
+        bool immediate{};
+        r.Invoke(r.Method(ui, "Close", "System.Void", {"System.String", "Azur.Gameplay.UI.UIOptions", "System.Action", "System.Boolean"}, true),
+                 nullptr, {page, nullptr, nullptr, &immediate});
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": " + c.w.Text("note.month_card", "Closed the month card reward page"));
+    } catch (const std::exception& error) {
+        c.next_month_card = now + 60s;
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("Month card page: ") + error.what());
+    }
 }
 
 // Mining ends here without going back; what it had counted so far goes with it.
@@ -1867,6 +1889,7 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             try {
                 c.toasts.Set(r, c.s.muteToasts != 0);
                 DamageNumbers(c, r, c.s.hideDamageText != 0);
+                if (c.s.skipMonthCard) SkipMonthCard(c, r, now);
 #if defined(AZUR_BOSS_KIBO)
                 Invincible(c, r, c.s.bossGod != 0);
 #endif
@@ -2817,6 +2840,7 @@ void DrawOther(Context& c) {
     auto& s = c.settings;
     Check(c, c.w.Text("set.mute_toasts", "Mute game toast popups while capturing"), s.muteToasts);
     Check(c, c.w.Text("set.hide_damage_text", "Hide damage numbers while capturing"), s.hideDamageText);
+    Check(c, c.w.Text("set.skip_month_card", "Skip the month card animation and reward window while capturing"), s.skipMonthCard);
     Check(c, c.w.Text("set.release_caught", "Release this run's ordinary captures"), s.releaseCaught);
     Check(c, c.w.Text("set.auto_enter", "Enter the game automatically"), s.autoEnter);
     Check(c, c.w.Text("set.auto_release", "Release selected kibo when storage is full"), s.autoRelease);
